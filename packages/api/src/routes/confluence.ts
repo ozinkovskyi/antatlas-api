@@ -29,22 +29,24 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
       return reply.send({ url });
     });
 
-    // GET /api/v1/confluence/status
+  });
+
+  // GET /api/v1/confluence/status — auth only, no orgContext (returns connected:false if no org)
+  fastify.register(async (app) => {
+    app.addHook("onRequest", app.authenticate);
+
     app.get("/api/v1/confluence/status", async (request, reply) => {
+      const org = await prisma.organization.findFirst({ where: { createdByClerkUserId: request.userId } });
+      if (!org) return reply.send({ connected: false });
+
       const connection = await prisma.confluenceConnection.findUnique({
-        where: { orgId: request.org.id },
-        select: { id: true, siteUrl: true, cloudId: true, lastSyncedAt: true, scopes: true },
+        where: { orgId: org.id },
+        select: { id: true, siteUrl: true, lastSyncedAt: true },
       });
 
       return reply.send({
         connected: !!connection,
-        ...(connection
-          ? {
-              siteUrl: connection.siteUrl,
-              lastSyncedAt: connection.lastSyncedAt,
-              scopes: connection.scopes,
-            }
-          : {}),
+        ...(connection ? { siteUrl: connection.siteUrl, lastSyncedAt: connection.lastSyncedAt } : {}),
       });
     });
   });

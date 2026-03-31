@@ -20,6 +20,46 @@ const callbackSchema = z.object({
 });
 
 export async function githubRoutes(fastify: FastifyInstance) {
+  // GET /api/v1/github/setup-callback — NO auth, handles manifest code exchange (one-time setup)
+  fastify.get("/api/v1/github/setup-callback", async (request, reply) => {
+    const { code } = request.query as { code?: string };
+    if (!code) return reply.code(400).send({ error: "Missing code" });
+
+    const res = await fetch(`https://api.github.com/app-manifests/${code}/conversions`, {
+      method: "POST",
+      headers: { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
+    });
+
+    if (!res.ok) {
+      const text = await res.text();
+      fastify.log.error({ status: res.status, body: text }, "GitHub manifest exchange failed");
+      return reply.code(502).send({ error: "GitHub exchange failed", details: text });
+    }
+
+    const data = await res.json() as Record<string, unknown>;
+    fastify.log.info({
+      app_id: data.id,
+      client_id: data.client_id,
+      name: data.name,
+      slug: data.slug,
+    }, "=== GITHUB APP CREATED ===");
+    fastify.log.info({ client_secret: data.client_secret }, "client_secret");
+    fastify.log.info({ webhook_secret: data.webhook_secret }, "webhook_secret");
+    fastify.log.info({ pem: (data.pem as string)?.slice(0, 40) + "..." }, "private_key (truncated)");
+
+    // Write credentials to a file for easy copy-paste
+    const fs = await import("fs/promises");
+    await fs.writeFile("/tmp/github_app_credentials.json", JSON.stringify(data, null, 2));
+    fastify.log.info("Full credentials written to /tmp/github_app_credentials.json");
+
+    return reply.type("text/html").send(`
+      <h2>GitHub App Created!</h2>
+      <p>Credentials saved to <code>/tmp/github_app_credentials.json</code></p>
+      <pre>App ID: ${data.id}\nClient ID: ${data.client_id}\nName: ${data.name}</pre>
+      <p>Check your terminal for full details. You can close this tab.</p>
+    `);
+  });
+
   // GET /api/v1/github/install-url — authenticated, no org required
   fastify.register(async (app) => {
     app.addHook("onRequest", app.authenticate);
@@ -27,6 +67,13 @@ export async function githubRoutes(fastify: FastifyInstance) {
     app.get("/api/v1/github/install-url", async (request, reply) => {
       const url = generateInstallUrl(request.userId);
       return reply.send({ url });
+    });
+
+    app.get("/api/v1/github/status", async (request, reply) => {
+      const org = await prisma.organization.findFirst({ where: { createdByClerkUserId: request.userId } });
+      if (!org) return reply.send({ connected: false });
+      const connection = await prisma.gitHubConnection.findUnique({ where: { orgId: org.id } });
+      return reply.send({ connected: !!connection, accountLogin: connection?.accountLogin ?? null });
     });
   });
 
@@ -65,11 +112,13 @@ export async function githubRoutes(fastify: FastifyInstance) {
   });
 
   // POST /api/v1/webhooks/github — NO auth, uses HMAC verification
-  fastify.addContentTypeParser("application/json", { parseAs: "string" }, (req, body, done) => {
-    done(null, body);
-  });
+  // Scoped plugin so the raw-string parser doesn't affect other routes
+  fastify.register(async (app) => {
+    app.addContentTypeParser("application/json", { parseAs: "string" }, (req, body, done) => {
+      done(null, body);
+    });
 
-  fastify.post("/api/v1/webhooks/github", async (request, reply) => {
+    app.post("/api/v1/webhooks/github", async (request, reply) => {
     const rawBody = request.body as string;
     const signature = request.headers["x-hub-signature-256"] as string;
 
@@ -117,6 +166,7 @@ export async function githubRoutes(fastify: FastifyInstance) {
       return reply.code(200).send({ received: true });
     }
 
-    return reply.code(200).send({ received: true });
+      return reply.code(200).send({ received: true });
+    });
   });
 }

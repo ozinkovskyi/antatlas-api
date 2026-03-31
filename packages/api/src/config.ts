@@ -19,6 +19,7 @@ const envSchema = z.object({
 
   // GitHub App
   GITHUB_APP_ID: z.string(),
+  GITHUB_APP_NAME: z.string(),
   GITHUB_APP_PRIVATE_KEY: z.string(),
   GITHUB_CLIENT_ID: z.string(),
   GITHUB_CLIENT_SECRET: z.string(),

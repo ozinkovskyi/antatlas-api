@@ -2,7 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { config } from "../config.js";
 
 export function generateInstallUrl(state: string): string {
-  return `https://github.com/apps/${config.GITHUB_APP_ID}/installations/new?state=${encodeURIComponent(state)}`;
+  return `https://github.com/apps/${config.GITHUB_APP_NAME}/installations/new?state=${encodeURIComponent(state)}`;
 }
 
 export function verifyWebhookSignature(payload: string, signature: string): boolean {
