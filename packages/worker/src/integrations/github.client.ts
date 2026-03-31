@@ -1,0 +1,189 @@
+import { createSign } from "node:crypto";
+import { config } from "../config.js";
+import type {
+  GitHubInstallationToken,
+  GitHubTreeFile,
+  GitHubCommit,
+} from "@antatlas/shared";
+
+const GITHUB_API = "https://api.github.com";
+
+interface GithubRepo {
+  id: number;
+  name: string;
+  full_name: string;
+  default_branch: string;
+  language: string | null;
+}
+
+// Generate a GitHub App JWT (valid for 10 minutes)
+function generateAppJwt(): string {
+  const now = Math.floor(Date.now() / 1000);
+  const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
+  const payload = Buffer.from(
+    JSON.stringify({ iat: now - 60, exp: now + 600, iss: config.GITHUB_APP_ID }),
+  ).toString("base64url");
+
+  const signingInput = `${header}.${payload}`;
+  const privateKey = config.GITHUB_APP_PRIVATE_KEY.replace(/\\n/g, "\n");
+
+  const sign = createSign("RSA-SHA256");
+  sign.update(signingInput);
+  const signature = sign.sign(privateKey, "base64url");
+
+  return `${signingInput}.${signature}`;
+}
+
+export async function getInstallationToken(installationId: number): Promise<string> {
+  const jwt = generateAppJwt();
+  const resp = await fetch(
+    `${GITHUB_API}/app/installations/${installationId}/access_tokens`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${jwt}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+    },
+  );
+
+  if (!resp.ok) {
+    throw new Error(`Failed to get installation token: ${resp.status} ${await resp.text()}`);
+  }
+
+  const data = (await resp.json()) as GitHubInstallationToken;
+  return data.token;
+}
+
+export async function listRepos(token: string): Promise<GithubRepo[]> {
+  const repos: GithubRepo[] = [];
+  let page = 1;
+
+  while (true) {
+    const resp = await fetch(
+      `${GITHUB_API}/installation/repositories?per_page=100&page=${page}`,
+      {
+        headers: {
+          Authorization: `token ${token}`,
+          Accept: "application/vnd.github+json",
+          "X-GitHub-Api-Version": "2022-11-28",
+        },
+      },
+    );
+
+    if (!resp.ok) {
+      throw new Error(`Failed to list repos: ${resp.status}`);
+    }
+
+    const data = (await resp.json()) as { repositories: GithubRepo[]; total_count: number };
+    repos.push(...data.repositories);
+
+    if (repos.length >= data.total_count) break;
+    page++;
+  }
+
+  return repos;
+}
+
+export async function getFileTree(
+  token: string,
+  owner: string,
+  repo: string,
+  branch: string,
+): Promise<GitHubTreeFile[]> {
+  const resp = await fetch(
+    `${GITHUB_API}/repos/${owner}/${repo}/git/trees/${branch}?recursive=1`,
+    {
+      headers: {
+        Authorization: `token ${token}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+    },
+  );
+
+  if (!resp.ok) {
+    throw new Error(`Failed to get file tree for ${owner}/${repo}: ${resp.status}`);
+  }
+
+  const data = (await resp.json()) as { tree: GitHubTreeFile[]; truncated: boolean };
+  return data.tree.filter((item) => item.type === "blob");
+}
+
+export async function getFileContent(
+  token: string,
+  owner: string,
+  repo: string,
+  path: string,
+): Promise<string> {
+  const resp = await fetch(
+    `${GITHUB_API}/repos/${owner}/${repo}/contents/${encodeURIComponent(path)}`,
+    {
+      headers: {
+        Authorization: `token ${token}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+    },
+  );
+
+  if (!resp.ok) {
+    throw new Error(`Failed to get file content ${path}: ${resp.status}`);
+  }
+
+  const data = (await resp.json()) as { content: string; encoding: string };
+  if (data.encoding !== "base64") {
+    throw new Error(`Unexpected encoding: ${data.encoding}`);
+  }
+
+  return Buffer.from(data.content.replace(/\n/g, ""), "base64").toString("utf8");
+}
+
+export async function getFileCommits(
+  token: string,
+  owner: string,
+  repo: string,
+  path: string,
+): Promise<GitHubCommit[]> {
+  const resp = await fetch(
+    `${GITHUB_API}/repos/${owner}/${repo}/commits?path=${encodeURIComponent(path)}&per_page=1`,
+    {
+      headers: {
+        Authorization: `token ${token}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+    },
+  );
+
+  if (!resp.ok) {
+    return [];
+  }
+
+  return resp.json() as Promise<GitHubCommit[]>;
+}
+
+export async function getPRFiles(
+  token: string,
+  owner: string,
+  repo: string,
+  prNumber: number,
+): Promise<Array<{ filename: string; additions: number; deletions: number }>> {
+  const resp = await fetch(
+    `${GITHUB_API}/repos/${owner}/${repo}/pulls/${prNumber}/files?per_page=100`,
+    {
+      headers: {
+        Authorization: `token ${token}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+    },
+  );
+
+  if (!resp.ok) {
+    throw new Error(`Failed to get PR files: ${resp.status}`);
+  }
+
+  return resp.json() as Promise<Array<{ filename: string; additions: number; deletions: number }>>;
+}

@@ -1,0 +1,35 @@
+// Freshness thresholds (days)
+export const FRESHNESS = {
+  FRESH_MAX_DAYS: 7,
+  DRIFTING_MAX_DAYS: 30,
+  STALE_MAX_DAYS: 90,
+  // > 90 = "dead"
+} as const;
+
+// BullMQ queue names
+export const QUEUES = {
+  GITHUB_INGESTION: "github-ingestion",
+  CONFLUENCE_INGESTION: "confluence-ingestion",
+  FRESHNESS_COMPUTATION: "freshness-computation",
+  LLM_ANALYSIS: "llm-analysis",
+  WEBHOOK_PROCESSING: "webhook-processing",
+  SLACK_ALERTS: "slack-alerts",
+  ARCHITECTURE_BUILD: "architecture-build",
+} as const;
+
+// BullMQ job names within queues
+export const JOBS = {
+  INGEST_REPOS: "ingest-repos",
+  EXTRACT_DEPENDENCIES: "extract-dependencies",
+  INGEST_CONFLUENCE: "ingest-confluence",
+  LINK_DOCS_TO_CODE: "link-docs-to-code",
+  COMPUTE_FRESHNESS: "compute-freshness",
+  PROCESS_PR_WEBHOOK: "process-pr-webhook",
+  BUILD_ARCHITECTURE: "build-architecture",
+  SEND_SLACK_ALERT: "send-slack-alert",
+  NIGHTLY_FULL_SYNC: "nightly-full-sync",
+} as const;
+
+export type QueueName = (typeof QUEUES)[keyof typeof QUEUES];
+export type JobName = (typeof JOBS)[keyof typeof JOBS];
+export type FreshnessScore = "fresh" | "drifting" | "stale" | "dead";

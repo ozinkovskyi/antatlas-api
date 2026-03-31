@@ -1,0 +1,28 @@
+import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
+import { getAuth } from "@clerk/fastify";
+import fp from "fastify-plugin";
+
+// Augment Fastify types
+declare module "fastify" {
+  interface FastifyInstance {
+    authenticate: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
+  }
+  interface FastifyRequest {
+    userId: string;
+  }
+}
+
+// Decorates the root instance with `authenticate`.
+// clerkPlugin must be registered on the root instance BEFORE this plugin.
+export const authPlugin = fp(async function authPlugin(fastify: FastifyInstance) {
+  fastify.decorate(
+    "authenticate",
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const auth = getAuth(request);
+      if (!auth.userId) {
+        return reply.code(401).send({ error: "UNAUTHORIZED", message: "Unauthorized" });
+      }
+      request.userId = auth.userId;
+    },
+  );
+});

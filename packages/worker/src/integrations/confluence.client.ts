@@ -1,0 +1,142 @@
+import { PrismaClient } from "@prisma/client";
+import { decrypt, encrypt } from "@antatlas/shared";
+import { config } from "../config.js";
+import type { ConfluenceSpace, ConfluencePage, AtlassianTokenResponse } from "@antatlas/shared";
+
+const prisma = new PrismaClient();
+const ATLASSIAN_TOKEN_URL = "https://auth.atlassian.com/oauth/token";
+
+export async function getValidToken(orgId: string): Promise<{ token: string; cloudId: string; siteUrl: string }> {
+  const conn = await prisma.confluenceConnection.findUniqueOrThrow({
+    where: { orgId },
+  });
+
+  // If token expires in > 5 minutes, use it as-is
+  if (conn.tokenExpiresAt > new Date(Date.now() + 5 * 60 * 1000)) {
+    return {
+      token: decrypt(conn.accessToken, config.ENCRYPTION_KEY),
+      cloudId: conn.cloudId,
+      siteUrl: conn.siteUrl,
+    };
+  }
+
+  // Refresh the token
+  const resp = await fetch(ATLASSIAN_TOKEN_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      grant_type: "refresh_token",
+      client_id: config.CONFLUENCE_CLIENT_ID,
+      client_secret: config.CONFLUENCE_CLIENT_SECRET,
+      refresh_token: decrypt(conn.refreshToken, config.ENCRYPTION_KEY),
+    }),
+  });
+
+  if (!resp.ok) {
+    throw new Error(`Failed to refresh Confluence token: ${resp.status} ${await resp.text()}`);
+  }
+
+  const tokens = (await resp.json()) as AtlassianTokenResponse;
+
+  await prisma.confluenceConnection.update({
+    where: { orgId },
+    data: {
+      accessToken: encrypt(tokens.access_token, config.ENCRYPTION_KEY),
+      refreshToken: encrypt(tokens.refresh_token, config.ENCRYPTION_KEY),
+      tokenExpiresAt: new Date(Date.now() + tokens.expires_in * 1000),
+    },
+  });
+
+  return {
+    token: tokens.access_token,
+    cloudId: conn.cloudId,
+    siteUrl: conn.siteUrl,
+  };
+}
+
+function baseUrl(cloudId: string): string {
+  return `https://api.atlassian.com/ex/confluence/${cloudId}`;
+}
+
+export async function listSpaces(cloudId: string, token: string): Promise<ConfluenceSpace[]> {
+  const spaces: ConfluenceSpace[] = [];
+  let cursor: string | null = null;
+
+  do {
+    const url = new URL(`${baseUrl(cloudId)}/wiki/api/v2/spaces`);
+    url.searchParams.set("limit", "250");
+    url.searchParams.set("status", "current");
+    if (cursor) url.searchParams.set("cursor", cursor);
+
+    const resp = await fetch(url.toString(), {
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+    });
+
+    if (!resp.ok) throw new Error(`Failed to list Confluence spaces: ${resp.status}`);
+
+    const data = (await resp.json()) as {
+      results: ConfluenceSpace[];
+      _links: { next?: string };
+    };
+    spaces.push(...data.results);
+    cursor = data._links.next ? extractCursor(data._links.next) : null;
+  } while (cursor);
+
+  return spaces;
+}
+
+export async function listPages(
+  cloudId: string,
+  spaceId: string,
+  token: string,
+): Promise<ConfluencePage[]> {
+  const pages: ConfluencePage[] = [];
+  let cursor: string | null = null;
+
+  do {
+    const url = new URL(`${baseUrl(cloudId)}/wiki/api/v2/spaces/${spaceId}/pages`);
+    url.searchParams.set("limit", "250");
+    url.searchParams.set("body-format", "storage");
+    if (cursor) url.searchParams.set("cursor", cursor);
+
+    const resp = await fetch(url.toString(), {
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+    });
+
+    if (!resp.ok) throw new Error(`Failed to list Confluence pages for space ${spaceId}: ${resp.status}`);
+
+    const data = (await resp.json()) as {
+      results: ConfluencePage[];
+      _links: { next?: string };
+    };
+    pages.push(...data.results);
+    cursor = data._links.next ? extractCursor(data._links.next) : null;
+  } while (cursor);
+
+  return pages;
+}
+
+export async function getPageContent(
+  cloudId: string,
+  pageId: string,
+  token: string,
+): Promise<string> {
+  const url = `${baseUrl(cloudId)}/wiki/api/v2/pages/${pageId}?body-format=storage`;
+  const resp = await fetch(url, {
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+  });
+
+  if (!resp.ok) throw new Error(`Failed to get page ${pageId}: ${resp.status}`);
+
+  const data = (await resp.json()) as ConfluencePage;
+  return data.body?.storage?.value ?? "";
+}
+
+function extractCursor(nextUrl: string): string | null {
+  try {
+    const url = new URL("https://placeholder.com" + nextUrl);
+    return url.searchParams.get("cursor");
+  } catch {
+    return null;
+  }
+}

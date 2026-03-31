@@ -1,0 +1,47 @@
+import { z } from "zod";
+
+const envSchema = z.object({
+  PORT: z.coerce.number().default(3001),
+  NODE_ENV: z.enum(["development", "production", "test"]).default("development"),
+  API_BASE_URL: z.string().default("http://localhost:3001"),
+  FRONTEND_URL: z.string().default("http://localhost:5173"),
+
+  // Database
+  DATABASE_URL: z.string(),
+
+  // Redis
+  REDIS_HOST: z.string().default("localhost"),
+  REDIS_PORT: z.coerce.number().default(6379),
+
+  // Clerk
+  CLERK_SECRET_KEY: z.string(),
+  CLERK_PUBLISHABLE_KEY: z.string().optional(),
+
+  // GitHub App
+  GITHUB_APP_ID: z.string(),
+  GITHUB_APP_PRIVATE_KEY: z.string(),
+  GITHUB_CLIENT_ID: z.string(),
+  GITHUB_CLIENT_SECRET: z.string(),
+  GITHUB_WEBHOOK_SECRET: z.string(),
+
+  // Confluence
+  CONFLUENCE_CLIENT_ID: z.string(),
+  CONFLUENCE_CLIENT_SECRET: z.string(),
+  CONFLUENCE_CALLBACK_URL: z.string(),
+
+  // Anthropic
+  ANTHROPIC_API_KEY: z.string(),
+
+  // Encryption
+  ENCRYPTION_KEY: z.string().length(64, "ENCRYPTION_KEY must be 64 hex chars (32 bytes)"),
+});
+
+const result = envSchema.safeParse(process.env);
+
+if (!result.success) {
+  const missing = result.error.errors.map((e) => `  ${e.path.join(".")}: ${e.message}`).join("\n");
+  throw new Error(`Missing or invalid environment variables:\n${missing}`);
+}
+
+export const config = result.data;
+export type Config = typeof config;

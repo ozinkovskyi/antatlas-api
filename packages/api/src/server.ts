@@ -1,0 +1,53 @@
+import Fastify from "fastify";
+import { clerkPlugin } from "@clerk/fastify";
+import { config } from "./config.js";
+import { corsPlugin } from "./plugins/cors.js";
+import { authPlugin } from "./plugins/auth.js";
+import { errorHandlerPlugin } from "./plugins/errorHandler.js";
+import { healthRoutes } from "./routes/health.js";
+import { meRoutes } from "./routes/me.js";
+import { orgsRoutes } from "./routes/orgs.js";
+import { githubRoutes } from "./routes/github.js";
+import { reposRoutes } from "./routes/repos.js";
+import { confluenceRoutes } from "./routes/confluence.js";
+import { freshnessRoutes } from "./routes/freshness.js";
+import { architectureRoutes } from "./routes/architecture.js";
+import { trailsRoutes } from "./routes/trails.js";
+import { settingsRoutes } from "./routes/settings.js";
+
+export async function buildServer() {
+  const fastify = Fastify({
+    logger: {
+      level: process.env.NODE_ENV === "production" ? "info" : "debug",
+      transport:
+        process.env.NODE_ENV !== "production"
+          ? { target: "pino-pretty", options: { colorize: true } }
+          : undefined,
+    },
+  });
+
+  // Plugins — clerkPlugin must be registered before authPlugin
+  await fastify.register(corsPlugin);
+  // hookName: "onRequest" ensures request.auth is set before our authenticate hook runs
+  await fastify.register(clerkPlugin, {
+    secretKey: config.CLERK_SECRET_KEY,
+    publishableKey: config.CLERK_PUBLISHABLE_KEY,
+    hookName: "onRequest",
+  });
+  await fastify.register(authPlugin);
+  await fastify.register(errorHandlerPlugin);
+
+  // Routes
+  await fastify.register(healthRoutes);
+  await fastify.register(meRoutes);
+  await fastify.register(orgsRoutes);
+  await fastify.register(githubRoutes);
+  await fastify.register(reposRoutes);
+  await fastify.register(confluenceRoutes);
+  await fastify.register(freshnessRoutes);
+  await fastify.register(architectureRoutes);
+  await fastify.register(trailsRoutes);
+  await fastify.register(settingsRoutes);
+
+  return fastify;
+}

@@ -1,0 +1,51 @@
+import Fastify from "fastify";
+import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
+import { corsPlugin } from "../../plugins/cors.js";
+import { errorHandlerPlugin } from "../../plugins/errorHandler.js";
+import { healthRoutes } from "../../routes/health.js";
+import { meRoutes } from "../../routes/me.js";
+import { orgsRoutes } from "../../routes/orgs.js";
+import { githubRoutes } from "../../routes/github.js";
+import { reposRoutes } from "../../routes/repos.js";
+import { confluenceRoutes } from "../../routes/confluence.js";
+import { freshnessRoutes } from "../../routes/freshness.js";
+import { architectureRoutes } from "../../routes/architecture.js";
+import { trailsRoutes } from "../../routes/trails.js";
+import { settingsRoutes } from "../../routes/settings.js";
+
+export type AuthMock = {
+  getUserId: () => string | null;
+};
+
+export async function buildTestServer(auth: AuthMock = { getUserId: () => null }): Promise<FastifyInstance> {
+  const fastify = Fastify({ logger: false });
+
+  await fastify.register(corsPlugin);
+  // errorHandlerPlugin is fp-wrapped so it sets the error handler on the root instance
+  await fastify.register(errorHandlerPlugin);
+
+  // Decorate authenticate directly on root (fp-equivalent for tests)
+  fastify.decorate(
+    "authenticate",
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const userId = auth.getUserId();
+      if (!userId) {
+        return reply.code(401).send({ error: "UNAUTHORIZED", message: "Unauthorized" });
+      }
+      (request as FastifyRequest & { userId: string }).userId = userId;
+    }
+  );
+
+  await fastify.register(healthRoutes);
+  await fastify.register(meRoutes);
+  await fastify.register(orgsRoutes);
+  await fastify.register(githubRoutes);
+  await fastify.register(reposRoutes);
+  await fastify.register(confluenceRoutes);
+  await fastify.register(freshnessRoutes);
+  await fastify.register(architectureRoutes);
+  await fastify.register(trailsRoutes);
+  await fastify.register(settingsRoutes);
+
+  return fastify;
+}

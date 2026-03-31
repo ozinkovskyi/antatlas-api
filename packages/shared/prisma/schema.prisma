@@ -1,0 +1,310 @@
+// packages/shared/prisma/schema.prisma
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// CORE ENTITIES
+// ============================================================
+
+model Organization {
+  id                    String    @id @default(uuid())
+  name                  String
+  clerkOrgId            String?   @unique
+  createdByClerkUserId  String
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  githubConnection      GitHubConnection?
+  confluenceConnection  ConfluenceConnection?
+  slackConnection       SlackConnection?
+  repositories          Repository[]
+  confluenceSpaces      ConfluenceSpace[]
+  freshnessScores       FreshnessScore[]
+  champions             Champion[]
+  trailEvents           TrailEvent[]
+
+  @@map("organizations")
+}
+
+// ============================================================
+// GITHUB INTEGRATION
+// ============================================================
+
+model GitHubConnection {
+  id             String   @id @default(uuid())
+  orgId          String   @unique
+  installationId BigInt
+  accountLogin   String
+  accountType    String
+  permissions    Json
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@map("github_connections")
+}
+
+model Repository {
+  id            String    @id @default(uuid())
+  orgId         String
+  githubRepoId  BigInt
+  name          String
+  fullName      String
+  defaultBranch String    @default("main")
+  language      String?
+  lastSyncedAt  DateTime?
+  fileCount     Int       @default(0)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  org         Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  files       File[]
+  trailEvents TrailEvent[]
+
+  @@unique([orgId, githubRepoId])
+  @@map("repositories")
+}
+
+model File {
+  id               String    @id @default(uuid())
+  repoId           String
+  path             String
+  extension        String?
+  contentHash      String?
+  lastCommitDate   DateTime?
+  lastCommitSha    String?
+  lastCommitAuthor String?
+  sizeBytes        Int?
+  isDoc            Boolean   @default(false)
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  repo            Repository   @relation(fields: [repoId], references: [id], onDelete: Cascade)
+  dependenciesOut Dependency[] @relation("DependencySource")
+  dependenciesIn  Dependency[] @relation("DependencyTarget")
+  docCodeRefs     DocCodeRef[]
+
+  @@unique([repoId, path])
+  @@index([repoId])
+  @@index([extension])
+  @@map("files")
+}
+
+model Dependency {
+  id             String   @id @default(uuid())
+  sourceFileId   String
+  targetFileId   String
+  dependencyType String
+  rawImportPath  String?
+  createdAt      DateTime @default(now())
+
+  sourceFile File @relation("DependencySource", fields: [sourceFileId], references: [id], onDelete: Cascade)
+  targetFile File @relation("DependencyTarget", fields: [targetFileId], references: [id], onDelete: Cascade)
+
+  @@unique([sourceFileId, targetFileId, dependencyType])
+  @@map("dependencies")
+}
+
+// ============================================================
+// CONFLUENCE INTEGRATION
+// ============================================================
+
+model ConfluenceConnection {
+  id             String    @id @default(uuid())
+  orgId          String    @unique
+  cloudId        String
+  siteUrl        String
+  accessToken    String
+  refreshToken   String
+  tokenExpiresAt DateTime
+  scopes         String[]
+  lastSyncedAt   DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@map("confluence_connections")
+}
+
+model ConfluenceSpace {
+  id                String   @id @default(uuid())
+  orgId             String
+  confluenceSpaceId String
+  key               String
+  name              String
+  type              String
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  org   Organization     @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  pages ConfluencePage[]
+
+  @@unique([orgId, confluenceSpaceId])
+  @@map("confluence_spaces")
+}
+
+model ConfluencePage {
+  id               String    @id @default(uuid())
+  spaceId          String
+  confluencePageId String
+  title            String
+  contentHash      String?
+  lastUpdatedAt    DateTime?
+  lastUpdatedBy    String?
+  parentPageId     String?
+  status           String    @default("current")
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  space           ConfluenceSpace  @relation(fields: [spaceId], references: [id], onDelete: Cascade)
+  docCodeRefs     DocCodeRef[]
+  freshnessScores FreshnessScore[]
+
+  @@unique([spaceId, confluencePageId])
+  @@index([spaceId])
+  @@map("confluence_pages")
+}
+
+// ============================================================
+// DOC-CODE LINKING + FRESHNESS
+// ============================================================
+
+model DocCodeRef {
+  id         String   @id @default(uuid())
+  pageId     String
+  fileId     String?
+  repoId     String?
+  refType    String
+  refValue   String
+  confidence Float    @default(1.0)
+  createdAt  DateTime @default(now())
+
+  page ConfluencePage @relation(fields: [pageId], references: [id], onDelete: Cascade)
+  file File?          @relation(fields: [fileId], references: [id], onDelete: SetNull)
+
+  @@index([pageId])
+  @@index([fileId])
+  @@map("doc_code_refs")
+}
+
+model FreshnessScore {
+  id                String    @id @default(uuid())
+  orgId             String
+  pageId            String
+  score             String
+  staleDays         Int
+  codeLastChangedAt DateTime?
+  docLastUpdatedAt  DateTime?
+  relatedCommits    Json?
+  changeSummary     String?
+  computedAt        DateTime  @default(now())
+
+  org  Organization   @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  page ConfluencePage @relation(fields: [pageId], references: [id], onDelete: Cascade)
+
+  @@index([orgId])
+  @@index([pageId])
+  @@index([score])
+  @@map("freshness_scores")
+}
+
+// ============================================================
+// ARCHITECTURE + TRAILS
+// ============================================================
+
+model ServiceNode {
+  id          String   @id @default(uuid())
+  orgId       String
+  name        String
+  repoId      String?
+  basePath    String?
+  fileCount   Int      @default(0)
+  healthScore String?
+  metadata    Json?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  edgesOut ServiceEdge[] @relation("EdgeSource")
+  edgesIn  ServiceEdge[] @relation("EdgeTarget")
+
+  @@unique([orgId, name])
+  @@map("service_nodes")
+}
+
+model ServiceEdge {
+  id           String @id @default(uuid())
+  sourceNodeId String
+  targetNodeId String
+  edgeType     String
+  weight       Int    @default(1)
+
+  sourceNode ServiceNode @relation("EdgeSource", fields: [sourceNodeId], references: [id], onDelete: Cascade)
+  targetNode ServiceNode @relation("EdgeTarget", fields: [targetNodeId], references: [id], onDelete: Cascade)
+
+  @@unique([sourceNodeId, targetNodeId, edgeType])
+  @@map("service_edges")
+}
+
+model TrailEvent {
+  id               String   @id @default(uuid())
+  orgId            String
+  repoId           String
+  prNumber         Int
+  prTitle          String
+  prAuthor         String
+  prMergedAt       DateTime
+  changedFiles     Json
+  affectedServices Json
+  affectedDocs     Json
+  blastRadius      Int
+  createdAt        DateTime @default(now())
+
+  org  Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  repo Repository   @relation(fields: [repoId], references: [id], onDelete: Cascade)
+
+  @@index([orgId])
+  @@index([repoId])
+  @@index([prMergedAt])
+  @@map("trail_events")
+}
+
+// ============================================================
+// SETTINGS
+// ============================================================
+
+model Champion {
+  id          String   @id @default(uuid())
+  orgId       String
+  clerkUserId String
+  displayName String
+  email       String?
+  serviceName String
+  createdAt   DateTime @default(now())
+
+  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, clerkUserId, serviceName])
+  @@map("champions")
+}
+
+model SlackConnection {
+  id          String   @id @default(uuid())
+  orgId       String   @unique
+  webhookUrl  String
+  channelName String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@map("slack_connections")
+}
