@@ -7,9 +7,13 @@ const ATLASSIAN_TOKEN_URL = "https://auth.atlassian.com/oauth/token";
 const ATLASSIAN_RESOURCES_URL = "https://api.atlassian.com/oauth/token/accessible-resources";
 
 const SCOPES = [
-  "read:confluence-content.all",
-  "read:confluence-space.summary",
-  "read:confluence-user",
+  "read:space:confluence",
+  "read:page:confluence",
+  "read:blogpost:confluence",
+  "read:attachment:confluence",
+  "read:user:confluence",
+  "read:group:confluence",
+  "search:confluence",
   "offline_access",
 ].join(" ");
 

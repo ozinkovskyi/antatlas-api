@@ -104,10 +104,10 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
 
         await confluenceQueue.add(JOBS.INGEST_CONFLUENCE, { orgId });
 
-        return reply.redirect(`${config.FRONTEND_URL}/settings?confluence_connected=true`);
+        return reply.redirect(`${config.FRONTEND_URL}/onboarding?confluence_connected=true`);
       } catch (err) {
         fastify.log.error({ err }, "Confluence OAuth callback failed");
-        return reply.redirect(`${config.FRONTEND_URL}/settings?confluence_error=callback_failed`);
+        return reply.redirect(`${config.FRONTEND_URL}/onboarding?confluence_error=callback_failed`);
       }
     },
   );
