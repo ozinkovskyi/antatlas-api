@@ -25,7 +25,7 @@ new Worker(
       return processExtractDependencies(job);
     }
   },
-  { connection, concurrency: 2 },
+  { connection, concurrency: 1 },
 );
 
 new Worker(QUEUES.CONFLUENCE_INGESTION, processConfluenceIngestion, { connection, concurrency: 2 });

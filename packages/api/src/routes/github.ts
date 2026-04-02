@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import { JOBS } from "@antatlas/shared";
-import { generateInstallUrl, verifyWebhookSignature } from "../services/github.service.js";
+import { generateInstallUrl, verifyWebhookSignature, getInstallationToken, listInstallationRepos } from "../services/github.service.js";
 import { githubQueue, webhookQueue } from "../services/queue.service.js";
 import { orgContext } from "../middleware/orgContext.js";
 import type {
@@ -77,7 +77,7 @@ export async function githubRoutes(fastify: FastifyInstance) {
       return reply.send({ connected: !!connection, accountLogin: connection?.accountLogin ?? null });
     });
 
-    // GET /api/v1/github/manage-url — URL to manage repo access on GitHub
+    // GET /api/v1/github/manage-url — URL to manage repo access on GitHub (opens in new tab)
     app.get("/api/v1/github/manage-url", async (request, reply) => {
       const org = await prisma.organization.findFirst({ where: { createdByClerkUserId: request.userId } });
       if (!org) return reply.code(404).send({ error: "Org not found" });
@@ -85,6 +85,39 @@ export async function githubRoutes(fastify: FastifyInstance) {
       if (!connection) return reply.code(404).send({ error: "GitHub not connected" });
       const url = `https://github.com/settings/installations/${connection.installationId}`;
       return reply.send({ url });
+    });
+
+    // POST /api/v1/github/sync-repos — reconcile DB repos with current GitHub installation access
+    app.post("/api/v1/github/sync-repos", async (request, reply) => {
+      const org = await prisma.organization.findFirst({ where: { createdByClerkUserId: request.userId } });
+      if (!org) return reply.code(404).send({ error: "Org not found" });
+      const connection = await prisma.gitHubConnection.findUnique({ where: { orgId: org.id } });
+      if (!connection) return reply.code(400).send({ error: "GitHub not connected" });
+
+      const token = await getInstallationToken(connection.installationId);
+      const ghRepos = await listInstallationRepos(token);
+      const activeIds = ghRepos.map((r) => BigInt(r.id));
+
+      // Remove repos no longer accessible
+      await prisma.repository.deleteMany({
+        where: { orgId: org.id, githubRepoId: { notIn: activeIds } },
+      });
+
+      // Queue ingestion for any new repos (worker will upsert them)
+      if (ghRepos.length > 0) {
+        await githubQueue.add(JOBS.INGEST_REPOS, {
+          orgId: org.id,
+          installationId: Number(connection.installationId),
+        });
+      }
+
+      const repos = await prisma.repository.findMany({
+        where: { orgId: org.id },
+        orderBy: { updatedAt: "desc" },
+        select: { id: true, name: true, fullName: true, language: true, fileCount: true, lastSyncedAt: true },
+      });
+
+      return reply.send({ repos, queued: ghRepos.length > 0 });
     });
   });
 

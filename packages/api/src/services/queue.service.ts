@@ -7,7 +7,15 @@ const connection = {
   port: config.REDIS_PORT,
 };
 
-export const githubQueue = new Queue(QUEUES.GITHUB_INGESTION, { connection });
+const githubJobOptions = {
+  attempts: 3,
+  backoff: { type: "exponential", delay: 30_000 }, // 30s → 60s → 120s
+};
+
+export const githubQueue = new Queue(QUEUES.GITHUB_INGESTION, {
+  connection,
+  defaultJobOptions: githubJobOptions,
+});
 export const confluenceQueue = new Queue(QUEUES.CONFLUENCE_INGESTION, { connection });
 export const freshnessQueue = new Queue(QUEUES.FRESHNESS_COMPUTATION, { connection });
 export const webhookQueue = new Queue(QUEUES.WEBHOOK_PROCESSING, { connection });

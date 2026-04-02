@@ -130,6 +130,15 @@ export async function processGitHubIngestion(job: Job<IngestReposPayload>) {
     logger.info({ repoId: repo.id, fileCount }, "Repo ingestion complete");
   }
 
+  // Delete repos that are no longer accessible to this installation
+  const activeGithubRepoIds = repos.map((r) => BigInt(r.id));
+  const deleted = await prisma.repository.deleteMany({
+    where: { orgId, githubRepoId: { notIn: activeGithubRepoIds } },
+  });
+  if (deleted.count > 0) {
+    logger.info({ orgId, deletedCount: deleted.count }, "Removed repos no longer accessible to installation");
+  }
+
   // Dispatch dependency extraction job
   await job.updateProgress(80);
   logger.info({ orgId }, "GitHub ingestion done — dispatching extractDependencies");
@@ -139,6 +148,7 @@ export async function processGitHubIngestion(job: Job<IngestReposPayload>) {
   const { config } = await import("../config.js");
   const depQueue = new Queue("github-ingestion", {
     connection: { host: config.REDIS_HOST, port: config.REDIS_PORT },
+    defaultJobOptions: { attempts: 3, backoff: { type: "exponential", delay: 30_000 } },
   });
   await depQueue.add(JOBS.EXTRACT_DEPENDENCIES, { orgId });
   await depQueue.close();
