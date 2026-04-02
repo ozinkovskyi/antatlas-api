@@ -3,12 +3,12 @@ import { generateInstallUrl, verifyWebhookSignature } from "../../services/githu
 import { createHmac } from "node:crypto";
 
 // config.ts reads process.env at import time — setup.ts pre-populates it
-// GITHUB_APP_ID is "12345", GITHUB_WEBHOOK_SECRET is "webhook_secret"
+// GITHUB_APP_NAME is "test-app", GITHUB_WEBHOOK_SECRET is "webhook_secret"
 
 describe("generateInstallUrl", () => {
   it("returns a valid GitHub App install URL", () => {
     const url = generateInstallUrl("abc123");
-    expect(url).toContain("github.com/apps/12345/installations/new");
+    expect(url).toContain("github.com/apps/test-app/installations/new");
     expect(url).toContain("state=abc123");
   });
 

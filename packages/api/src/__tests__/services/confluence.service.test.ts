@@ -23,9 +23,13 @@ describe("generateAuthUrl", () => {
     expect(url).toContain("offline_access");
   });
 
-  it("includes all required Confluence scopes", () => {
+  it("includes required Confluence granular scopes", () => {
     const url = generateAuthUrl("x");
-    expect(url).toContain("read%3Aconfluence-content.all");
+    // Granular scopes (switched from classic to support Confluence v2 API)
+    expect(url).toContain("read%3Aspace%3Aconfluence");
+    expect(url).toContain("read%3Apage%3Aconfluence");
+    expect(url).toContain("search%3Aconfluence");
+    expect(url).toContain("offline_access");
   });
 });
 

@@ -10,6 +10,15 @@ export interface GitHubInstallationPayload {
   };
 }
 
+export interface GitHubInstallationRepositoriesPayload {
+  action: "added" | "removed";
+  installation: {
+    id: number;
+  };
+  repositories_added: Array<{ id: number; name: string; full_name: string; private: boolean }>;
+  repositories_removed: Array<{ id: number; name: string; full_name: string }>;
+}
+
 export interface GitHubPullRequestPayload {
   action: "opened" | "closed" | "reopened" | "synchronize" | "merged";
   number: number;

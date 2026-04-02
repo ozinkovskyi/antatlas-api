@@ -5,6 +5,7 @@ process.env.REDIS_HOST = "localhost";
 process.env.REDIS_PORT = "6379";
 process.env.CLERK_SECRET_KEY = "sk_test_testkey1234567890";
 process.env.GITHUB_APP_ID = "12345";
+process.env.GITHUB_APP_NAME = "test-app";
 process.env.GITHUB_APP_PRIVATE_KEY = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0Z3VS5JJcds3xHn/ygWep4sOMR7tHkdEDdGWkKqBRgHFGNEv\n-----END RSA PRIVATE KEY-----";
 process.env.GITHUB_CLIENT_ID = "github_client_id";
 process.env.GITHUB_CLIENT_SECRET = "github_client_secret";

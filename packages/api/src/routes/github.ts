@@ -7,6 +7,7 @@ import { githubQueue, webhookQueue } from "../services/queue.service.js";
 import { orgContext } from "../middleware/orgContext.js";
 import type {
   GitHubInstallationPayload,
+  GitHubInstallationRepositoriesPayload,
   GitHubPullRequestPayload,
 } from "@antatlas/shared";
 
@@ -74,6 +75,16 @@ export async function githubRoutes(fastify: FastifyInstance) {
       if (!org) return reply.send({ connected: false });
       const connection = await prisma.gitHubConnection.findUnique({ where: { orgId: org.id } });
       return reply.send({ connected: !!connection, accountLogin: connection?.accountLogin ?? null });
+    });
+
+    // GET /api/v1/github/manage-url — URL to manage repo access on GitHub
+    app.get("/api/v1/github/manage-url", async (request, reply) => {
+      const org = await prisma.organization.findFirst({ where: { createdByClerkUserId: request.userId } });
+      if (!org) return reply.code(404).send({ error: "Org not found" });
+      const connection = await prisma.gitHubConnection.findUnique({ where: { orgId: org.id } });
+      if (!connection) return reply.code(404).send({ error: "GitHub not connected" });
+      const url = `https://github.com/settings/installations/${connection.installationId}`;
+      return reply.send({ url });
     });
   });
 
@@ -163,6 +174,43 @@ export async function githubRoutes(fastify: FastifyInstance) {
           );
         }
       }
+      return reply.code(200).send({ received: true });
+    }
+
+    if (eventType === "installation_repositories") {
+      const repoPayload = payload as GitHubInstallationRepositoriesPayload;
+
+      // Find org by installation ID
+      const connection = await prisma.gitHubConnection.findFirst({
+        where: { installationId: BigInt(repoPayload.installation.id) },
+      });
+
+      if (connection) {
+        // Delete removed repos and all their data (files, deps, freshness cascade via Prisma)
+        if (repoPayload.repositories_removed.length > 0) {
+          const githubRepoIds = repoPayload.repositories_removed.map((r) => BigInt(r.id));
+          await prisma.repository.deleteMany({
+            where: { orgId: connection.orgId, githubRepoId: { in: githubRepoIds } },
+          });
+          fastify.log.info(
+            { removed: repoPayload.repositories_removed.map((r) => r.full_name) },
+            "Removed repos and their data",
+          );
+        }
+
+        // Trigger ingestion for newly added repos
+        if (repoPayload.repositories_added.length > 0) {
+          await githubQueue.add(JOBS.INGEST_REPOS, {
+            orgId: connection.orgId,
+            installationId: repoPayload.installation.id,
+          });
+          fastify.log.info(
+            { added: repoPayload.repositories_added.map((r) => r.full_name) },
+            "Triggered ingestion for new repos",
+          );
+        }
+      }
+
       return reply.code(200).send({ received: true });
     }
 

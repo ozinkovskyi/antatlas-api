@@ -1,8 +1,9 @@
 import type { FastifyInstance } from "fastify";
 import { PrismaClient } from "@prisma/client";
 import { z } from "zod";
-import { NotFoundError } from "@antatlas/shared";
+import { NotFoundError, JOBS } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
+import { githubQueue } from "../services/queue.service.js";
 
 const prisma = new PrismaClient();
 
@@ -45,6 +46,35 @@ export async function reposRoutes(fastify: FastifyInstance) {
       if (!repo) throw new NotFoundError("Repository not found");
 
       return reply.send({ repo });
+    });
+
+    // DELETE /api/v1/repos/:id — remove repo and all its data
+    app.delete<{ Params: { id: string } }>("/api/v1/repos/:id", async (request, reply) => {
+      const repo = await prisma.repository.findFirst({
+        where: { id: request.params.id, orgId: request.org.id },
+      });
+      if (!repo) throw new NotFoundError("Repository not found");
+
+      await prisma.repository.delete({ where: { id: repo.id } });
+      return reply.code(204).send();
+    });
+
+    // POST /api/v1/repos/:id/sync — trigger re-ingestion for a single repo
+    app.post<{ Params: { id: string } }>("/api/v1/repos/:id/sync", async (request, reply) => {
+      const repo = await prisma.repository.findFirst({
+        where: { id: request.params.id, orgId: request.org.id },
+        include: { org: { include: { githubConnection: true } } },
+      });
+      if (!repo) throw new NotFoundError("Repository not found");
+      if (!repo.org.githubConnection) return reply.code(400).send({ error: "GitHub not connected" });
+
+      await githubQueue.add(JOBS.INGEST_REPOS, {
+        orgId: request.org.id,
+        installationId: Number(repo.org.githubConnection.installationId),
+        repoIds: [repo.id],
+      });
+
+      return reply.code(202).send({ status: "sync_started" });
     });
 
     // GET /api/v1/repos/:id/files
