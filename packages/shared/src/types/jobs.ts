@@ -1,6 +1,8 @@
 export interface IngestReposPayload {
   orgId: string;
   installationId: number;
+  syncJobId?: string;
+  repoIds?: string[];
 }
 
 export interface IngestConfluencePayload {

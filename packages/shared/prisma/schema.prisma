@@ -29,6 +29,7 @@ model Organization {
   freshnessScores       FreshnessScore[]
   champions             Champion[]
   trailEvents           TrailEvent[]
+  syncJobs              SyncJob[]
 
   @@map("organizations")
 }
@@ -275,6 +276,27 @@ model TrailEvent {
   @@index([repoId])
   @@index([prMergedAt])
   @@map("trail_events")
+}
+
+// ============================================================
+// SYNC TRACKING
+// ============================================================
+
+model SyncJob {
+  id          String    @id @default(uuid())
+  orgId       String
+  scope       String    // "org" or "repo"
+  repoId      String?   // null for org-wide sync
+  status      String    @default("active") // active | done | failed
+  progress    Int       @default(0) // 0–100
+  error       String?
+  startedAt   DateTime  @default(now())
+  completedAt DateTime?
+
+  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, status])
+  @@map("sync_jobs")
 }
 
 // ============================================================

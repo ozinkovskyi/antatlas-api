@@ -1,7 +1,7 @@
 import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
 import pino from "pino";
-import { JOBS, type IngestReposPayload } from "@antatlas/shared";
+import { JOBS, SYNC_STATUS, type IngestReposPayload } from "@antatlas/shared";
 import {
   getInstallationToken,
   listRepos,
@@ -24,16 +24,38 @@ function getExtension(path: string): string | null {
 // Batch file commit fetching — only for key files to stay within rate limits
 const COMMIT_FETCH_LIMIT = 500;
 
-export async function processGitHubIngestion(job: Job<IngestReposPayload>) {
-  const { orgId, installationId } = job.data;
-  logger.info({ orgId, installationId }, "Starting GitHub repo ingestion");
+async function updateSyncJob(syncJobId: string | undefined, data: { progress?: number; status?: string; error?: string; completedAt?: Date }) {
+  if (!syncJobId) return;
+  try {
+    await prisma.syncJob.update({ where: { id: syncJobId }, data });
+  } catch { /* non-fatal */ }
+}
 
+export async function processGitHubIngestion(job: Job<IngestReposPayload>) {
+  const { orgId, installationId, syncJobId } = job.data;
+  logger.info({ orgId, installationId, syncJobId }, "Starting GitHub repo ingestion");
+
+  try {
+    await doIngestion(job);
+    await updateSyncJob(syncJobId, { status: SYNC_STATUS.DONE, progress: 100, completedAt: new Date() });
+  } catch (err) {
+    await updateSyncJob(syncJobId, { status: SYNC_STATUS.FAILED, error: String(err), completedAt: new Date() });
+    throw err;
+  }
+}
+
+async function doIngestion(job: Job<IngestReposPayload>) {
+  const { orgId, installationId, syncJobId } = job.data;
+
+  await updateSyncJob(syncJobId, { progress: 5 });
   const token = await getInstallationToken(installationId);
   const repos = await listRepos(token);
 
   logger.info({ orgId, repoCount: repos.length }, "Fetched repo list");
+  await updateSyncJob(syncJobId, { progress: 10 });
 
-  for (const ghRepo of repos) {
+  for (let ri = 0; ri < repos.length; ri++) {
+    const ghRepo = repos[ri];
     const [owner] = ghRepo.full_name.split("/");
 
     const repo = await prisma.repository.upsert({
@@ -128,6 +150,10 @@ export async function processGitHubIngestion(job: Job<IngestReposPayload>) {
     });
 
     logger.info({ repoId: repo.id, fileCount }, "Repo ingestion complete");
+
+    // Update progress: 10% base + 70% spread across repos
+    const repoProgress = 10 + Math.round(((ri + 1) / repos.length) * 70);
+    await updateSyncJob(syncJobId, { progress: repoProgress });
   }
 
   // Delete repos that are no longer accessible to this installation
@@ -140,6 +166,7 @@ export async function processGitHubIngestion(job: Job<IngestReposPayload>) {
   }
 
   // Dispatch dependency extraction job
+  await updateSyncJob(syncJobId, { progress: 85 });
   await job.updateProgress(80);
   logger.info({ orgId }, "GitHub ingestion done — dispatching extractDependencies");
 

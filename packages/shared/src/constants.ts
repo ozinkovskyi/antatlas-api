@@ -30,6 +30,16 @@ export const JOBS = {
   NIGHTLY_FULL_SYNC: "nightly-full-sync",
 } as const;
 
+// Sync job statuses
+export const SYNC_STATUS = {
+  ACTIVE: "active",
+  DONE: "done",
+  FAILED: "failed",
+} as const;
+
+export const SYNC_STALE_MINUTES = 10;
+
 export type QueueName = (typeof QUEUES)[keyof typeof QUEUES];
 export type JobName = (typeof JOBS)[keyof typeof JOBS];
+export type SyncStatus = (typeof SYNC_STATUS)[keyof typeof SYNC_STATUS];
 export type FreshnessScore = "fresh" | "drifting" | "stale" | "dead";

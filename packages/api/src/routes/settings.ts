@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { PrismaClient } from "@prisma/client";
 import { z } from "zod";
-import { NotFoundError, encrypt, JOBS } from "@antatlas/shared";
+import { NotFoundError, encrypt, JOBS, SYNC_STATUS } from "@antatlas/shared";
 import { config } from "../config.js";
 import { orgContext } from "../middleware/orgContext.js";
 import {
@@ -104,6 +104,12 @@ export async function settingsRoutes(fastify: FastifyInstance) {
 
     // POST /api/v1/sync — trigger manual full re-sync
     app.post("/api/v1/sync", async (request, reply) => {
+      // Duplicate guard — reject if an org-wide sync is already active
+      const existing = await prisma.syncJob.findFirst({
+        where: { orgId: request.org.id, scope: "org", status: SYNC_STATUS.ACTIVE },
+      });
+      if (existing) return reply.code(409).send({ error: "Sync already in progress" });
+
       const github = await prisma.gitHubConnection.findUnique({
         where: { orgId: request.org.id },
       });
@@ -114,9 +120,13 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       const jobs: string[] = [];
 
       if (github) {
+        const syncJob = await prisma.syncJob.create({
+          data: { orgId: request.org.id, scope: "org" },
+        });
         await githubQueue.add(JOBS.INGEST_REPOS, {
           orgId: request.org.id,
           installationId: Number(github.installationId),
+          syncJobId: syncJob.id,
         });
         jobs.push("github_ingestion");
       }

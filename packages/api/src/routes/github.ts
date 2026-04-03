@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { PrismaClient } from "@prisma/client";
 import { z } from "zod";
-import { JOBS } from "@antatlas/shared";
+import { JOBS, SYNC_STATUS, SYNC_STALE_MINUTES } from "@antatlas/shared";
 import { generateInstallUrl, verifyWebhookSignature, getInstallationToken, listInstallationRepos } from "../services/github.service.js";
 import { githubQueue, webhookQueue } from "../services/queue.service.js";
 import { orgContext } from "../middleware/orgContext.js";
@@ -94,6 +94,12 @@ export async function githubRoutes(fastify: FastifyInstance) {
       const connection = await prisma.gitHubConnection.findUnique({ where: { orgId: org.id } });
       if (!connection) return reply.code(400).send({ error: "GitHub not connected" });
 
+      // Duplicate guard — reject if an org-wide sync is already active
+      const existing = await prisma.syncJob.findFirst({
+        where: { orgId: org.id, scope: "org", status: SYNC_STATUS.ACTIVE },
+      });
+      if (existing) return reply.code(409).send({ error: "Sync already in progress" });
+
       const token = await getInstallationToken(connection.installationId);
       const ghRepos = await listInstallationRepos(token);
       const activeIds = ghRepos.map((r) => BigInt(r.id));
@@ -103,11 +109,17 @@ export async function githubRoutes(fastify: FastifyInstance) {
         where: { orgId: org.id, githubRepoId: { notIn: activeIds } },
       });
 
-      // Queue ingestion for any new repos (worker will upsert them)
+      // Create sync job row and queue ingestion
+      let syncJobId: string | null = null;
       if (ghRepos.length > 0) {
+        const syncJob = await prisma.syncJob.create({
+          data: { orgId: org.id, scope: "org" },
+        });
+        syncJobId = syncJob.id;
         await githubQueue.add(JOBS.INGEST_REPOS, {
           orgId: org.id,
           installationId: Number(connection.installationId),
+          syncJobId: syncJob.id,
         });
       }
 
@@ -117,7 +129,32 @@ export async function githubRoutes(fastify: FastifyInstance) {
         select: { id: true, name: true, fullName: true, language: true, fileCount: true, lastSyncedAt: true },
       });
 
-      return reply.send({ repos, queued: ghRepos.length > 0 });
+      return reply.send({ repos, queued: ghRepos.length > 0, syncJobId });
+    });
+
+    // GET /api/v1/github/sync-status — active/recent sync jobs for the org
+    app.get("/api/v1/github/sync-status", async (request, reply) => {
+      const org = await prisma.organization.findFirst({ where: { createdByClerkUserId: request.userId } });
+      if (!org) return reply.code(404).send({ error: "Org not found" });
+
+      // Mark stale active jobs (>10 min) as failed
+      const staleThreshold = new Date(Date.now() - SYNC_STALE_MINUTES * 60_000);
+      await prisma.syncJob.updateMany({
+        where: { orgId: org.id, status: SYNC_STATUS.ACTIVE, startedAt: { lt: staleThreshold } },
+        data: { status: SYNC_STATUS.FAILED, error: "Timed out", completedAt: new Date() },
+      });
+
+      const jobs = await prisma.syncJob.findMany({
+        where: { orgId: org.id, startedAt: { gt: new Date(Date.now() - 24 * 60 * 60_000) } },
+        orderBy: { startedAt: "desc" },
+        take: 10,
+        select: {
+          id: true, scope: true, repoId: true, status: true,
+          progress: true, error: true, startedAt: true, completedAt: true,
+        },
+      });
+
+      return reply.send({ jobs });
     });
   });
 
