@@ -29,6 +29,23 @@ function makeAppJwt(): string {
   return `${unsigned}.${sig}`;
 }
 
+export async function getInstallation(installationId: number): Promise<{ accountLogin: string; accountType: string }> {
+  const jwt = makeAppJwt();
+  const res = await fetch(
+    `https://api.github.com/app/installations/${installationId}`,
+    {
+      headers: {
+        Authorization: `Bearer ${jwt}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+    },
+  );
+  if (!res.ok) throw new Error(`Failed to get installation: ${res.status}`);
+  const data = await res.json() as { account: { login: string; type: string } };
+  return { accountLogin: data.account.login, accountType: data.account.type };
+}
+
 export async function getInstallationToken(installationId: bigint): Promise<string> {
   const jwt = makeAppJwt();
   const res = await fetch(

@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import { JOBS, SYNC_STATUS, SYNC_STALE_MINUTES } from "@antatlas/shared";
-import { generateInstallUrl, verifyWebhookSignature, getInstallationToken, listInstallationRepos } from "../services/github.service.js";
+import { generateInstallUrl, verifyWebhookSignature, getInstallationToken, getInstallation, listInstallationRepos } from "../services/github.service.js";
 import { githubQueue, webhookQueue } from "../services/queue.service.js";
 import { orgContext } from "../middleware/orgContext.js";
 import type {
@@ -166,19 +166,30 @@ export async function githubRoutes(fastify: FastifyInstance) {
     app.post("/api/v1/github/callback", async (request, reply) => {
       const body = callbackSchema.parse(request.body);
 
+      // Fetch real account info from GitHub API
+      let accountLogin = body.accountLogin;
+      let accountType = body.accountType;
+      try {
+        const installation = await getInstallation(body.installationId);
+        accountLogin = installation.accountLogin;
+        accountType = installation.accountType;
+      } catch (err) {
+        fastify.log.warn({ err }, "Could not fetch installation details from GitHub, using fallback values");
+      }
+
       await prisma.gitHubConnection.upsert({
         where: { orgId: request.org.id },
         create: {
           orgId: request.org.id,
           installationId: BigInt(body.installationId),
-          accountLogin: body.accountLogin,
-          accountType: body.accountType,
+          accountLogin,
+          accountType,
           permissions: body.permissions,
         },
         update: {
           installationId: BigInt(body.installationId),
-          accountLogin: body.accountLogin,
-          accountType: body.accountType,
+          accountLogin,
+          accountType,
           permissions: body.permissions,
         },
       });
