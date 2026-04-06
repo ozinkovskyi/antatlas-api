@@ -11,6 +11,7 @@ import { process as processFreshness } from "./jobs/computeFreshness.js";
 import { process as processWebhook } from "./jobs/processWebhook.js";
 import { process as processArchitectureBuild } from "./jobs/buildArchitecture.js";
 import { process as processSlackAlert } from "./jobs/sendSlackAlert.js";
+import { process as processDocGeneration } from "./jobs/generateDocs.js";
 
 const logger = pino({ name: "worker" });
 
@@ -34,6 +35,7 @@ new Worker(QUEUES.WEBHOOK_PROCESSING, processWebhook, { connection, concurrency:
 new Worker(QUEUES.LLM_ANALYSIS, processLLMAnalysis, { connection, concurrency: 3 });
 new Worker(QUEUES.SLACK_ALERTS, processSlackAlert, { connection, concurrency: 5 });
 new Worker(QUEUES.ARCHITECTURE_BUILD, processArchitectureBuild, { connection, concurrency: 1 });
+new Worker(QUEUES.DOC_GENERATION, processDocGeneration, { connection, concurrency: 1 });
 
 // Start scheduled jobs (nightly sync)
 await setupScheduler(connection);

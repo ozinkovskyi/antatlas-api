@@ -14,6 +14,7 @@ const SCOPES = [
   "read:user:confluence",
   "read:group:confluence",
   "search:confluence",
+  "write:page:confluence",
   "offline_access",
 ].join(" ");
 

@@ -132,6 +132,105 @@ export async function getPageContent(
   return data.body?.storage?.value ?? "";
 }
 
+export async function searchPageByTitle(
+  cloudId: string,
+  spaceId: string,
+  title: string,
+  token: string,
+): Promise<ConfluencePage | null> {
+  const url = new URL(`${baseUrl(cloudId)}/wiki/api/v2/spaces/${spaceId}/pages`);
+  url.searchParams.set("title", title);
+  url.searchParams.set("limit", "1");
+
+  const resp = await fetch(url.toString(), {
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+  });
+
+  if (!resp.ok) throw new Error(`Failed to search pages by title in space ${spaceId}: ${resp.status}`);
+
+  const data = (await resp.json()) as { results: ConfluencePage[] };
+  return data.results[0] ?? null;
+}
+
+export async function createPage(
+  cloudId: string,
+  confluenceSpaceId: string,
+  title: string,
+  bodyHtml: string,
+  token: string,
+  opts?: { parentId?: string; status?: "draft" | "current" },
+): Promise<{ id: string; title: string; _links: { webui: string } }> {
+  const url = `${baseUrl(cloudId)}/wiki/api/v2/pages`;
+
+  const body: Record<string, unknown> = {
+    spaceId: confluenceSpaceId,
+    status: opts?.status ?? "draft",
+    title,
+    body: {
+      representation: "storage",
+      value: bodyHtml,
+    },
+  };
+
+  if (opts?.parentId) {
+    body.parentId = opts.parentId;
+  }
+
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+
+  if (!resp.ok) {
+    const errBody = await resp.text();
+    throw new Error(`Failed to create Confluence page: ${resp.status} ${errBody}`);
+  }
+
+  return resp.json() as Promise<{ id: string; title: string; _links: { webui: string } }>;
+}
+
+export async function updatePage(
+  cloudId: string,
+  pageId: string,
+  title: string,
+  bodyHtml: string,
+  versionNumber: number,
+  token: string,
+): Promise<{ id: string; title: string; _links: { webui: string } }> {
+  const url = `${baseUrl(cloudId)}/wiki/api/v2/pages/${pageId}`;
+
+  const resp = await fetch(url, {
+    method: "PUT",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({
+      id: pageId,
+      status: "draft",
+      title,
+      version: { number: versionNumber + 1 },
+      body: {
+        representation: "storage",
+        value: bodyHtml,
+      },
+    }),
+  });
+
+  if (!resp.ok) {
+    const errBody = await resp.text();
+    throw new Error(`Failed to update Confluence page ${pageId}: ${resp.status} ${errBody}`);
+  }
+
+  return resp.json() as Promise<{ id: string; title: string; _links: { webui: string } }>;
+}
+
 function extractCursor(nextUrl: string): string | null {
   try {
     const url = new URL("https://placeholder.com" + nextUrl);

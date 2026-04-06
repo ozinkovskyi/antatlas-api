@@ -15,6 +15,7 @@ export const QUEUES = {
   WEBHOOK_PROCESSING: "webhook-processing",
   SLACK_ALERTS: "slack-alerts",
   ARCHITECTURE_BUILD: "architecture-build",
+  DOC_GENERATION: "doc-generation",
 } as const;
 
 // BullMQ job names within queues
@@ -28,6 +29,7 @@ export const JOBS = {
   BUILD_ARCHITECTURE: "build-architecture",
   SEND_SLACK_ALERT: "send-slack-alert",
   NIGHTLY_FULL_SYNC: "nightly-full-sync",
+  GENERATE_DOCS: "generate-docs",
 } as const;
 
 // Sync job statuses

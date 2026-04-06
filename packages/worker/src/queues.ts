@@ -19,3 +19,4 @@ export const webhookQueue = new Queue(QUEUES.WEBHOOK_PROCESSING, { connection, d
 export const llmQueue = new Queue(QUEUES.LLM_ANALYSIS, { connection, defaultJobOptions });
 export const slackQueue = new Queue(QUEUES.SLACK_ALERTS, { connection, defaultJobOptions });
 export const architectureQueue = new Queue(QUEUES.ARCHITECTURE_BUILD, { connection, defaultJobOptions });
+export const docGenerationQueue = new Queue(QUEUES.DOC_GENERATION, { connection, defaultJobOptions });

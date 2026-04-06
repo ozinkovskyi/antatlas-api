@@ -1,0 +1,375 @@
+import type { Job } from "bullmq";
+import { PrismaClient } from "@prisma/client";
+import pino from "pino";
+import type { GenerateDocsPayload } from "@antatlas/shared";
+import {
+  getValidToken,
+  searchPageByTitle,
+  createPage,
+} from "../integrations/confluence.client.js";
+import {
+  getInstallationToken,
+  getFileContent,
+} from "../integrations/github.client.js";
+import {
+  callClaudeExtended,
+  DOC_GENERATION_SYSTEM_PROMPT,
+  DOC_SECTION_PROMPTS,
+} from "../integrations/claude.client.js";
+
+const prisma = new PrismaClient();
+const logger = pino({ name: "generateDocs" });
+
+const SECTION_ORDER = [
+  "overview",
+  "architecture",
+  "tech_stack",
+  "getting_started",
+  "feature_flow",
+  "api_surface",
+  "data_model",
+  "deployment",
+  "configuration",
+  "observability",
+  "known_limitations",
+] as const;
+
+const SECTION_TITLES: Record<string, string> = {
+  overview: "Overview",
+  architecture: "Architecture",
+  tech_stack: "Tech Stack",
+  getting_started: "Getting Started",
+  feature_flow: "Feature Flow",
+  api_surface: "API Surface",
+  data_model: "Data Model",
+  deployment: "Deployment",
+  configuration: "Configuration",
+  observability: "Observability",
+  known_limitations: "Known Limitations",
+};
+
+// Detect manifest/config file based on language
+function getManifestFiles(language: string | null): string[] {
+  switch (language?.toLowerCase()) {
+    case "typescript":
+    case "javascript":
+      return ["package.json", "tsconfig.json"];
+    case "go":
+      return ["go.mod"];
+    case "python":
+      return ["pyproject.toml", "requirements.txt", "setup.py"];
+    case "rust":
+      return ["Cargo.toml"];
+    case "java":
+      return ["pom.xml", "build.gradle"];
+    default:
+      return ["package.json"];
+  }
+}
+
+// Detect entry point files based on language
+function getEntryPointFiles(language: string | null): string[] {
+  switch (language?.toLowerCase()) {
+    case "typescript":
+    case "javascript":
+      return ["src/index.ts", "src/main.ts", "src/app.ts", "src/server.ts", "index.ts"];
+    case "go":
+      return ["main.go", "cmd/main.go"];
+    case "python":
+      return ["main.py", "app.py", "src/main.py", "__main__.py"];
+    case "rust":
+      return ["src/main.rs", "src/lib.rs"];
+    default:
+      return ["src/index.ts", "index.ts"];
+  }
+}
+
+const DELAY_BETWEEN_SECTIONS_MS = 500;
+const DELAY_BETWEEN_PAGES_MS = 1000;
+
+export async function process(job: Job<GenerateDocsPayload>) {
+  const { orgId, spaceId, parentPageId, serviceNodeIds, dryRun } = job.data;
+  logger.info({ orgId, spaceId, dryRun }, "Starting doc generation");
+
+  // Load target Confluence space
+  const space = await prisma.confluenceSpace.findUnique({ where: { id: spaceId } });
+  if (!space) throw new Error(`Confluence space ${spaceId} not found`);
+  if (space.orgId !== orgId) throw new Error(`Space ${spaceId} does not belong to org ${orgId}`);
+
+  // Get Confluence token and verify write scopes
+  const { token: confluenceToken, cloudId } = await getValidToken(orgId);
+
+  const confluenceConn = await prisma.confluenceConnection.findUnique({ where: { orgId } });
+  if (!confluenceConn) throw new Error("No Confluence connection for this org");
+  if (!confluenceConn.scopes.includes("write:page:confluence")) {
+    throw new Error(
+      "Confluence write permissions required. Please reconnect Confluence in Settings to grant write access.",
+    );
+  }
+
+  // Load service nodes first so we can write pending records before any external calls
+  const serviceNodes = await prisma.serviceNode.findMany({
+    where: {
+      orgId,
+      ...(serviceNodeIds && serviceNodeIds.length > 0 ? { id: { in: serviceNodeIds } } : {}),
+    },
+  });
+
+  logger.info({ orgId, serviceCount: serviceNodes.length }, "Processing service nodes");
+
+  // Write pending records immediately so the UI can show progress
+  for (const node of serviceNodes) {
+    const title = `${node.name} \u2014 Technical Documentation`;
+    await prisma.docGeneration.upsert({
+      where: { orgId_title: { orgId, title } },
+      create: { orgId, serviceNodeId: node.id, repoId: node.repoId, spaceId, title, status: "pending" },
+      update: { status: "pending", error: null },
+    });
+  }
+
+  // Get GitHub token — mark all pending as failed if this fails
+  const githubConn = await prisma.gitHubConnection.findUnique({ where: { orgId } });
+  if (!githubConn) {
+    const err = "No GitHub connection for this org";
+    for (const node of serviceNodes) {
+      const title = `${node.name} \u2014 Technical Documentation`;
+      await prisma.docGeneration.update({ where: { orgId_title: { orgId, title } }, data: { status: "failed", error: err } });
+    }
+    throw new Error(err);
+  }
+
+  let githubToken: string;
+  try {
+    githubToken = await getInstallationToken(Number(githubConn.installationId));
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    logger.error({ err: message }, "Failed to get GitHub token — marking all pending as failed");
+    for (const node of serviceNodes) {
+      const title = `${node.name} \u2014 Technical Documentation`;
+      await prisma.docGeneration.update({ where: { orgId_title: { orgId, title } }, data: { status: "failed", error: `GitHub auth failed: ${message}` } });
+    }
+    throw err;
+  }
+
+  let created = 0;
+  let skipped = 0;
+  let failed = 0;
+
+  for (const node of serviceNodes) {
+    const title = `${node.name} \u2014 Technical Documentation`;
+
+    try {
+      // Check if we already have a recent generation
+      const existingGen = await prisma.docGeneration.findUnique({
+        where: { orgId_title: { orgId, title } },
+      });
+
+      if (existingGen?.status === "created" && existingGen.updatedAt > new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)) {
+        logger.info({ title }, "Skipping — recently generated");
+        skipped++;
+        continue;
+      }
+
+      // Check if a page already exists in Confluence (manually created)
+      const existingPage = await searchPageByTitle(cloudId, space.confluenceSpaceId, title, confluenceToken);
+      if (existingPage && !existingGen) {
+        await prisma.docGeneration.update({
+          where: { orgId_title: { orgId, title } },
+          data: { status: "skipped" },
+        });
+        logger.info({ title }, "Skipping — page already exists in Confluence");
+        skipped++;
+        continue;
+      }
+
+      // Mark as generating
+      await prisma.docGeneration.update({
+        where: { orgId_title: { orgId, title } },
+        data: { status: "generating", error: null },
+      });
+
+      // Gather source material
+      const sourceMaterial = await gatherSourceMaterial(node, githubToken);
+
+      // Generate each section via Claude
+      const sections: string[] = [];
+      for (const sectionKey of SECTION_ORDER) {
+        const sectionPrompt = DOC_SECTION_PROMPTS[sectionKey];
+        if (!sectionPrompt) continue;
+
+        const userMessage = `## Service: ${node.name}
+
+## Source Material
+${sourceMaterial}
+
+## Task
+${sectionPrompt}`;
+
+        const content = await callClaudeExtended(DOC_GENERATION_SYSTEM_PROMPT, userMessage, 4096);
+        sections.push(`<h1>${SECTION_TITLES[sectionKey]}</h1>\n${content}`);
+
+        // Rate limit between sections
+        await delay(DELAY_BETWEEN_SECTIONS_MS);
+      }
+
+      // Assemble full page
+      const now = new Date().toISOString().split("T")[0];
+      const banner = `<ac:structured-macro ac:name="info"><ac:rich-text-body><p><strong>Auto-generated by AntAtlas on ${now}.</strong> This page is a draft — review and publish when ready.</p></ac:rich-text-body></ac:structured-macro>`;
+      const fullBody = `${banner}\n\n${sections.join("\n\n")}`;
+
+      if (dryRun) {
+        logger.info({ title, bodyLength: fullBody.length }, "Dry run — not creating Confluence page");
+        await prisma.docGeneration.update({
+          where: { orgId_title: { orgId, title } },
+          data: { status: "created", generatedAt: new Date() },
+        });
+      } else {
+        // Create page in Confluence as draft
+        const page = await createPage(cloudId, space.confluenceSpaceId, title, fullBody, confluenceToken, {
+          parentId: parentPageId,
+          status: "draft",
+        });
+
+        await prisma.docGeneration.update({
+          where: { orgId_title: { orgId, title } },
+          data: { status: "created", confluencePageId: page.id, generatedAt: new Date() },
+        });
+
+        logger.info({ title, pageId: page.id }, "Confluence page created");
+      }
+
+      created++;
+
+      // Delay between services to respect Confluence rate limits
+      await delay(DELAY_BETWEEN_PAGES_MS);
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      logger.error({ title, err: errorMessage }, "Failed to generate doc for service");
+
+      await prisma.docGeneration.update({
+        where: { orgId_title: { orgId, title } },
+        data: { status: "failed", error: errorMessage },
+      });
+
+      failed++;
+    }
+  }
+
+  logger.info({ orgId, created, skipped, failed }, "Doc generation complete");
+}
+
+async function gatherSourceMaterial(
+  node: { name: string; repoId: string | null; basePath: string | null; metadata: unknown },
+  githubToken: string,
+): Promise<string> {
+  const parts: string[] = [];
+  const metadata = node.metadata as Record<string, unknown> | null;
+
+  // Basic info
+  parts.push(`### Service Info
+- Name: ${node.name}
+- Repository: ${metadata?.repoFullName ?? "unknown"}
+- Language: ${metadata?.language ?? "unknown"}
+- Base Path: ${node.basePath || "(root)"}`);
+
+  // Get repo details — repoId may be stale after re-ingestion, fall back to fullName lookup
+  const repoFullName = metadata?.repoFullName as string | undefined;
+  const repo = node.repoId
+    ? (await prisma.repository.findUnique({ where: { id: node.repoId } }) ??
+       (repoFullName ? await prisma.repository.findFirst({ where: { fullName: repoFullName } }) : null))
+    : (repoFullName ? await prisma.repository.findFirst({ where: { fullName: repoFullName } }) : null);
+  if (!repo) return parts.join("\n\n");
+
+  const [owner] = repo.fullName.split("/");
+  if (!owner) return parts.join("\n\n");
+
+  // File tree (from DB — already ingested)
+  const files = await prisma.file.findMany({
+    where: {
+      repoId: repo.id,
+      ...(node.basePath ? { path: { startsWith: node.basePath } } : {}),
+    },
+    select: { path: true, extension: true, isDoc: true },
+    take: 500,
+  });
+
+  parts.push(`### File Tree (${files.length} files)
+${files.map((f) => f.path).join("\n")}`);
+
+  // Try to read README
+  const readmePaths = node.basePath
+    ? [`${node.basePath}/README.md`, `${node.basePath}/readme.md`]
+    : ["README.md", "readme.md"];
+
+  for (const readmePath of readmePaths) {
+    try {
+      const content = await getFileContent(githubToken, owner, repo.name, readmePath);
+      parts.push(`### README.md
+${content.slice(0, 5000)}`);
+      break;
+    } catch {
+      // Not found — continue
+    }
+  }
+
+  // Try to read manifest files
+  const language = (metadata?.language as string) ?? repo.language;
+  const manifests = getManifestFiles(language);
+  for (const manifest of manifests) {
+    const manifestPath = node.basePath ? `${node.basePath}/${manifest}` : manifest;
+    try {
+      const content = await getFileContent(githubToken, owner, repo.name, manifestPath);
+      parts.push(`### ${manifest}
+${content.slice(0, 3000)}`);
+      break; // Only need first manifest found
+    } catch {
+      // Not found — continue
+    }
+  }
+
+  // Try to read entry point files
+  const entryPoints = getEntryPointFiles(language);
+  let entryFound = false;
+  for (const entry of entryPoints) {
+    const entryPath = node.basePath ? `${node.basePath}/${entry}` : entry;
+    // Check if file exists in our DB first (avoid unnecessary API calls)
+    const exists = files.some((f) => f.path === entryPath);
+    if (!exists) continue;
+
+    try {
+      const content = await getFileContent(githubToken, owner, repo.name, entryPath);
+      // Only first 200 lines
+      const truncated = content.split("\n").slice(0, 200).join("\n");
+      parts.push(`### Entry Point: ${entry}
+${truncated}`);
+      entryFound = true;
+      break;
+    } catch {
+      // Not found — continue
+    }
+  }
+
+  // If no entry point, try to read up to 2 key source files
+  if (!entryFound) {
+    const keyFiles = files
+      .filter((f) => f.extension && [".ts", ".js", ".go", ".py", ".rs"].includes(f.extension))
+      .slice(0, 2);
+
+    for (const kf of keyFiles) {
+      try {
+        const content = await getFileContent(githubToken, owner, repo.name, kf.path);
+        const truncated = content.split("\n").slice(0, 150).join("\n");
+        parts.push(`### Source: ${kf.path}
+${truncated}`);
+      } catch {
+        // Skip
+      }
+    }
+  }
+
+  return parts.join("\n\n");
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}

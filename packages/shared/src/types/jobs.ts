@@ -49,3 +49,11 @@ export interface SendSlackAlertPayload {
   prNumber: number;
   prTitle: string;
 }
+
+export interface GenerateDocsPayload {
+  orgId: string;
+  spaceId: string;
+  parentPageId?: string;
+  serviceNodeIds?: string[];
+  dryRun?: boolean;
+}

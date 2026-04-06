@@ -14,6 +14,7 @@ import { freshnessRoutes } from "./routes/freshness.js";
 import { architectureRoutes } from "./routes/architecture.js";
 import { trailsRoutes } from "./routes/trails.js";
 import { settingsRoutes } from "./routes/settings.js";
+import { docsRoutes } from "./routes/docs.js";
 
 export async function buildServer() {
   const fastify = Fastify({
@@ -48,6 +49,7 @@ export async function buildServer() {
   await fastify.register(architectureRoutes);
   await fastify.register(trailsRoutes);
   await fastify.register(settingsRoutes);
+  await fastify.register(docsRoutes);
 
   return fastify;
 }

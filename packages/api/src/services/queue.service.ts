@@ -22,3 +22,4 @@ export const webhookQueue = new Queue(QUEUES.WEBHOOK_PROCESSING, { connection })
 export const architectureQueue = new Queue(QUEUES.ARCHITECTURE_BUILD, { connection });
 export const slackQueue = new Queue(QUEUES.SLACK_ALERTS, { connection });
 export const llmQueue = new Queue(QUEUES.LLM_ANALYSIS, { connection });
+export const docGenerationQueue = new Queue(QUEUES.DOC_GENERATION, { connection });

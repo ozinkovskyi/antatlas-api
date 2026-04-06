@@ -183,12 +183,17 @@ export async function githubRoutes(fastify: FastifyInstance) {
         },
       });
 
+      const syncJob = await prisma.syncJob.create({
+        data: { orgId: request.org.id, scope: "org" },
+      });
+
       await githubQueue.add(JOBS.INGEST_REPOS, {
         orgId: request.org.id,
         installationId: body.installationId,
+        syncJobId: syncJob.id,
       });
 
-      return reply.code(202).send({ status: "ingestion_started" });
+      return reply.code(202).send({ status: "ingestion_started", syncJobId: syncJob.id });
     });
   });
 

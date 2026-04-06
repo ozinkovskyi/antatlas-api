@@ -29,6 +29,16 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
       return reply.send({ url });
     });
 
+    // GET /api/v1/confluence/spaces
+    app.get("/api/v1/confluence/spaces", async (request, reply) => {
+      const spaces = await prisma.confluenceSpace.findMany({
+        where: { orgId: request.org.id },
+        select: { id: true, confluenceSpaceId: true, key: true, name: true, type: true },
+        orderBy: { name: "asc" },
+      });
+      return reply.send({ spaces });
+    });
+
   });
 
   // GET /api/v1/confluence/status — auth only, no orgContext (returns connected:false if no org)
@@ -81,6 +91,8 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
         const encryptedAccess = encrypt(tokens.access_token, config.ENCRYPTION_KEY);
         const encryptedRefresh = encrypt(tokens.refresh_token, config.ENCRYPTION_KEY);
 
+        const existing = await prisma.confluenceConnection.findUnique({ where: { orgId }, select: { id: true } });
+
         await prisma.confluenceConnection.upsert({
           where: { orgId },
           create: {
@@ -104,7 +116,11 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
 
         await confluenceQueue.add(JOBS.INGEST_CONFLUENCE, { orgId });
 
-        return reply.redirect(`${config.FRONTEND_URL}/onboarding?confluence_connected=true`);
+        // Reconnect from settings → go back to settings; fresh connect → continue onboarding
+        const redirectTo = existing
+          ? `${config.FRONTEND_URL}/dashboard/settings?confluence_reconnected=true`
+          : `${config.FRONTEND_URL}/onboarding?confluence_connected=true`;
+        return reply.redirect(redirectTo);
       } catch (err) {
         fastify.log.error({ err }, "Confluence OAuth callback failed");
         return reply.redirect(`${config.FRONTEND_URL}/onboarding?confluence_error=callback_failed`);
