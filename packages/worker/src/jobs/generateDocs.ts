@@ -235,6 +235,43 @@ ${sectionPrompt}`;
           data: { status: "created", confluencePageId: page.id, generatedAt: new Date() },
         });
 
+        // Create ConfluencePage + DocCodeRef so the repo is no longer "undocumented"
+        // and can appear in the freshness table after the next computeFreshness run
+        const confluencePage = await prisma.confluencePage.upsert({
+          where: { spaceId_confluencePageId: { spaceId, confluencePageId: page.id } },
+          create: {
+            spaceId,
+            confluencePageId: page.id,
+            title,
+            status: "draft",
+            lastUpdatedAt: new Date(),
+          },
+          update: { title, status: "draft", lastUpdatedAt: new Date() },
+        });
+
+        const repoId = node.repoId ?? (await (async () => {
+          const meta = node.metadata as Record<string, unknown> | null;
+          const repoFullName = meta?.repoFullName as string | undefined;
+          if (!repoFullName) return null;
+          const r = await prisma.repository.findFirst({ where: { fullName: repoFullName, orgId } });
+          return r?.id ?? null;
+        })());
+
+        if (repoId) {
+          await prisma.docCodeRef.upsert({
+            where: { id: `generated-${confluencePage.id}-${repoId}` },
+            create: {
+              id: `generated-${confluencePage.id}-${repoId}`,
+              pageId: confluencePage.id,
+              repoId,
+              refType: "generated",
+              refValue: title,
+              confidence: 1.0,
+            },
+            update: {},
+          });
+        }
+
         logger.info({ title, pageId: page.id }, "Confluence page created");
       }
 
