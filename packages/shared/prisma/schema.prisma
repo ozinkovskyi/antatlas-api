@@ -345,6 +345,7 @@ model DocGeneration {
   spaceId          String?
   title            String
   status           String    @default("pending") // pending | generating | created | failed | skipped
+  progress         Int       @default(0)         // 0-100, updated per section during generation
   error            String?
   generatedAt      DateTime?
   createdAt        DateTime  @default(now())

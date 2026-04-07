@@ -67,9 +67,8 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
                   confluencePageId: true,
                   space: { select: { key: true, name: true } },
                   docCodeRefs: {
-                    select: { file: { select: { repo: { select: { name: true } } } } },
-                    take: 1,
-                    where: { fileId: { not: null } },
+                    select: { refType: true, file: { select: { repo: { select: { name: true } } } } },
+                    take: 5,
                   },
                 },
               },
@@ -94,7 +93,8 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
             staleDays: item.staleDays,
             spaceKey: item.page.space.key,
             spaceName: item.page.space.name,
-            repoName: item.page.docCodeRefs[0]?.file?.repo?.name ?? null,
+            repoName: item.page.docCodeRefs.find((r) => r.file?.repo)?.file?.repo?.name ?? null,
+            isAiGenerated: item.page.docCodeRefs.some((r) => r.refType === "generated"),
             siteUrl,
             docLastUpdatedAt: item.docLastUpdatedAt?.toISOString() ?? null,
             codeLastChangedAt: item.codeLastChangedAt?.toISOString() ?? null,
@@ -108,73 +108,14 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
       },
     );
 
-    // GET /api/v1/freshness/needs-review — docs generated as draft, not yet published
-    app.get("/api/v1/freshness/needs-review", async (request, reply) => {
-      const generations = await prisma.docGeneration.findMany({
-        where: { orgId: request.org.id, status: "created", repoId: { not: null } },
-        select: {
-          id: true,
-          title: true,
-          confluencePageId: true,
-          spaceId: true,
-          repoId: true,
-          serviceNodeId: true,
-          generatedAt: true,
-        },
-      });
-
-      // Exclude any whose Confluence page has already been published (status = "current")
-      const cfPageIds = generations.map((g) => g.confluencePageId).filter(Boolean) as string[];
-      const publishedPages = cfPageIds.length > 0
-        ? await prisma.confluencePage.findMany({
-            where: { confluencePageId: { in: cfPageIds }, status: "current" },
-            select: { confluencePageId: true },
-          })
-        : [];
-      const publishedSet = new Set(publishedPages.map((p) => p.confluencePageId));
-
-      const drafts = generations.filter((g) => !g.confluencePageId || !publishedSet.has(g.confluencePageId));
-
-      const repoIds = [...new Set(drafts.map((g) => g.repoId).filter(Boolean) as string[])];
-      const spaceIds = [...new Set(drafts.map((g) => g.spaceId).filter(Boolean) as string[])];
-
-      const [repos, spaces, confluenceConn] = await Promise.all([
-        repoIds.length > 0
-          ? prisma.repository.findMany({ where: { id: { in: repoIds } }, select: { id: true, name: true, fullName: true, language: true } })
-          : [],
-        spaceIds.length > 0
-          ? prisma.confluenceSpace.findMany({ where: { id: { in: spaceIds } }, select: { id: true, key: true, name: true } })
-          : [],
-        prisma.confluenceConnection.findUnique({ where: { orgId: request.org.id }, select: { siteUrl: true } }),
-      ]);
-
-      const repoMap = new Map(repos.map((r) => [r.id, r]));
-      const spaceMap = new Map(spaces.map((s) => [s.id, s]));
-      const siteUrl = confluenceConn?.siteUrl ?? "";
-
-      return reply.send({
-        items: drafts.map((gen) => {
-          const repo = gen.repoId ? repoMap.get(gen.repoId) : null;
-          const space = gen.spaceId ? spaceMap.get(gen.spaceId) : null;
-          return {
-            id: gen.id,
-            title: gen.title,
-            repoName: repo?.name ?? null,
-            repoFullName: repo?.fullName ?? null,
-            language: repo?.language ?? null,
-            serviceNodeId: gen.serviceNodeId,
-            confluencePageId: gen.confluencePageId,
-            spaceKey: space?.key ?? null,
-            spaceName: space?.name ?? null,
-            siteUrl,
-            generatedAt: gen.generatedAt?.toISOString() ?? null,
-          };
-        }),
-      });
-    });
-
     // GET /api/v1/freshness/undocumented — repos/services with no Confluence doc linked
     app.get("/api/v1/freshness/undocumented", async (request, reply) => {
+      // Fetch service nodes first — needed for both exclusion and response mapping
+      const allServiceNodes = await prisma.serviceNode.findMany({
+        where: { orgId: request.org.id },
+        select: { id: true, repoId: true, metadata: true },
+      });
+
       // Find repoIds that are already documented (have at least one DocCodeRef)
       const documentedRefs = await prisma.docCodeRef.findMany({
         where: { repoId: { not: null }, page: { space: { orgId: request.org.id } } },
@@ -183,14 +124,23 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
       });
       const documentedRepoIds = documentedRefs.map((r) => r.repoId).filter(Boolean) as string[];
 
-      // Also exclude repos with a doc generation in progress or already created (shown in needs-review tab)
+      // Also exclude repos with a doc generation in progress or already created.
+      // Match by repoId directly OR by serviceNodeId→repo (DocGeneration.repoId may be null
+      // when ServiceNode.repoId was stale at generation time).
       const activeGenerations = await prisma.docGeneration.findMany({
-        where: { orgId: request.org.id, status: { in: ["pending", "generating", "created"] }, repoId: { not: null } },
-        select: { repoId: true },
-        distinct: ["repoId"],
+        where: { orgId: request.org.id, status: { in: ["pending", "generating", "created"] } },
+        select: { repoId: true, serviceNodeId: true },
       });
       const generatingRepoIds = activeGenerations.map((g) => g.repoId).filter(Boolean) as string[];
-      const excludedRepoIds = [...new Set([...documentedRepoIds, ...generatingRepoIds])];
+
+      const activeServiceNodeIds = new Set(
+        activeGenerations.map((g) => g.serviceNodeId).filter(Boolean) as string[]
+      );
+      const serviceNodeRepoIds = allServiceNodes
+        .filter((n) => n.repoId && activeServiceNodeIds.has(n.id))
+        .map((n) => n.repoId as string);
+
+      const excludedRepoIds = [...new Set([...documentedRepoIds, ...generatingRepoIds, ...serviceNodeRepoIds])];
 
       // Find repos with no DocCodeRef and no active/created generation
       const undocumentedRepos = await prisma.repository.findMany({
@@ -200,13 +150,6 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         },
         select: { id: true, name: true, fullName: true, language: true },
         orderBy: { name: "asc" },
-      });
-
-      // Match service nodes by repoId first, then fall back to fullName in metadata
-      // (repoIds on service nodes may be stale after repo re-ingestion)
-      const allServiceNodes = await prisma.serviceNode.findMany({
-        where: { orgId: request.org.id },
-        select: { id: true, repoId: true, metadata: true },
       });
 
       const repoIdToServiceNode = new Map(allServiceNodes.map((n) => [n.repoId, n.id]));

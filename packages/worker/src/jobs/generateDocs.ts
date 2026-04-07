@@ -117,13 +117,24 @@ export async function process(job: Job<GenerateDocsPayload>) {
 
   logger.info({ orgId, serviceCount: serviceNodes.length }, "Processing service nodes");
 
-  // Write pending records immediately so the UI can show progress
+  // Write pending records immediately so the UI can show progress.
+  // Resolve repoId via fallback so the undocumented filter can exclude this repo even when
+  // ServiceNode.repoId is stale or null.
   for (const node of serviceNodes) {
     const title = `${node.name} \u2014 Technical Documentation`;
+    let repoId = node.repoId;
+    if (!repoId) {
+      const meta = node.metadata as Record<string, unknown> | null;
+      const repoFullName = meta?.repoFullName as string | undefined;
+      if (repoFullName) {
+        const repo = await prisma.repository.findFirst({ where: { fullName: repoFullName, orgId } });
+        repoId = repo?.id ?? null;
+      }
+    }
     await prisma.docGeneration.upsert({
       where: { orgId_title: { orgId, title } },
-      create: { orgId, serviceNodeId: node.id, repoId: node.repoId, spaceId, title, status: "pending" },
-      update: { status: "pending", error: null },
+      create: { orgId, serviceNodeId: node.id, repoId, spaceId, title, status: "pending" },
+      update: { status: "pending", progress: 0, repoId: repoId ?? undefined, error: null },
     });
   }
 
@@ -185,7 +196,7 @@ export async function process(job: Job<GenerateDocsPayload>) {
       // Mark as generating
       await prisma.docGeneration.update({
         where: { orgId_title: { orgId, title } },
-        data: { status: "generating", error: null },
+        data: { status: "generating", progress: 0, error: null },
       });
 
       // Gather source material
@@ -193,7 +204,9 @@ export async function process(job: Job<GenerateDocsPayload>) {
 
       // Generate each section via Claude
       const sections: string[] = [];
-      for (const sectionKey of SECTION_ORDER) {
+      const totalSections = SECTION_ORDER.length;
+      for (let i = 0; i < totalSections; i++) {
+        const sectionKey = SECTION_ORDER[i];
         const sectionPrompt = DOC_SECTION_PROMPTS[sectionKey];
         if (!sectionPrompt) continue;
 
@@ -208,6 +221,13 @@ ${sectionPrompt}`;
         const content = await callClaudeExtended(DOC_GENERATION_SYSTEM_PROMPT, userMessage, 4096);
         sections.push(`<h1>${SECTION_TITLES[sectionKey]}</h1>\n${content}`);
 
+        // Update progress after each section (reserve last 10% for page creation)
+        const progress = Math.round(((i + 1) / totalSections) * 90);
+        await prisma.docGeneration.update({
+          where: { orgId_title: { orgId, title } },
+          data: { progress },
+        });
+
         // Rate limit between sections
         await delay(DELAY_BETWEEN_SECTIONS_MS);
       }
@@ -221,7 +241,7 @@ ${sectionPrompt}`;
         logger.info({ title, bodyLength: fullBody.length }, "Dry run — not creating Confluence page");
         await prisma.docGeneration.update({
           where: { orgId_title: { orgId, title } },
-          data: { status: "created", generatedAt: new Date() },
+          data: { status: "created", progress: 100, generatedAt: new Date() },
         });
       } else {
         // Create page in Confluence as draft
@@ -230,22 +250,11 @@ ${sectionPrompt}`;
           status: "draft",
         });
 
-        await prisma.docGeneration.update({
-          where: { orgId_title: { orgId, title } },
-          data: { status: "created", confluencePageId: page.id, generatedAt: new Date() },
-        });
-
-        // Create ConfluencePage + DocCodeRef so the repo is no longer "undocumented"
-        // and can appear in the freshness table after the next computeFreshness run
+        // Persist ConfluencePage + DocCodeRef + FreshnessScore BEFORE marking as "created"
+        // so any failure here keeps the generation as "failed" rather than silently missing records
         const confluencePage = await prisma.confluencePage.upsert({
           where: { spaceId_confluencePageId: { spaceId, confluencePageId: page.id } },
-          create: {
-            spaceId,
-            confluencePageId: page.id,
-            title,
-            status: "draft",
-            lastUpdatedAt: new Date(),
-          },
+          create: { spaceId, confluencePageId: page.id, title, status: "draft", lastUpdatedAt: new Date() },
           update: { title, status: "draft", lastUpdatedAt: new Date() },
         });
 
@@ -271,6 +280,17 @@ ${sectionPrompt}`;
             update: {},
           });
         }
+
+        // FreshnessScore with score "fresh" makes the doc appear immediately in Doc Freshness
+        // The isAiGenerated flag (via refType="generated" on DocCodeRef) forces it into needs_review
+        await prisma.freshnessScore.create({
+          data: { orgId, pageId: confluencePage.id, score: "fresh", staleDays: 0, docLastUpdatedAt: new Date() },
+        });
+
+        await prisma.docGeneration.update({
+          where: { orgId_title: { orgId, title } },
+          data: { status: "created", progress: 100, confluencePageId: page.id, generatedAt: new Date() },
+        });
 
         logger.info({ title, pageId: page.id }, "Confluence page created");
       }
