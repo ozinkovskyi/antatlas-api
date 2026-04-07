@@ -1,8 +1,9 @@
 import type { FastifyInstance } from "fastify";
 import { PrismaClient } from "@prisma/client";
 import { z } from "zod";
-import { NotFoundError } from "@antatlas/shared";
+import { NotFoundError, JOBS } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
+import { confluenceQueue } from "../services/queue.service.js";
 
 const prisma = new PrismaClient();
 
@@ -172,6 +173,17 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
             null,
         })),
       });
+    });
+
+    // POST /api/v1/freshness/refresh — re-ingest Confluence and recompute freshness
+    app.post("/api/v1/freshness/refresh", async (request, reply) => {
+      const confluence = await prisma.confluenceConnection.findUnique({
+        where: { orgId: request.org.id },
+        select: { id: true },
+      });
+      if (!confluence) return reply.code(400).send({ error: "No Confluence connection found" });
+      await confluenceQueue.add(JOBS.INGEST_CONFLUENCE, { orgId: request.org.id });
+      return reply.code(202).send({ status: "refresh_started" });
     });
 
     // GET /api/v1/freshness/pages/:id
