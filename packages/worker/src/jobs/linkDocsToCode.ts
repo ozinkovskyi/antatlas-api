@@ -5,6 +5,8 @@ import { JOBS, type LinkDocsToCodePayload } from "@antatlas/shared";
 import { callClaude, LINKING_SYSTEM_PROMPT } from "../integrations/claude.client.js";
 import { getValidToken, getPageContent } from "../integrations/confluence.client.js";
 
+const LINK_CONCURRENCY = 3;
+
 const prisma = new PrismaClient();
 const logger = pino({ name: "linkDocsToCode" });
 
@@ -20,6 +22,19 @@ interface LLMLink {
 }
 
 export async function process(job: Job<LinkDocsToCodePayload>) {
+  try {
+    return await runLink(job);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    await prisma.confluenceConnection.update({
+      where: { orgId: job.data.orgId },
+      data: { syncStage: "done", syncFinishedAt: new Date(), syncError: message },
+    }).catch(() => {});
+    throw err;
+  }
+}
+
+async function runLink(job: Job<LinkDocsToCodePayload>) {
   const { orgId, pageIds } = job.data;
   logger.info({ orgId }, "Starting doc-code linking");
 
@@ -43,20 +58,44 @@ export async function process(job: Job<LinkDocsToCodePayload>) {
       space: { orgId },
       ...(pageIds ? { id: { in: pageIds } } : {}),
     },
-    include: { space: true },
+    select: {
+      id: true,
+      confluencePageId: true,
+      title: true,
+      content: true,
+      space: { select: { key: true } },
+    },
   });
 
   logger.info({ pageCount: pages.length }, "Processing pages for linking");
 
-  const { token: confluenceToken, cloudId } = await getValidToken(orgId);
+  // Only open a Confluence connection if some pages lack stored content
+  const missingContent = pages.filter((p) => !p.content);
+  let confluenceToken: string | null = null;
+  let cloudId: string | null = null;
+  if (missingContent.length > 0) {
+    const conn = await getValidToken(orgId);
+    confluenceToken = conn.token;
+    cloudId = conn.cloudId;
+    logger.info({ count: missingContent.length }, "Fetching content for pages not yet cached");
+  }
 
-  for (const page of pages) {
-    let content = "";
-    try {
-      content = await getPageContent(cloudId, page.confluencePageId, confluenceToken);
-    } catch {
-      content = page.title; // fallback to title only
+  async function processPage(page: (typeof pages)[0]): Promise<void> {
+    // Read from DB cache; fall back to Confluence API only if missing
+    let content = page.content ?? "";
+    if (!content && confluenceToken && cloudId) {
+      try {
+        content = await getPageContent(cloudId, page.confluencePageId, confluenceToken);
+        // Persist so future runs don't re-fetch
+        await prisma.confluencePage.update({
+          where: { id: page.id },
+          data: { content },
+        });
+      } catch {
+        content = page.title;
+      }
     }
+    if (!content) content = page.title;
 
     const refs: Array<{
       fileId: string | null;
@@ -67,7 +106,6 @@ export async function process(job: Job<LinkDocsToCodePayload>) {
     }> = [];
 
     // --- LAYER 1: Regex extraction ---
-    // GitHub URLs
     let match: RegExpExecArray | null;
     const ghRegex = new RegExp(GITHUB_URL_RE.source, GITHUB_URL_RE.flags);
     while ((match = ghRegex.exec(content)) !== null) {
@@ -87,7 +125,6 @@ export async function process(job: Job<LinkDocsToCodePayload>) {
       }
     }
 
-    // File paths
     const pathRegex = new RegExp(FILE_PATH_RE.source, FILE_PATH_RE.flags);
     while ((match = pathRegex.exec(content)) !== null) {
       const filePath = match[1];
@@ -115,7 +152,6 @@ export async function process(job: Job<LinkDocsToCodePayload>) {
       }
     }
 
-    // Space key heuristic
     const spaceKey = page.space.key.toLowerCase();
     for (const repo of repos) {
       if (
@@ -133,7 +169,6 @@ export async function process(job: Job<LinkDocsToCodePayload>) {
       try {
         const topLevelDirs = repos.map((r) => ({
           name: r.name,
-          // rough approximation
           topLevelDirs: ["src", "lib", "pkg", "cmd", "internal", "services", "handlers"],
         }));
         const userMessage = `
@@ -195,6 +230,16 @@ ${topLevelDirs.map((r) => `- ${r.name}: ${r.topLevelDirs.join(", ")}`).join("\n"
       }
     }
   }
+
+  // Process pages in parallel batches
+  for (let i = 0; i < pages.length; i += LINK_CONCURRENCY) {
+    await Promise.all(pages.slice(i, i + LINK_CONCURRENCY).map(processPage));
+  }
+
+  await prisma.confluenceConnection.update({
+    where: { orgId },
+    data: { syncStage: "computing" },
+  }).catch(() => {});
 
   // Dispatch freshness computation
   const { Queue } = await import("bullmq");

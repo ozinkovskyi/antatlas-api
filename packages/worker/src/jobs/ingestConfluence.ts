@@ -2,7 +2,7 @@ import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
 import pino from "pino";
 import { JOBS, type IngestConfluencePayload } from "@antatlas/shared";
-import { getValidToken, listSpaces, listPages } from "../integrations/confluence.client.js";
+import { getValidToken, listSpaces, listPages, getPageContent } from "../integrations/confluence.client.js";
 import { createHash } from "node:crypto";
 
 const prisma = new PrismaClient();
@@ -16,6 +16,26 @@ export async function process(job: Job<IngestConfluencePayload>) {
   const { orgId } = job.data;
   logger.info({ orgId }, "Starting Confluence ingestion");
 
+  // Mark sync stage
+  await prisma.confluenceConnection.update({
+    where: { orgId },
+    data: { syncStage: "ingesting", syncStartedAt: new Date(), syncFinishedAt: null, syncError: null },
+  });
+
+  try {
+    return await runIngest(job);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    await prisma.confluenceConnection.update({
+      where: { orgId },
+      data: { syncStage: "done", syncFinishedAt: new Date(), syncError: message },
+    });
+    throw err;
+  }
+}
+
+async function runIngest(job: Job<IngestConfluencePayload>) {
+  const { orgId } = job.data;
   const { token, cloudId } = await getValidToken(orgId);
   const spaces = await listSpaces(cloudId, token);
   logger.info({ orgId, spaceCount: spaces.length }, "Fetched Confluence spaces");
@@ -37,28 +57,63 @@ export async function process(job: Job<IngestConfluencePayload>) {
 
     logger.info({ spaceKey: space.key, pageCount: pages.length }, "Upserting pages");
 
-    const BATCH_SIZE = 50;
-    for (let i = 0; i < pages.length; i += BATCH_SIZE) {
-      const batch = pages.slice(i, i + BATCH_SIZE);
-      await prisma.$transaction(
-        batch.map((page) => {
-          const contentHash = page.body?.storage?.value
-            ? hashContent(page.body.storage.value)
-            : undefined;
+    // Load existing hashes to skip re-fetching content for unchanged pages
+    const existingPages = await prisma.confluencePage.findMany({
+      where: { spaceId: dbSpace.id },
+      select: { confluencePageId: true, contentHash: true },
+    });
+    const existingHashMap = new Map(existingPages.map((p) => [p.confluencePageId, p.contentHash]));
+
+    // Fetch content for all pages in parallel (up to 5 at a time) — skip if hash unchanged
+    const CONCURRENCY = 5;
+    for (let i = 0; i < pages.length; i += CONCURRENCY) {
+      const chunk = pages.slice(i, i + CONCURRENCY);
+      await Promise.all(
+        chunk.map(async (page) => {
           const lastUpdatedAt = page.version.createdAt ? new Date(page.version.createdAt) : undefined;
 
-          return prisma.confluencePage.upsert({
+          // Only fetch full content if the page is new or the version changed
+          const existingHash = existingHashMap.get(page.id);
+          const isNew = existingHash === undefined;
+          const versionChanged = page.version.createdAt
+            ? new Date(page.version.createdAt) > (new Date(0))
+            : false;
+
+          let content: string | undefined;
+          let contentHash: string | undefined;
+          if (isNew || versionChanged) {
+            try {
+              content = await getPageContent(cloudId, page.id, token);
+              contentHash = content ? hashContent(content) : undefined;
+              // Skip DB write if content identical (same hash)
+              if (!isNew && contentHash === existingHash) {
+                content = undefined;
+                contentHash = undefined;
+              }
+            } catch (err) {
+              logger.warn({ err, pageId: page.id }, "Failed to fetch page content, skipping");
+            }
+          }
+
+          await prisma.confluencePage.upsert({
             where: { spaceId_confluencePageId: { spaceId: dbSpace.id, confluencePageId: page.id } },
             create: {
               spaceId: dbSpace.id,
               confluencePageId: page.id,
               title: page.title,
               contentHash,
+              content,
               lastUpdatedAt,
               parentPageId: page.parentId,
               status: page.status,
             },
-            update: { title: page.title, contentHash, lastUpdatedAt, parentPageId: page.parentId, status: page.status },
+            update: {
+              title: page.title,
+              lastUpdatedAt,
+              parentPageId: page.parentId,
+              status: page.status,
+              ...(contentHash !== undefined ? { contentHash, content } : {}),
+            },
           });
         }),
       );
@@ -67,7 +122,7 @@ export async function process(job: Job<IngestConfluencePayload>) {
 
   await prisma.confluenceConnection.update({
     where: { orgId },
-    data: { lastSyncedAt: new Date() },
+    data: { lastSyncedAt: new Date(), syncStage: "linking" },
   });
 
   // Dispatch link-docs-to-code job

@@ -179,9 +179,25 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
     app.post("/api/v1/freshness/refresh", async (request, reply) => {
       const confluence = await prisma.confluenceConnection.findUnique({
         where: { orgId: request.org.id },
-        select: { id: true },
+        select: { id: true, syncStage: true, syncStartedAt: true },
       });
       if (!confluence) return reply.code(400).send({ error: "No Confluence connection found" });
+
+      // Dedup: if a sync is already in flight, return its start time instead of enqueueing a duplicate
+      const inFlight = ["ingesting", "linking", "computing"].includes(confluence.syncStage);
+      if (inFlight) {
+        return reply.code(200).send({
+          status: "already_running",
+          startedAt: confluence.syncStartedAt,
+          stage: confluence.syncStage,
+        });
+      }
+
+      // Eagerly mark stage so a second click before the worker picks up the job is also dedup'd
+      await prisma.confluenceConnection.update({
+        where: { orgId: request.org.id },
+        data: { syncStage: "ingesting", syncStartedAt: new Date(), syncFinishedAt: null, syncError: null },
+      });
       await confluenceQueue.add(JOBS.INGEST_CONFLUENCE, { orgId: request.org.id });
       return reply.code(202).send({ status: "refresh_started" });
     });

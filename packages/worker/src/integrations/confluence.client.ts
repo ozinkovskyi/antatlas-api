@@ -96,7 +96,6 @@ export async function listPages(
   do {
     const url = new URL(`${baseUrl(cloudId)}/wiki/api/v2/spaces/${spaceId}/pages`);
     url.searchParams.set("limit", "250");
-    url.searchParams.set("body-format", "storage");
     if (cursor) url.searchParams.set("cursor", cursor);
 
     const resp = await fetch(url.toString(), {

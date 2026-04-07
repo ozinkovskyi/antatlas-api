@@ -129,6 +129,10 @@ model ConfluenceConnection {
   tokenExpiresAt DateTime
   scopes         String[]
   lastSyncedAt   DateTime?
+  syncStage      String    @default("idle")
+  syncStartedAt  DateTime?
+  syncFinishedAt DateTime?
+  syncError      String?
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 
@@ -160,6 +164,7 @@ model ConfluencePage {
   confluencePageId String
   title            String
   contentHash      String?
+  content          String?
   lastUpdatedAt    DateTime?
   lastUpdatedBy    String?
   parentPageId     String?

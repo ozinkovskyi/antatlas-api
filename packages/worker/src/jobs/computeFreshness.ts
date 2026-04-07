@@ -8,6 +8,19 @@ const prisma = new PrismaClient();
 const logger = pino({ name: "computeFreshness" });
 
 export async function process(job: Job<ComputeFreshnessPayload>) {
+  try {
+    return await runCompute(job);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    await prisma.confluenceConnection.update({
+      where: { orgId: job.data.orgId },
+      data: { syncStage: "done", syncFinishedAt: new Date(), syncError: message },
+    }).catch(() => {});
+    throw err;
+  }
+}
+
+async function runCompute(job: Job<ComputeFreshnessPayload>) {
   const { orgId, pageIds } = job.data;
   logger.info({ orgId }, "Starting freshness computation");
 
@@ -25,8 +38,9 @@ export async function process(job: Job<ComputeFreshnessPayload>) {
   });
 
   const downgrades: Array<{ orgId: string; pageId: string; previousScore: string; newScore: string }> = [];
+  const FRESHNESS_CONCURRENCY = 3;
 
-  for (const page of pages) {
+  async function processPage(page: (typeof pages)[0]): Promise<void> {
     // Get all linked files with commit dates
     const linkedFiles = page.docCodeRefs
       .filter((ref) => ref.file !== null)
@@ -112,6 +126,11 @@ export async function process(job: Job<ComputeFreshnessPayload>) {
     }
   }
 
+  // Process all pages in parallel batches
+  for (let i = 0; i < pages.length; i += FRESHNESS_CONCURRENCY) {
+    await Promise.all(pages.slice(i, i + FRESHNESS_CONCURRENCY).map(processPage));
+  }
+
   // Dispatch Slack alerts for downgrades
   if (downgrades.length > 0) {
     const { Queue } = await import("bullmq");
@@ -129,6 +148,11 @@ export async function process(job: Job<ComputeFreshnessPayload>) {
     }
     await slackQueue.close();
   }
+
+  await prisma.confluenceConnection.update({
+    where: { orgId },
+    data: { syncStage: "done", syncFinishedAt: new Date(), syncError: null },
+  }).catch(() => {});
 
   logger.info({ orgId, pageCount: pages.length, downgrades: downgrades.length }, "Freshness computation complete");
 }

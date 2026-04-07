@@ -51,12 +51,29 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
 
       const connection = await prisma.confluenceConnection.findUnique({
         where: { orgId: org.id },
-        select: { id: true, siteUrl: true, lastSyncedAt: true },
+        select: {
+          id: true,
+          siteUrl: true,
+          lastSyncedAt: true,
+          syncStage: true,
+          syncStartedAt: true,
+          syncFinishedAt: true,
+          syncError: true,
+        },
       });
 
       return reply.send({
         connected: !!connection,
-        ...(connection ? { siteUrl: connection.siteUrl, lastSyncedAt: connection.lastSyncedAt } : {}),
+        ...(connection
+          ? {
+              siteUrl: connection.siteUrl,
+              lastSyncedAt: connection.lastSyncedAt,
+              syncStage: connection.syncStage,
+              syncStartedAt: connection.syncStartedAt,
+              syncFinishedAt: connection.syncFinishedAt,
+              syncError: connection.syncError,
+            }
+          : {}),
       });
     });
   });
