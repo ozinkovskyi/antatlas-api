@@ -66,6 +66,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
                 select: {
                   title: true,
                   confluencePageId: true,
+                  status: true,
                   space: { select: { key: true, name: true } },
                   docCodeRefs: {
                     select: { refType: true, file: { select: { repo: { select: { name: true } } } } },
@@ -96,6 +97,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
             spaceName: item.page.space.name,
             repoName: item.page.docCodeRefs.find((r) => r.file?.repo)?.file?.repo?.name ?? null,
             isAiGenerated: item.page.docCodeRefs.some((r) => r.refType === "generated"),
+            isDraft: item.page.status === "draft",
             siteUrl,
             docLastUpdatedAt: item.docLastUpdatedAt?.toISOString() ?? null,
             codeLastChangedAt: item.codeLastChangedAt?.toISOString() ?? null,

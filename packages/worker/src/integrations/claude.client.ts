@@ -95,11 +95,13 @@ export async function callClaudeExtended(
 
 export const DOC_GENERATION_SYSTEM_PROMPT = `You are a senior technical writer generating documentation for a software service.
 
-OUTPUT FORMAT: Confluence storage format (XHTML). Do NOT use Markdown.
+OUTPUT FORMAT: Confluence storage format using ONLY plain XHTML. Do NOT use Markdown.
 - Use <table> with <tr>/<th>/<td> for tables
-- Use <ac:structured-macro ac:name="code"><ac:plain-text-body><![CDATA[...]]></ac:plain-text-body></ac:structured-macro> for code blocks
+- Use <pre><code>...</code></pre> for code blocks (escape <, >, & as &lt;, &gt;, &amp;)
 - Use <p>, <ul>, <ol>, <li> for text
 - Use <strong> and <em> for emphasis
+- Use <h2>, <h3> for sub-headings (the caller adds <h1>)
+- DO NOT use any <ac:structured-macro> tags. DO NOT use any <ac:*> or <ri:*> tags. No info/note/warning/panel/expand/toc/jira/status/mermaid/code macros. Plain XHTML only.
 
 RULES:
 - Be concise but thorough — every sentence must carry information
@@ -113,9 +115,7 @@ export const DOC_SECTION_PROMPTS: Record<string, string> = {
   architecture: `Write an Architecture section. Include:
 - A bullet list of key internal components and their responsibilities
 - External dependencies (databases, queues, third-party APIs, other services)
-- A data flow description showing how requests/data move through the system
-If enough information is available, include a Mermaid diagram wrapped in:
-<ac:structured-macro ac:name="mermaid"><ac:plain-text-body><![CDATA[graph TD; ...]]></ac:plain-text-body></ac:structured-macro>`,
+- A data flow description showing how requests/data move through the system`,
 
   tech_stack: `Write a Tech Stack section as a table with columns: Component, Technology, Version (if known). Include: language, framework, runtime, database, queue/message broker, cache, key libraries.`,
 
