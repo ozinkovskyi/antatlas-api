@@ -1,7 +1,7 @@
 import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
 import pino from "pino";
-import type { BuildArchitecturePayload } from "@antatlas/shared";
+import { JOBS, QUEUES, type BuildArchitecturePayload } from "@antatlas/shared";
 
 const prisma = new PrismaClient();
 const logger = pino({ name: "buildArchitecture" });
@@ -155,4 +155,18 @@ export async function process(job: Job<BuildArchitecturePayload>) {
   }
 
   logger.info({ orgId, nodeCount: allNodes.length }, "Architecture build complete");
+
+  // Re-link docs ↔ code now that repo data is fresh.
+  // No-op if the org hasn't connected Confluence yet.
+  const conf = await prisma.confluenceConnection.findUnique({ where: { orgId } });
+  if (conf) {
+    const { Queue } = await import("bullmq");
+    const { config } = await import("../config.js");
+    const llmQueue = new Queue(QUEUES.LLM_ANALYSIS, {
+      connection: { host: config.REDIS_HOST, port: config.REDIS_PORT },
+    });
+    await llmQueue.add(JOBS.LINK_DOCS_TO_CODE, { orgId });
+    await llmQueue.close();
+    logger.info({ orgId }, "Dispatched link-docs-to-code after architecture build");
+  }
 }

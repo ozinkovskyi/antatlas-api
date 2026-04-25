@@ -69,6 +69,14 @@ async function runLink(job: Job<LinkDocsToCodePayload>) {
 
   logger.info({ pageCount: pages.length }, "Processing pages for linking");
 
+  // Wipe stale refs for these pages so re-linking reflects the current repo set
+  // (e.g. when a new repo was just connected). Idempotent across runs.
+  if (pages.length > 0) {
+    await prisma.docCodeRef.deleteMany({
+      where: { pageId: { in: pages.map((p) => p.id) } },
+    });
+  }
+
   // Only open a Confluence connection if some pages lack stored content
   const missingContent = pages.filter((p) => !p.content);
   let confluenceToken: string | null = null;
@@ -164,8 +172,9 @@ async function runLink(job: Job<LinkDocsToCodePayload>) {
       }
     }
 
-    // --- LAYER 3: LLM pass (only if < 2 refs from layers 1-2) ---
-    if (refs.length < 2) {
+    // --- LAYER 3: LLM pass (only if deterministic layers covered < 2 distinct repos) ---
+    const distinctRepoCount = new Set(refs.map((r) => r.repoId).filter(Boolean)).size;
+    if (distinctRepoCount < 2) {
       try {
         const topLevelDirs = repos.map((r) => ({
           name: r.name,
