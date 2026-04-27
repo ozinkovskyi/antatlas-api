@@ -9,6 +9,9 @@ export * from "./utils/crypto.js";
 export * from "./utils/dates.js";
 export * from "./utils/matchSignals.js";
 
+// Matching
+export * from "./matching/match_decision_engine.js";
+
 // Types
 export type * from "./types/api.js";
 export type * from "./types/db.js";
