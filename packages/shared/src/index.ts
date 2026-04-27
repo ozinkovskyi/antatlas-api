@@ -11,6 +11,8 @@ export * from "./utils/matchSignals.js";
 
 // Matching
 export * from "./matching/match_decision_engine.js";
+export * from "./matching/matchReview.js";
+export * from "./matching/freshnessEligibility.js";
 
 // Types
 export type * from "./types/api.js";
