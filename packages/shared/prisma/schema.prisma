@@ -34,6 +34,7 @@ model Organization {
   docGenerations        DocGeneration[]
   docSources            DocSource[]
   docCodeMatches        DocCodeMatch[]
+  matchSignals          MatchSignal[]
 
   @@map("organizations")
 }
@@ -451,14 +452,54 @@ model DocCodeMatch {
   createdAt       DateTime       @default(now())
   updatedAt       DateTime       @updatedAt
 
-  org       Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
-  docSource DocSource    @relation(fields: [docSourceId], references: [id], onDelete: Cascade)
-  repo      Repository?  @relation(fields: [repoId], references: [id], onDelete: SetNull)
-  service   ServiceNode? @relation(fields: [serviceId], references: [id], onDelete: SetNull)
+  org       Organization  @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  docSource DocSource     @relation(fields: [docSourceId], references: [id], onDelete: Cascade)
+  repo      Repository?   @relation(fields: [repoId], references: [id], onDelete: SetNull)
+  service   ServiceNode?  @relation(fields: [serviceId], references: [id], onDelete: SetNull)
+  signals   MatchSignal[]
 
   @@index([orgId, status])
   @@index([orgId, docType])
   @@index([docSourceId])
   @@index([repoId])
   @@map("doc_code_matches")
+}
+
+// ============================================================
+// MATCH SIGNAL (evidence — score is derived, not authoritative)
+// ============================================================
+
+enum SignalType {
+  repo_name
+  repo_url
+  service_name
+  spec_endpoint
+  spec_schema
+  operation_id
+  codeowners
+  file_path
+  package_name
+  doc_link
+  manual_override
+  llm_semantic_support
+}
+
+model MatchSignal {
+  id               String     @id @default(uuid())
+  orgId            String
+  matchId          String
+  type             SignalType
+  source           String
+  value            String
+  weight           Float
+  evidenceText     String?
+  evidenceLocation String?
+  createdAt        DateTime   @default(now())
+
+  org   Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  match DocCodeMatch @relation(fields: [matchId], references: [id], onDelete: Cascade)
+
+  @@index([matchId])
+  @@index([orgId, type])
+  @@map("match_signals")
 }

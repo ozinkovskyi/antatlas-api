@@ -7,6 +7,7 @@ export * from "./errors.js";
 // Utils
 export * from "./utils/crypto.js";
 export * from "./utils/dates.js";
+export * from "./utils/matchSignals.js";
 
 // Types
 export type * from "./types/api.js";
