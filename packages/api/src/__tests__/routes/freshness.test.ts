@@ -4,6 +4,9 @@ const mockPrisma = vi.hoisted(() => ({
   organization: { findFirst: vi.fn(), create: vi.fn() },
   freshnessScore: { groupBy: vi.fn(), findMany: vi.fn(), count: vi.fn(), findFirst: vi.fn() },
   docFreshnessState: { count: vi.fn(), findMany: vi.fn(), findUnique: vi.fn() },
+  docCodeMatch: { findMany: vi.fn() },
+  docCodeRef: { findMany: vi.fn() },
+  docGeneration: { findMany: vi.fn() },
   confluencePage: { findMany: vi.fn() },
   repository: { findMany: vi.fn(), findFirst: vi.fn() },
   file: { findMany: vi.fn() },
@@ -13,7 +16,7 @@ const mockPrisma = vi.hoisted(() => ({
   slackConnection: { upsert: vi.fn(), findFirst: vi.fn() },
   champion: { create: vi.fn(), delete: vi.fn(), findMany: vi.fn() },
   gitHubConnection: { findFirst: vi.fn(), upsert: vi.fn() },
-  confluenceConnection: { findFirst: vi.fn(), findUnique: vi.fn() },
+  confluenceConnection: { findFirst: vi.fn(), findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
 }));
 
 vi.mock("@prisma/client", () => ({
@@ -47,6 +50,9 @@ function setupAuth() {
   mockPrisma.docFreshnessState.count.mockResolvedValue(0);
   mockPrisma.docFreshnessState.findMany.mockResolvedValue([]);
   mockPrisma.docFreshnessState.findUnique.mockResolvedValue(null);
+  mockPrisma.docCodeMatch.findMany.mockResolvedValue([]);
+  mockPrisma.docCodeRef.findMany.mockResolvedValue([]);
+  mockPrisma.docGeneration.findMany.mockResolvedValue([]);
   mockPrisma.confluenceConnection.findUnique.mockResolvedValue(null);
 }
 
@@ -193,6 +199,74 @@ describe("GET /api/v1/freshness/pages", () => {
     expect(body.items[0].reason).toBeNull();
     await app.close();
   });
+
+  // M7 — when a doc's match is in an untrusted status (needs_review/rejected/deferred),
+  // computeDocFreshness writes a DocFreshnessState row with state="unknown" rather than
+  // skipping it. The route must surface that "unknown" verbatim AND must not attach a
+  // repoName (the trust gate filters needs_review/rejected/deferred/unmapped out of the
+  // repo-badge derivation). Failure mode this guards against: a needs_review match
+  // leaking through with a repo badge would mislead the user into believing the link
+  // was confirmed.
+  it("M7 — returns state='unknown' and no repoName for an untrusted match (still exposes matchId)", async () => {
+    mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
+    mockPrisma.freshnessScore.count.mockResolvedValue(1);
+    mockPrisma.docFreshnessState.findMany.mockResolvedValue([
+      { docSourceId: "ds-1", state: "unknown", reason: "match status not trusted" },
+    ]);
+    // The route now fetches all matches (any status) so the panel can be opened on
+    // needs_review rows. The trust gate is enforced in-memory: only auto_linked/confirmed
+    // surface a repoName.
+    mockPrisma.docCodeMatch.findMany.mockResolvedValue([
+      { id: "match-untrusted", docSourceId: "ds-1", status: "needs_review", repo: { name: "acme/api" } },
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/freshness/pages" });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.items[0].state).toBe("unknown");
+    expect(body.items[0].reason).toBe("match status not trusted");
+    expect(body.items[0].repoName).toBeNull();
+    // matchId is still exposed so the UI can navigate to /api/v1/matches/:id/evidence.
+    expect(body.items[0].matchId).toBe("match-untrusted");
+    await app.close();
+  });
+
+  // T3 — auto_linked/confirmed matches expose both matchId and repoName. The matchId
+  // is the load-bearing field the freshness UI uses to fetch evidence on row expand.
+  it("T3 — exposes matchId and repoName for trusted (auto_linked) matches", async () => {
+    mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
+    mockPrisma.freshnessScore.count.mockResolvedValue(1);
+    mockPrisma.docFreshnessState.findMany.mockResolvedValue([
+      { docSourceId: "ds-1", state: "fresh", reason: null },
+    ]);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValue([
+      { id: "match-trusted", docSourceId: "ds-1", status: "auto_linked", repo: { name: "acme/api" } },
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/freshness/pages" });
+
+    const body = JSON.parse(res.body);
+    expect(body.items[0].matchId).toBe("match-trusted");
+    expect(body.items[0].repoName).toBe("acme/api");
+    await app.close();
+  });
+
+  it("T3 — matchId is null when the page has no DocCodeMatch yet", async () => {
+    mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
+    mockPrisma.freshnessScore.count.mockResolvedValue(1);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValue([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/freshness/pages" });
+
+    const body = JSON.parse(res.body);
+    expect(body.items[0].matchId).toBeNull();
+    expect(body.items[0].repoName).toBeNull();
+    await app.close();
+  });
 });
 
 describe("GET /api/v1/freshness/pages/:id", () => {
@@ -273,6 +347,76 @@ describe("GET /api/v1/freshness/pages/:id", () => {
         where: { orgId_docSourceId: { orgId: "org-1", docSourceId: "ds-3" } },
       })
     );
+    await app.close();
+  });
+});
+
+describe("POST /api/v1/freshness/refresh", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setupAuth();
+  });
+
+  it("returns 400 when no Confluence connection is configured", async () => {
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue(null);
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "POST", url: "/api/v1/freshness/refresh" });
+    expect(res.statusCode).toBe(400);
+    await app.close();
+  });
+
+  it("claims the sync via updateMany guard and returns 202 when stage is terminal", async () => {
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({ id: "cc-1" });
+    mockPrisma.confluenceConnection.updateMany.mockResolvedValue({ count: 1 });
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "POST", url: "/api/v1/freshness/refresh" });
+
+    expect(res.statusCode).toBe(202);
+    expect(JSON.parse(res.body).status).toBe("refresh_started");
+    // T11: claim guard accepts EITHER terminal stage OR a stale in-flight stage past TTL.
+    const call = mockPrisma.confluenceConnection.updateMany.mock.calls[0]?.[0];
+    expect(call.where.orgId).toBe("org-1");
+    expect(call.where.OR[0]).toEqual({ syncStage: { notIn: ["ingesting", "linking", "computing"] } });
+    expect(call.where.OR[1].syncStage).toEqual({ in: ["ingesting", "linking", "computing"] });
+    expect(call.where.OR[1].syncStartedAt.lt).toBeInstanceOf(Date);
+    await app.close();
+  });
+
+  it("T11: takes over a stuck in-flight sync after TTL — claim guard's OR branch fires", async () => {
+    // Simulate: a previous worker crashed mid-flight 45 minutes ago. The TTL branch in the
+    // claim's where clause (syncStage in_flight AND syncStartedAt < now - 30m) lets a new
+    // refresh succeed instead of being permanently blocked.
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({ id: "cc-1" });
+    mockPrisma.confluenceConnection.updateMany.mockResolvedValue({ count: 1 });
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "POST", url: "/api/v1/freshness/refresh" });
+
+    expect(res.statusCode).toBe(202);
+    expect(JSON.parse(res.body).status).toBe("refresh_started");
+    // The OR clause's stale-takeover predicate compares syncStartedAt to ~30 min ago.
+    const call = mockPrisma.confluenceConnection.updateMany.mock.calls[0]?.[0];
+    const cutoff: Date = call.where.OR[1].syncStartedAt.lt;
+    const elapsedMs = Date.now() - cutoff.getTime();
+    expect(elapsedMs).toBeGreaterThanOrEqual(30 * 60 * 1000 - 1000);
+    expect(elapsedMs).toBeLessThanOrEqual(30 * 60 * 1000 + 1000);
+    await app.close();
+  });
+
+  it("returns already_running with current stage when claim fails (TOCTOU guard)", async () => {
+    mockPrisma.confluenceConnection.findUnique
+      .mockResolvedValueOnce({ id: "cc-1" })
+      .mockResolvedValueOnce({ syncStage: "linking", syncStartedAt: new Date("2024-06-01") });
+    mockPrisma.confluenceConnection.updateMany.mockResolvedValue({ count: 0 });
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "POST", url: "/api/v1/freshness/refresh" });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.status).toBe("already_running");
+    expect(body.stage).toBe("linking");
     await app.close();
   });
 });

@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
-import { PrismaClient } from "@prisma/client";
+import { PrismaClient, type MatchStatus } from "@prisma/client";
 import { z } from "zod";
-import { NotFoundError, JOBS } from "@antatlas/shared";
+import { NotFoundError, JOBS, isFreshnessEligible } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
 import { confluenceQueue } from "../services/queue.service.js";
 
@@ -74,9 +74,13 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
                   status: true,
                   docSourceId: true,
                   space: { select: { key: true, name: true } },
+                  // Only `generated` refs are still read here — they carry the
+                  // "this page was AI-drafted" flag. Repo badges now come from
+                  // DocCodeMatch (trusted statuses only) below.
                   docCodeRefs: {
-                    select: { refType: true, file: { select: { repo: { select: { name: true } } } } },
-                    take: 5,
+                    where: { refType: "generated" },
+                    select: { refType: true },
+                    take: 1,
                   },
                 },
               },
@@ -92,21 +96,47 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         const docSourceIds = items
           .map((it) => it.page.docSourceId)
           .filter((id): id is string => Boolean(id));
-        const freshnessStates = docSourceIds.length
-          ? await prisma.docFreshnessState.findMany({
-              where: { orgId: request.org.id, docSourceId: { in: docSourceIds } },
-              select: { docSourceId: true, state: true, reason: true },
-            })
-          : [];
+        // Fetch ALL matches (any status) so we can expose matchId for the evidence panel,
+        // then enforce the trust gate in-memory when deriving repoName. Doing both in one
+        // query saves a round-trip vs. splitting trusted-only and matchId queries.
+        const [freshnessStates, matches] = docSourceIds.length
+          ? await Promise.all([
+              prisma.docFreshnessState.findMany({
+                where: { orgId: request.org.id, docSourceId: { in: docSourceIds } },
+                select: { docSourceId: true, state: true, reason: true },
+              }),
+              prisma.docCodeMatch.findMany({
+                where: {
+                  orgId: request.org.id,
+                  docSourceId: { in: docSourceIds },
+                },
+                select: { id: true, docSourceId: true, status: true, repo: { select: { name: true } } },
+              }),
+            ])
+          : [[], []];
         const stateByDocSourceId = new Map(
           freshnessStates.map((s) => [s.docSourceId, { state: s.state, reason: s.reason }]),
         );
+        // First match per docSourceId wins; T5 will add a unique constraint making this unambiguous.
+        const matchByDocSourceId = new Map<string, { id: string; status: MatchStatus; repoName: string | null }>();
+        for (const m of matches) {
+          if (matchByDocSourceId.has(m.docSourceId)) continue;
+          matchByDocSourceId.set(m.docSourceId, {
+            id: m.id,
+            status: m.status,
+            repoName: m.repo?.name ?? null,
+          });
+        }
 
         const siteUrl = confluenceConn?.siteUrl ?? "";
 
         return reply.send({
           items: items.map((item) => {
             const dfs = item.page.docSourceId ? stateByDocSourceId.get(item.page.docSourceId) : undefined;
+            const match = item.page.docSourceId ? matchByDocSourceId.get(item.page.docSourceId) : undefined;
+            // Trust gate: only auto_linked/confirmed matches surface a repo badge.
+            const repoName =
+              match && isFreshnessEligible(match.status) ? match.repoName : null;
             return {
               id: item.id,
               pageId: item.pageId,
@@ -118,7 +148,8 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
               staleDays: item.staleDays,
               spaceKey: item.page.space.key,
               spaceName: item.page.space.name,
-              repoName: item.page.docCodeRefs.find((r) => r.file?.repo)?.file?.repo?.name ?? null,
+              matchId: match?.id ?? null,
+              repoName,
               isAiGenerated: item.page.docCodeRefs.some((r) => r.refType === "generated"),
               isDraft: item.page.status === "draft",
               siteUrl,
@@ -205,25 +236,49 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
     app.post("/api/v1/freshness/refresh", async (request, reply) => {
       const confluence = await prisma.confluenceConnection.findUnique({
         where: { orgId: request.org.id },
-        select: { id: true, syncStage: true, syncStartedAt: true },
+        select: { id: true },
       });
       if (!confluence) return reply.code(400).send({ error: "No Confluence connection found" });
 
-      // Dedup: if a sync is already in flight, return its start time instead of enqueueing a duplicate
-      const inFlight = ["ingesting", "linking", "computing"].includes(confluence.syncStage);
-      if (inFlight) {
+      // Atomic claim: only the request that flips the row from a terminal stage wins.
+      // updateMany with a status-guard where clause closes the TOCTOU window between
+      // "is in flight?" and "set in flight" — concurrent clicks see count=0 and bail.
+      // T11: a worker crash can leave syncStage stuck in an in-flight state forever.
+      // Allow takeover if the in-flight claim is older than STUCK_AFTER_MS so a
+      // dead sync doesn't permanently block refreshes.
+      const STUCK_AFTER_MS = 30 * 60 * 1000;
+      const stuckBefore = new Date(Date.now() - STUCK_AFTER_MS);
+      const claim = await prisma.confluenceConnection.updateMany({
+        where: {
+          orgId: request.org.id,
+          OR: [
+            { syncStage: { notIn: ["ingesting", "linking", "computing"] } },
+            {
+              syncStage: { in: ["ingesting", "linking", "computing"] },
+              syncStartedAt: { lt: stuckBefore },
+            },
+          ],
+        },
+        data: {
+          syncStage: "ingesting",
+          syncStartedAt: new Date(),
+          syncFinishedAt: null,
+          syncError: null,
+        },
+      });
+
+      if (claim.count === 0) {
+        const current = await prisma.confluenceConnection.findUnique({
+          where: { orgId: request.org.id },
+          select: { syncStage: true, syncStartedAt: true },
+        });
         return reply.code(200).send({
           status: "already_running",
-          startedAt: confluence.syncStartedAt,
-          stage: confluence.syncStage,
+          startedAt: current?.syncStartedAt ?? null,
+          stage: current?.syncStage ?? null,
         });
       }
 
-      // Eagerly mark stage so a second click before the worker picks up the job is also dedup'd
-      await prisma.confluenceConnection.update({
-        where: { orgId: request.org.id },
-        data: { syncStage: "ingesting", syncStartedAt: new Date(), syncFinishedAt: null, syncError: null },
-      });
       await confluenceQueue.add(JOBS.INGEST_CONFLUENCE, { orgId: request.org.id });
       return reply.code(202).send({ status: "refresh_started" });
     });
