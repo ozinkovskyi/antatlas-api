@@ -16,6 +16,8 @@ import {
   DOC_GENERATION_SYSTEM_PROMPT,
   DOC_SECTION_PROMPTS,
 } from "../integrations/claude.client.js";
+import { decide } from "@antatlas/shared";
+import { persistMatchDecision } from "../matching/persistMatchDecision.js";
 
 const prisma = new PrismaClient();
 const logger = pino({ name: "generateDocs" });
@@ -267,6 +269,7 @@ ${sectionPrompt}`;
         })());
 
         if (repoId) {
+          // Back-compat: legacy DocCodeRef row keeps the freshness route's `isAiGenerated` flag working.
           await prisma.docCodeRef.upsert({
             where: { id: `generated-${confluencePage.id}-${repoId}` },
             create: {
@@ -278,6 +281,50 @@ ${sectionPrompt}`;
               confidence: 1.0,
             },
             update: {},
+          });
+
+          // New pipeline — route through the engine so the match record exists with a decision log.
+          // The system KNOWS this is a real link (we just generated the doc for this repo), hence
+          // `manual_override` with weight 1.0. Doc-content review is a separate concern handled by
+          // DocGeneration.status + the freshness route's isAiGenerated flag.
+          const docSource = await prisma.docSource.upsert({
+            where: {
+              orgId_provider_externalId: { orgId, provider: "confluence", externalId: page.id },
+            },
+            create: {
+              orgId,
+              provider: "confluence",
+              externalId: page.id,
+              title,
+              spaceId,
+              lastSyncedAt: new Date(),
+            },
+            update: { title, lastSyncedAt: new Date() },
+          });
+          if (!confluencePage.docSourceId) {
+            await prisma.confluencePage.update({
+              where: { id: confluencePage.id },
+              data: { docSourceId: docSource.id },
+            });
+          }
+          const signals = [
+            {
+              type: "manual_override" as const,
+              source: "doc-generator",
+              value: title,
+              weight: 1.0,
+              repoId,
+              evidenceText: `AI-generated doc for ${title}`,
+              evidenceLocation: "generateDocs job",
+            },
+          ];
+          const decision = decide(signals);
+          await persistMatchDecision(prisma, {
+            orgId,
+            docSourceId: docSource.id,
+            signals,
+            decision,
+            reason: "doc-generator created this page",
           });
         }
 
