@@ -3,6 +3,7 @@ import { PrismaClient } from "@prisma/client";
 import pino from "pino";
 import { JOBS, type IngestConfluencePayload } from "@antatlas/shared";
 import { getValidToken, listSpaces, listPages, getPageContent } from "../integrations/confluence.client.js";
+import { mapConfluencePageToDocSource } from "../integrations/docSource.mapper.js";
 import { createHash } from "node:crypto";
 
 const prisma = new PrismaClient();
@@ -36,7 +37,7 @@ export async function process(job: Job<IngestConfluencePayload>) {
 
 async function runIngest(job: Job<IngestConfluencePayload>) {
   const { orgId } = job.data;
-  const { token, cloudId } = await getValidToken(orgId);
+  const { token, cloudId, siteUrl } = await getValidToken(orgId);
   const spaces = await listSpaces(cloudId, token);
   logger.info({ orgId, spaceCount: spaces.length }, "Fetched Confluence spaces");
 
@@ -95,7 +96,7 @@ async function runIngest(job: Job<IngestConfluencePayload>) {
             }
           }
 
-          await prisma.confluencePage.upsert({
+          const dbPage = await prisma.confluencePage.upsert({
             where: { spaceId_confluencePageId: { spaceId: dbSpace.id, confluencePageId: page.id } },
             create: {
               spaceId: dbSpace.id,
@@ -115,6 +116,39 @@ async function runIngest(job: Job<IngestConfluencePayload>) {
               ...(contentHash !== undefined ? { contentHash, content } : {}),
             },
           });
+
+          const docSourceInput = mapConfluencePageToDocSource({
+            orgId,
+            siteUrl,
+            space,
+            page,
+            contentHash: dbPage.contentHash ?? null,
+          });
+          const docSource = await prisma.docSource.upsert({
+            where: {
+              orgId_provider_externalId: {
+                orgId: docSourceInput.orgId,
+                provider: docSourceInput.provider,
+                externalId: docSourceInput.externalId,
+              },
+            },
+            create: docSourceInput,
+            update: {
+              title: docSourceInput.title,
+              url: docSourceInput.url,
+              spaceId: docSourceInput.spaceId,
+              spaceName: docSourceInput.spaceName,
+              contentHash: docSourceInput.contentHash,
+              lastModifiedAt: docSourceInput.lastModifiedAt,
+              lastSyncedAt: docSourceInput.lastSyncedAt,
+            },
+          });
+          if (dbPage.docSourceId !== docSource.id) {
+            await prisma.confluencePage.update({
+              where: { id: dbPage.id },
+              data: { docSourceId: docSource.id },
+            });
+          }
         }),
       );
     }
