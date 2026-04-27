@@ -37,6 +37,7 @@ model Organization {
   matchSignals          MatchSignal[]
   matchDecisionLogs     MatchDecisionLog[]
   docFreshnessStates    DocFreshnessState[]
+  docUpdateProposals    DocUpdateProposal[]
   specs                 Spec[]
 
   @@map("organizations")
@@ -75,6 +76,7 @@ model DocSource {
   matches         DocCodeMatch[]
   decisionLogs    MatchDecisionLog[]
   freshnessStates DocFreshnessState[]
+  proposals       DocUpdateProposal[]
 
   @@unique([orgId, provider, externalId])
   @@index([orgId, provider])
@@ -468,6 +470,7 @@ model DocCodeMatch {
   signals         MatchSignal[]
   decisionLogs    MatchDecisionLog[]
   freshnessStates DocFreshnessState[]
+  proposals       DocUpdateProposal[]
 
   @@unique([orgId, docSourceId])
   @@index([orgId, status])
@@ -585,6 +588,44 @@ model Spec {
   @@unique([orgId, source, externalId])
   @@index([orgId])
   @@map("specs")
+}
+
+// ============================================================
+// DOC UPDATE PROPOSAL (T7) — surfaces drift to humans without writing the source
+// ============================================================
+// Created when a *trusted* match (status auto_linked or confirmed) flips into
+// drifting/stale. Pilot scope: read-only — no Confluence write path. Stores
+// provenance (related commits, optional AI summary) so reviewers can decide
+// whether to update the doc themselves. At most one open proposal per match;
+// once dismissed/applied, a new flip can open another.
+
+enum DocProposalStatus {
+  open
+  dismissed
+  applied
+}
+
+model DocUpdateProposal {
+  id               String            @id @default(uuid())
+  orgId            String
+  matchId          String
+  docSourceId      String
+  triggeringState  FreshnessState
+  status           DocProposalStatus @default(open)
+  changeSummary    String?
+  relatedCommits   Json?
+  dismissedReason  String?
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+
+  org       Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  match     DocCodeMatch @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  docSource DocSource    @relation(fields: [docSourceId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, status])
+  @@index([matchId, status])
+  @@index([docSourceId])
+  @@map("doc_update_proposals")
 }
 
 // ============================================================

@@ -5,7 +5,8 @@ vi.mock("@prisma/client", () => {
     confluencePage: { findMany: vi.fn() },
     freshnessScore: { deleteMany: vi.fn(), create: vi.fn() },
     docCodeMatch: { findFirst: vi.fn() },
-    docFreshnessState: { upsert: vi.fn() },
+    docFreshnessState: { upsert: vi.fn(), findUnique: vi.fn().mockResolvedValue(null) },
+    docUpdateProposal: { findFirst: vi.fn().mockResolvedValue(null), create: vi.fn() },
     confluenceConnection: { update: vi.fn().mockResolvedValue({}) },
   };
   return { PrismaClient: vi.fn(() => mockPrisma) };

@@ -8,6 +8,7 @@ import {
   isScoreDowngrade,
   persistDocFreshness,
   isFreshnessEligible,
+  maybeCreateProposal,
   type ComputeFreshnessPayload,
   type FreshnessScore,
 } from "@antatlas/shared";
@@ -78,8 +79,13 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
     const hasTarget = match !== null && (match.repoId !== null || match.specId !== null);
     const trusted = matchStatus !== null && isFreshnessEligible(matchStatus) && hasTarget;
 
+    let previousFreshnessState: Awaited<ReturnType<typeof persistDocFreshness>> = null;
+    let newFreshnessState: Awaited<ReturnType<typeof persistDocFreshness>> = null;
     if (page.docSourceId) {
-      await persistDocFreshness(prisma, {
+      previousFreshnessState = await prisma.docFreshnessState.findUnique({
+        where: { orgId_docSourceId: { orgId, docSourceId: page.docSourceId } },
+      });
+      newFreshnessState = await persistDocFreshness(prisma, {
         orgId,
         docSourceId: page.docSourceId,
         matchId: match?.id ?? null,
@@ -154,6 +160,21 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
 
     if (previousScore && isScoreDowngrade(previousScore, score)) {
       downgrades.push({ orgId, pageId: page.id, previousScore, newScore: score });
+    }
+
+    // T7: surface drift to humans via DocUpdateProposal. Only fires when a
+    // *trusted* match transitions INTO drifting/stale — repeated computes that
+    // stay in drift do not spam new proposals (maybeCreateProposal dedupes).
+    if (newFreshnessState && match?.id && page.docSourceId) {
+      await maybeCreateProposal(prisma, {
+        orgId,
+        matchId: match.id,
+        docSourceId: page.docSourceId,
+        previousState: previousFreshnessState?.state ?? null,
+        newState: newFreshnessState.state,
+        changeSummary: changeSummary ?? null,
+        relatedCommits,
+      });
     }
   }
 
