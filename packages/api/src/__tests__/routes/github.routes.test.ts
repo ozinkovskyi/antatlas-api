@@ -15,6 +15,13 @@ const mockPrisma = vi.hoisted(() => ({
   trailEvent: { findMany: vi.fn(), findFirst: vi.fn() },
   slackConnection: { upsert: vi.fn(), findFirst: vi.fn() },
   champion: { create: vi.fn(), delete: vi.fn(), findMany: vi.fn() },
+  syncJob: {
+    findFirst: vi.fn().mockResolvedValue(null),
+    findMany: vi.fn().mockResolvedValue([]),
+    create: vi.fn().mockResolvedValue({ id: "sj-1" }),
+    update: vi.fn(),
+    updateMany: vi.fn(),
+  },
 }));
 
 vi.mock("@prisma/client", () => ({

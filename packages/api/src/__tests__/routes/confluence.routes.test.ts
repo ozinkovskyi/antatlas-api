@@ -208,6 +208,8 @@ describe("GET /api/v1/confluence/callback", () => {
       url: "https://acme.atlassian.net",
       name: "Acme",
     });
+    // Fresh connect (no existing row) → onboarding redirect uses confluence_connected=true
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue(null);
     mockPrisma.confluenceConnection.upsert.mockResolvedValue(MOCK_CONNECTION);
 
     const app = await buildTestServer();
