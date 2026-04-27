@@ -23,13 +23,18 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
 
     // GET /api/v1/freshness/summary
     app.get("/api/v1/freshness/summary", async (request, reply) => {
-      const grouped = await prisma.freshnessScore.groupBy({
-        by: ["score"],
-        where: { orgId: request.org.id },
-        _count: { id: true },
-      });
+      const [grouped, unknownCount] = await Promise.all([
+        prisma.freshnessScore.groupBy({
+          by: ["score"],
+          where: { orgId: request.org.id },
+          _count: { id: true },
+        }),
+        prisma.docFreshnessState.count({
+          where: { orgId: request.org.id, state: "unknown" },
+        }),
+      ]);
 
-      const summary = { fresh: 0, drifting: 0, stale: 0, dead: 0 };
+      const summary = { fresh: 0, drifting: 0, stale: 0, dead: 0, unknown: unknownCount };
       for (const row of grouped) {
         const key = row.score as keyof typeof summary;
         if (key in summary) {
@@ -67,6 +72,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
                   title: true,
                   confluencePageId: true,
                   status: true,
+                  docSourceId: true,
                   space: { select: { key: true, name: true } },
                   docCodeRefs: {
                     select: { refType: true, file: { select: { repo: { select: { name: true } } } } },
@@ -83,26 +89,44 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
           }),
         ]);
 
+        const docSourceIds = items
+          .map((it) => it.page.docSourceId)
+          .filter((id): id is string => Boolean(id));
+        const freshnessStates = docSourceIds.length
+          ? await prisma.docFreshnessState.findMany({
+              where: { orgId: request.org.id, docSourceId: { in: docSourceIds } },
+              select: { docSourceId: true, state: true, reason: true },
+            })
+          : [];
+        const stateByDocSourceId = new Map(
+          freshnessStates.map((s) => [s.docSourceId, { state: s.state, reason: s.reason }]),
+        );
+
         const siteUrl = confluenceConn?.siteUrl ?? "";
 
         return reply.send({
-          items: items.map((item) => ({
-            id: item.id,
-            pageId: item.pageId,
-            pageTitle: item.page.title,
-            confluencePageId: item.page.confluencePageId,
-            score: item.score,
-            staleDays: item.staleDays,
-            spaceKey: item.page.space.key,
-            spaceName: item.page.space.name,
-            repoName: item.page.docCodeRefs.find((r) => r.file?.repo)?.file?.repo?.name ?? null,
-            isAiGenerated: item.page.docCodeRefs.some((r) => r.refType === "generated"),
-            isDraft: item.page.status === "draft",
-            siteUrl,
-            docLastUpdatedAt: item.docLastUpdatedAt?.toISOString() ?? null,
-            codeLastChangedAt: item.codeLastChangedAt?.toISOString() ?? null,
-            computedAt: item.computedAt.toISOString(),
-          })),
+          items: items.map((item) => {
+            const dfs = item.page.docSourceId ? stateByDocSourceId.get(item.page.docSourceId) : undefined;
+            return {
+              id: item.id,
+              pageId: item.pageId,
+              pageTitle: item.page.title,
+              confluencePageId: item.page.confluencePageId,
+              score: item.score,
+              state: dfs?.state ?? null,
+              reason: dfs?.reason ?? null,
+              staleDays: item.staleDays,
+              spaceKey: item.page.space.key,
+              spaceName: item.page.space.name,
+              repoName: item.page.docCodeRefs.find((r) => r.file?.repo)?.file?.repo?.name ?? null,
+              isAiGenerated: item.page.docCodeRefs.some((r) => r.refType === "generated"),
+              isDraft: item.page.status === "draft",
+              siteUrl,
+              docLastUpdatedAt: item.docLastUpdatedAt?.toISOString() ?? null,
+              codeLastChangedAt: item.codeLastChangedAt?.toISOString() ?? null,
+              computedAt: item.computedAt.toISOString(),
+            };
+          }),
           total,
           page: query.page,
           pageSize: query.pageSize,
@@ -215,6 +239,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
               select: {
                 title: true,
                 confluencePageId: true,
+                docSourceId: true,
                 space: { select: { key: true, name: true } },
               },
             },
@@ -223,12 +248,26 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
 
         if (!freshnessRow) throw new NotFoundError("Freshness score not found");
 
+        const dfs = freshnessRow.page.docSourceId
+          ? await prisma.docFreshnessState.findUnique({
+              where: {
+                orgId_docSourceId: {
+                  orgId: request.org.id,
+                  docSourceId: freshnessRow.page.docSourceId,
+                },
+              },
+              select: { state: true, reason: true },
+            })
+          : null;
+
         return reply.send({
           id: freshnessRow.id,
           pageId: freshnessRow.pageId,
           pageTitle: freshnessRow.page.title,
           confluencePageId: freshnessRow.page.confluencePageId,
           score: freshnessRow.score,
+          state: dfs?.state ?? null,
+          reason: dfs?.reason ?? null,
           staleDays: freshnessRow.staleDays,
           spaceKey: freshnessRow.page.space.key,
           spaceName: freshnessRow.page.space.name,

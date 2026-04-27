@@ -1,7 +1,16 @@
 import type { Job } from "bullmq";
-import { PrismaClient } from "@prisma/client";
+import { PrismaClient, type MatchStatus } from "@prisma/client";
 import pino from "pino";
-import { JOBS, computeStaleDays, scoreFromStaleDays, isScoreDowngrade, type ComputeFreshnessPayload, type FreshnessScore } from "@antatlas/shared";
+import {
+  JOBS,
+  computeStaleDays,
+  scoreFromStaleDays,
+  isScoreDowngrade,
+  persistDocFreshness,
+  isFreshnessEligible,
+  type ComputeFreshnessPayload,
+  type FreshnessScore,
+} from "@antatlas/shared";
 import { callClaude, SUMMARY_SYSTEM_PROMPT } from "../integrations/claude.client.js";
 
 const prisma = new PrismaClient();
@@ -41,33 +50,58 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
   const FRESHNESS_CONCURRENCY = 3;
 
   async function processPage(page: (typeof pages)[0]): Promise<void> {
-    // Get all linked files with commit dates
     const linkedFiles = page.docCodeRefs
       .filter((ref) => ref.file !== null)
       .map((ref) => ref.file!);
 
     const docLastUpdatedAt = page.lastUpdatedAt;
     let codeLastChangedAt: Date | null = null;
-
     for (const file of linkedFiles) {
       if (file.lastCommitDate && (!codeLastChangedAt || file.lastCommitDate > codeLastChangedAt)) {
         codeLastChangedAt = file.lastCommitDate;
       }
     }
 
+    // Trust gate: only matches with status auto_linked or confirmed produce real freshness.
+    // Pages without a docSource cannot participate in the new freshness model at all.
+    const match = page.docSourceId
+      ? await prisma.docCodeMatch.findFirst({
+          where: { orgId, docSourceId: page.docSourceId },
+          select: { id: true, status: true },
+          orderBy: { decidedAt: "desc" },
+        })
+      : null;
+    const matchStatus: MatchStatus | null = match?.status ?? null;
+    const trusted = matchStatus !== null && isFreshnessEligible(matchStatus);
+
+    if (page.docSourceId) {
+      await persistDocFreshness(prisma, {
+        orgId,
+        docSourceId: page.docSourceId,
+        matchId: match?.id ?? null,
+        matchStatus,
+        lastDocUpdateAt: docLastUpdatedAt,
+        lastRelevantRepoChangeAt: codeLastChangedAt,
+        lastRelevantSpecChangeAt: null,
+      });
+    }
+
+    const previousScore = page.freshnessScores[0]?.score as FreshnessScore | undefined;
+
+    if (!trusted) {
+      // Untrusted: do not produce any drift signal. Drop any legacy row so the
+      // dashboard cannot keep showing a stale/drifting score from before review.
+      await prisma.freshnessScore.deleteMany({ where: { pageId: page.id } });
+      return;
+    }
+
     let staleDays = 0;
     let score: FreshnessScore = "fresh";
-
     if (codeLastChangedAt && docLastUpdatedAt) {
       staleDays = computeStaleDays(codeLastChangedAt, docLastUpdatedAt);
       score = scoreFromStaleDays(staleDays);
-    } else if (!codeLastChangedAt) {
-      // No code linked — treat as fresh (no code to drift from)
-      score = "fresh";
-      staleDays = 0;
     }
 
-    // Collect related commits (files changed after doc last updated)
     type CommitRecord = { sha: string; message: string; author: string; date: string; repoName: string };
     const relatedCommits: CommitRecord[] = [];
     if (docLastUpdatedAt) {
@@ -75,7 +109,7 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
         if (file.lastCommitDate && file.lastCommitDate > docLastUpdatedAt && file.lastCommitSha) {
           relatedCommits.push({
             sha: file.lastCommitSha,
-            message: "(see GitHub for message)", // we don't store commit messages on files
+            message: "(see GitHub for message)",
             author: file.lastCommitAuthor ?? "unknown",
             date: file.lastCommitDate.toISOString(),
             repoName: file.repo.name,
@@ -84,7 +118,6 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
       }
     }
 
-    // LLM change summary for stale/dead pages
     let changeSummary: string | undefined;
     if ((score === "stale" || score === "dead") && relatedCommits.length > 0) {
       try {
@@ -92,7 +125,6 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
           .slice(0, 10)
           .map((c) => `- ${c.sha.slice(0, 7)}: changes by ${c.author} on ${c.date.slice(0, 10)} (${c.repoName})`)
           .join("\n");
-
         changeSummary = await callClaude(
           SUMMARY_SYSTEM_PROMPT,
           `DOCUMENTATION PAGE: "${page.title}"\nCOMMITS SINCE DOC WAS LAST UPDATED:\n${commitLines}`,
@@ -102,10 +134,6 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
       }
     }
 
-    // Track previous score for downgrade detection
-    const previousScore = page.freshnessScores[0]?.score as FreshnessScore | undefined;
-
-    // Upsert freshness score (delete old, create new for this page)
     await prisma.freshnessScore.deleteMany({ where: { pageId: page.id } });
     await prisma.freshnessScore.create({
       data: {
@@ -120,25 +148,21 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
       },
     });
 
-    // Check for score downgrade
     if (previousScore && isScoreDowngrade(previousScore, score)) {
       downgrades.push({ orgId, pageId: page.id, previousScore, newScore: score });
     }
   }
 
-  // Process all pages in parallel batches
   for (let i = 0; i < pages.length; i += FRESHNESS_CONCURRENCY) {
     await Promise.all(pages.slice(i, i + FRESHNESS_CONCURRENCY).map(processPage));
   }
 
-  // Dispatch Slack alerts for downgrades
   if (downgrades.length > 0) {
     const { Queue } = await import("bullmq");
     const { config } = await import("../config.js");
     const slackQueue = new Queue("slack-alerts", {
       connection: { host: config.REDIS_HOST, port: config.REDIS_PORT },
     });
-
     for (const d of downgrades) {
       await slackQueue.add(JOBS.SEND_SLACK_ALERT, {
         ...d,

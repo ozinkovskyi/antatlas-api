@@ -1,10 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-// Must mock before importing the module that creates a PrismaClient at module level
 vi.mock("@prisma/client", () => {
   const mockPrisma = {
     confluencePage: { findMany: vi.fn() },
     freshnessScore: { deleteMany: vi.fn(), create: vi.fn() },
+    docCodeMatch: { findFirst: vi.fn() },
+    docFreshnessState: { upsert: vi.fn() },
     confluenceConnection: { update: vi.fn().mockResolvedValue({}) },
   };
   return { PrismaClient: vi.fn(() => mockPrisma) };
@@ -38,7 +39,46 @@ function makeJob(data: ComputeFreshnessPayload): Job<ComputeFreshnessPayload> {
   return { data } as Job<ComputeFreshnessPayload>;
 }
 
-describe("computeFreshness job", () => {
+interface PageOverrides {
+  id?: string;
+  title?: string;
+  docSourceId?: string | null;
+  lastUpdatedAt?: Date;
+  freshnessScores?: Array<{ score: string }>;
+  codeDate?: Date | null;
+  fileSha?: string;
+}
+
+function makePage(over: PageOverrides = {}) {
+  return {
+    id: over.id ?? "page-1",
+    title: over.title ?? "Test Page",
+    docSourceId: "docSourceId" in over ? over.docSourceId : "ds-1",
+    lastUpdatedAt: over.lastUpdatedAt ?? new Date("2024-06-01T00:00:00Z"),
+    freshnessScores: over.freshnessScores ?? [],
+    docCodeRefs:
+      over.codeDate === null
+        ? []
+        : [
+            {
+              file: {
+                lastCommitDate: over.codeDate ?? new Date("2024-05-30T00:00:00Z"),
+                lastCommitSha: over.fileSha ?? "abc123",
+                lastCommitAuthor: "alice",
+                repo: { name: "my-repo" },
+              },
+            },
+          ],
+  };
+}
+
+function setMatchStatus(prisma: ReturnType<typeof makePrisma>, status: string | null) {
+  (prisma.docCodeMatch.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(
+    status === null ? null : { id: "match-1", status },
+  );
+}
+
+describe("computeFreshness — trusted matches produce a FreshnessScore", () => {
   let prisma: ReturnType<typeof makePrisma>;
 
   beforeEach(() => {
@@ -46,63 +86,31 @@ describe("computeFreshness job", () => {
     prisma = makePrisma();
   });
 
-  it("marks a page as fresh when code changed before doc", async () => {
-    const now = new Date();
-    const docDate = new Date(now.getTime() - 1 * 24 * 60 * 60 * 1000); // 1 day ago
-    const codeDate = new Date(now.getTime() - 5 * 24 * 60 * 60 * 1000); // 5 days ago — before doc
-
+  it("auto_linked + code changed before doc → fresh score written", async () => {
+    const docDate = new Date("2024-06-10T00:00:00Z");
+    const codeDate = new Date("2024-06-05T00:00:00Z");
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
-      {
-        id: "page-1",
-        title: "Test Page",
-        lastUpdatedAt: docDate,
-        freshnessScores: [],
-        docCodeRefs: [
-          {
-            file: {
-              lastCommitDate: codeDate,
-              lastCommitSha: "abc123",
-              lastCommitAuthor: "alice",
-              repo: { name: "my-repo" },
-            },
-          },
-        ],
-      },
+      makePage({ lastUpdatedAt: docDate, codeDate }),
     ]);
+    setMatchStatus(prisma, "auto_linked");
 
     await process(makeJob({ orgId: "org-1" }));
 
     expect(prisma.freshnessScore.create).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({ score: "fresh", staleDays: 0 }),
-      })
+      }),
     );
-    expect(Queue).not.toHaveBeenCalled();
+    expect(prisma.docFreshnessState.upsert).toHaveBeenCalled();
   });
 
-  it("marks a page as stale when code changed 45 days after doc", async () => {
+  it("confirmed (human-approved) + code 45 days after doc → stale score written", async () => {
     const docDate = new Date("2024-01-01T00:00:00Z");
-    const codeDate = new Date("2024-02-15T00:00:00Z"); // ~45 days later
-
+    const codeDate = new Date("2024-02-15T00:00:00Z");
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
-      {
-        id: "page-2",
-        title: "Stale Page",
-        lastUpdatedAt: docDate,
-        freshnessScores: [],
-        docCodeRefs: [
-          {
-            file: {
-              lastCommitDate: codeDate,
-              lastCommitSha: "sha456",
-              lastCommitAuthor: "bob",
-              repo: { name: "backend" },
-            },
-          },
-        ],
-      },
+      makePage({ id: "page-stale", lastUpdatedAt: docDate, codeDate }),
     ]);
-
+    setMatchStatus(prisma, "confirmed");
     (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue("Code changed significantly");
 
     await process(makeJob({ orgId: "org-1" }));
@@ -110,33 +118,23 @@ describe("computeFreshness job", () => {
     expect(prisma.freshnessScore.create).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({ score: "stale" }),
-      })
+      }),
     );
   });
 
-  it("dispatches slack alert on score downgrade", async () => {
+  it("auto_linked + previously stale → score downgrade triggers Slack alert", async () => {
     const docDate = new Date("2024-01-01T00:00:00Z");
     const codeDate = new Date("2024-04-30T00:00:00Z"); // 119 days → dead
-
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
-      {
+      makePage({
         id: "page-3",
         title: "Dead Page",
         lastUpdatedAt: docDate,
-        freshnessScores: [{ score: "stale" }], // previously stale → now dead
-        docCodeRefs: [
-          {
-            file: {
-              lastCommitDate: codeDate,
-              lastCommitSha: "sha789",
-              lastCommitAuthor: "carol",
-              repo: { name: "frontend" },
-            },
-          },
-        ],
-      },
+        codeDate,
+        freshnessScores: [{ score: "stale" }],
+      }),
     ]);
-
+    setMatchStatus(prisma, "auto_linked");
     (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue("Major overhaul");
 
     await process(makeJob({ orgId: "org-1" }));
@@ -145,55 +143,112 @@ describe("computeFreshness job", () => {
     const queueInstance = (Queue as ReturnType<typeof vi.fn>).mock.results[0].value;
     expect(queueInstance.add).toHaveBeenCalledWith(
       "send-slack-alert",
-      expect.objectContaining({ pageId: "page-3", previousScore: "stale", newScore: "dead" })
+      expect.objectContaining({ pageId: "page-3", previousScore: "stale", newScore: "dead" }),
     );
   });
 
-  it("skips LLM call for fresh pages", async () => {
-    const docDate = new Date("2024-06-01T00:00:00Z");
-    const codeDate = new Date("2024-06-03T00:00:00Z"); // 2 days → fresh
-
+  it("auto_linked + fresh → no LLM call (preserves prior behaviour)", async () => {
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
-      {
-        id: "page-4",
-        title: "Fresh Page",
-        lastUpdatedAt: docDate,
-        freshnessScores: [],
-        docCodeRefs: [
-          {
-            file: {
-              lastCommitDate: codeDate,
-              lastCommitSha: "shaabc",
-              lastCommitAuthor: "dave",
-              repo: { name: "api" },
-            },
-          },
-        ],
-      },
+      makePage({
+        lastUpdatedAt: new Date("2024-06-01T00:00:00Z"),
+        codeDate: new Date("2024-06-03T00:00:00Z"),
+      }),
     ]);
+    setMatchStatus(prisma, "auto_linked");
 
     await process(makeJob({ orgId: "org-1" }));
 
     expect(callClaude).not.toHaveBeenCalled();
   });
 
-  it("treats page with no linked files as fresh", async () => {
+  it("auto_linked + no linked files → fresh score (no code to drift from)", async () => {
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
-      {
-        id: "page-5",
-        title: "Unlinked Page",
-        lastUpdatedAt: new Date("2024-01-01"),
-        freshnessScores: [],
-        docCodeRefs: [],
-      },
+      makePage({ id: "page-5", lastUpdatedAt: new Date("2024-01-01"), codeDate: null }),
     ]);
+    setMatchStatus(prisma, "auto_linked");
 
     await process(makeJob({ orgId: "org-1" }));
 
     expect(prisma.freshnessScore.create).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({ score: "fresh", staleDays: 0 }),
-      })
+      }),
     );
+  });
+});
+
+describe("computeFreshness — untrusted matches are blocked from producing freshness", () => {
+  let prisma: ReturnType<typeof makePrisma>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma = makePrisma();
+  });
+
+  it.each([
+    ["needs_review"],
+    ["rejected"],
+    ["unmapped"],
+    ["deferred"],
+  ])("%s match → NO FreshnessScore created and any existing row is deleted", async (status) => {
+    const docDate = new Date("2024-01-01T00:00:00Z");
+    const codeDate = new Date("2024-04-30T00:00:00Z"); // would have been dead under old logic
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: `page-${status}`, lastUpdatedAt: docDate, codeDate }),
+    ]);
+    setMatchStatus(prisma, status);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.freshnessScore.create).not.toHaveBeenCalled();
+    expect(prisma.freshnessScore.deleteMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { pageId: `page-${status}` } }),
+    );
+  });
+
+  it("untrusted match still records DocFreshnessState (state is decided by the helper)", async () => {
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: "page-nr", lastUpdatedAt: new Date("2024-01-01"), codeDate: new Date("2024-04-30") }),
+    ]);
+    setMatchStatus(prisma, "needs_review");
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.docFreshnessState.upsert).toHaveBeenCalled();
+  });
+
+  it("untrusted match never triggers a Slack downgrade alert (drift signal is suppressed)", async () => {
+    const docDate = new Date("2024-01-01T00:00:00Z");
+    const codeDate = new Date("2024-04-30T00:00:00Z");
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({
+        id: "page-no-alert",
+        lastUpdatedAt: docDate,
+        codeDate,
+        freshnessScores: [{ score: "stale" }],
+      }),
+    ]);
+    setMatchStatus(prisma, "rejected");
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(Queue).not.toHaveBeenCalled();
+  });
+
+  it("page with no docSource (orphan) is treated as untrusted — no FreshnessScore", async () => {
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({
+        id: "page-orphan",
+        docSourceId: null,
+        lastUpdatedAt: new Date("2024-01-01"),
+        codeDate: new Date("2024-04-30"),
+      }),
+    ]);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.freshnessScore.create).not.toHaveBeenCalled();
+    expect(prisma.docFreshnessState.upsert).not.toHaveBeenCalled();
+    expect(prisma.docCodeMatch.findFirst).not.toHaveBeenCalled();
   });
 });
