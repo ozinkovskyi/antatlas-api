@@ -33,6 +33,7 @@ model Organization {
   syncJobs              SyncJob[]
   docGenerations        DocGeneration[]
   docSources            DocSource[]
+  docCodeMatches        DocCodeMatch[]
 
   @@map("organizations")
 }
@@ -67,6 +68,7 @@ model DocSource {
 
   org            Organization     @relation(fields: [orgId], references: [id], onDelete: Cascade)
   confluencePage ConfluencePage?
+  matches        DocCodeMatch[]
 
   @@unique([orgId, provider, externalId])
   @@index([orgId, provider])
@@ -105,9 +107,10 @@ model Repository {
   createdAt     DateTime  @default(now())
   updatedAt     DateTime  @updatedAt
 
-  org         Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
-  files       File[]
-  trailEvents TrailEvent[]
+  org            Organization   @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  files          File[]
+  trailEvents    TrailEvent[]
+  docCodeMatches DocCodeMatch[]
 
   @@unique([orgId, githubRepoId])
   @@map("repositories")
@@ -281,8 +284,9 @@ model ServiceNode {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  edgesOut ServiceEdge[] @relation("EdgeSource")
-  edgesIn  ServiceEdge[] @relation("EdgeTarget")
+  edgesOut       ServiceEdge[]  @relation("EdgeSource")
+  edgesIn        ServiceEdge[]  @relation("EdgeTarget")
+  docCodeMatches DocCodeMatch[]
 
   @@unique([orgId, name])
   @@map("service_nodes")
@@ -402,4 +406,59 @@ model DocGeneration {
   @@unique([orgId, title])
   @@index([orgId, status])
   @@map("doc_generations")
+}
+
+// ============================================================
+// DOC ↔ CODE MATCH (durable linkage decision)
+// ============================================================
+
+enum DocType {
+  service
+  overview
+  runbook
+  rfc
+  postmortem
+  onboarding
+  unmapped
+}
+
+enum MatchStatus {
+  auto_linked
+  needs_review
+  rejected
+  unmapped
+}
+
+enum MatchDecidedBy {
+  system
+  human
+}
+
+model DocCodeMatch {
+  id              String         @id @default(uuid())
+  orgId           String
+  docSourceId     String
+  repoId          String?
+  specId          String?
+  serviceId       String?
+  docType         DocType        @default(unmapped)
+  status          MatchStatus    @default(unmapped)
+  // score is internal-only — never read as truth; status is the product decision.
+  score           Float?
+  decidedBy       MatchDecidedBy @default(system)
+  decidedByUserId String?
+  decidedAt       DateTime       @default(now())
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+
+  org       Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  docSource DocSource    @relation(fields: [docSourceId], references: [id], onDelete: Cascade)
+  repo      Repository?  @relation(fields: [repoId], references: [id], onDelete: SetNull)
+  service   ServiceNode? @relation(fields: [serviceId], references: [id], onDelete: SetNull)
+
+  @@index([orgId, status])
+  @@index([orgId, docType])
+  @@index([docSourceId])
+  @@index([repoId])
+  @@map("doc_code_matches")
 }
