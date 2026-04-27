@@ -62,17 +62,21 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
       }
     }
 
-    // Trust gate: only matches with status auto_linked or confirmed produce real freshness.
+    // Trust gate: only matches with status auto_linked or confirmed AND a non-null
+    // target (repo or spec) produce real freshness. A match whose Repository was
+    // deleted has its FK set to null but keeps its status — without this orphan
+    // check, computeFreshness would emit "fresh" (T10 regression).
     // Pages without a docSource cannot participate in the new freshness model at all.
     const match = page.docSourceId
       ? await prisma.docCodeMatch.findFirst({
           where: { orgId, docSourceId: page.docSourceId },
-          select: { id: true, status: true },
+          select: { id: true, status: true, repoId: true, specId: true },
           orderBy: { decidedAt: "desc" },
         })
       : null;
     const matchStatus: MatchStatus | null = match?.status ?? null;
-    const trusted = matchStatus !== null && isFreshnessEligible(matchStatus);
+    const hasTarget = match !== null && (match.repoId !== null || match.specId !== null);
+    const trusted = matchStatus !== null && isFreshnessEligible(matchStatus) && hasTarget;
 
     if (page.docSourceId) {
       await persistDocFreshness(prisma, {

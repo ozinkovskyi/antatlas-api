@@ -72,9 +72,20 @@ function makePage(over: PageOverrides = {}) {
   };
 }
 
-function setMatchStatus(prisma: ReturnType<typeof makePrisma>, status: string | null) {
+function setMatchStatus(
+  prisma: ReturnType<typeof makePrisma>,
+  status: string | null,
+  opts: { repoId?: string | null; specId?: string | null } = {},
+) {
   (prisma.docCodeMatch.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(
-    status === null ? null : { id: "match-1", status },
+    status === null
+      ? null
+      : {
+          id: "match-1",
+          status,
+          repoId: "repoId" in opts ? opts.repoId : "repo-1",
+          specId: "specId" in opts ? opts.specId : null,
+        },
   );
 }
 
@@ -233,6 +244,53 @@ describe("computeFreshness — untrusted matches are blocked from producing fres
     await process(makeJob({ orgId: "org-1" }));
 
     expect(Queue).not.toHaveBeenCalled();
+  });
+
+  it("auto_linked match with NULL repoId (repo deleted, FK SetNull) is treated as untrusted — no false-positive 'fresh' (T10)", async () => {
+    // Regression: when a Repository row is deleted, DocCodeMatch.repoId is set to null
+    // by the SetNull cascade, but the row keeps status='auto_linked'. The old trust gate
+    // checked only status, so a doc with no remaining linked files would still be
+    // reported "fresh" (codeLastChangedAt=null + score defaults to fresh).
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: "page-orphan-repo", lastUpdatedAt: new Date("2024-01-01"), codeDate: null }),
+    ]);
+    setMatchStatus(prisma, "auto_linked", { repoId: null });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.freshnessScore.create).not.toHaveBeenCalled();
+    expect(prisma.freshnessScore.deleteMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { pageId: "page-orphan-repo" } }),
+    );
+    // DocFreshnessState is still upserted — the helper records the orphan state.
+    expect(prisma.docFreshnessState.upsert).toHaveBeenCalled();
+  });
+
+  it("confirmed match with NULL repoId AND null specId is treated as untrusted (no target) (T10)", async () => {
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: "page-confirmed-orphan", lastUpdatedAt: new Date("2024-06-01"), codeDate: null }),
+    ]);
+    setMatchStatus(prisma, "confirmed", { repoId: null, specId: null });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.freshnessScore.create).not.toHaveBeenCalled();
+  });
+
+  it("auto_linked match with specId only (no repoId) IS trusted (spec target survives repo delete) (T10)", async () => {
+    // The trust gate accepts either a repo OR a spec target — covers the future spec subsystem.
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: "page-spec-only", lastUpdatedAt: new Date("2024-06-01"), codeDate: null }),
+    ]);
+    setMatchStatus(prisma, "auto_linked", { repoId: null, specId: "spec-future-1" });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.freshnessScore.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ score: "fresh" }),
+      }),
+    );
   });
 
   it("page with no docSource (orphan) is treated as untrusted — no FreshnessScore", async () => {
