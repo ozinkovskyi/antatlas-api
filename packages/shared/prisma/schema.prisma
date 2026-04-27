@@ -32,8 +32,45 @@ model Organization {
   trailEvents           TrailEvent[]
   syncJobs              SyncJob[]
   docGenerations        DocGeneration[]
+  docSources            DocSource[]
 
   @@map("organizations")
+}
+
+// ============================================================
+// GENERIC DOCUMENTATION SOURCE (provider-agnostic)
+// ============================================================
+
+enum DocProvider {
+  confluence
+  notion
+  gitbook
+  markdown
+  backstage
+  google_docs
+}
+
+model DocSource {
+  id             String      @id @default(uuid())
+  orgId          String
+  provider       DocProvider
+  externalId     String
+  title          String
+  url            String?
+  spaceId        String?
+  spaceName      String?
+  contentHash    String?
+  lastModifiedAt DateTime?
+  lastSyncedAt   DateTime?
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  org            Organization     @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  confluencePage ConfluencePage?
+
+  @@unique([orgId, provider, externalId])
+  @@index([orgId, provider])
+  @@map("doc_sources")
 }
 
 // ============================================================
@@ -170,10 +207,12 @@ model ConfluencePage {
   lastUpdatedBy    String?
   parentPageId     String?
   status           String    @default("current")
+  docSourceId      String?   @unique
   createdAt        DateTime  @default(now())
   updatedAt        DateTime  @updatedAt
 
   space           ConfluenceSpace  @relation(fields: [spaceId], references: [id], onDelete: Cascade)
+  docSource       DocSource?       @relation(fields: [docSourceId], references: [id], onDelete: SetNull)
   docCodeRefs     DocCodeRef[]
   freshnessScores FreshnessScore[]
 
