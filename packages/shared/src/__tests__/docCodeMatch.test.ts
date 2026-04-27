@@ -10,6 +10,7 @@ let docSourceId: string;
 let repoId: string;
 let otherRepoId: string;
 let serviceId: string;
+let specId: string;
 
 beforeAll(async () => {
   const org = await prisma.organization.create({
@@ -31,6 +32,11 @@ beforeAll(async () => {
     data: { orgId, name: `svc-${RUN_ID}`, repoId },
   });
   serviceId = service.id;
+
+  const spec = await prisma.spec.create({
+    data: { orgId, source: "github", externalId: `openapi-${RUN_ID}.yaml`, title: "test spec" },
+  });
+  specId = spec.id;
 });
 
 // Each test gets a fresh DocSource: the @@unique([orgId, docSourceId]) constraint
@@ -78,7 +84,7 @@ describe("DocCodeMatch — model-level", () => {
         docSourceId,
         repoId,
         serviceId,
-        specId: "spec-future-fk",
+        specId,
         docType: "service",
         status: "auto_linked",
         score: 0.87,
@@ -89,7 +95,7 @@ describe("DocCodeMatch — model-level", () => {
     expect(match.docType).toBe("service");
     expect(match.repoId).toBe(repoId);
     expect(match.serviceId).toBe(serviceId);
-    expect(match.specId).toBe("spec-future-fk");
+    expect(match.specId).toBe(specId);
     expect(match.score).toBe(0.87);
     expect(match.decidedBy).toBe("system");
   });

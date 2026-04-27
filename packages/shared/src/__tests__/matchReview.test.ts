@@ -64,7 +64,11 @@ beforeAll(async () => {
       data: { orgId, githubRepoId: BigInt(Date.now() + 1), name: `r2-${RUN_ID}`, fullName: `o/r2-${RUN_ID}` },
     })
   ).id;
-  specId = `spec-${RUN_ID}`;
+  specId = (
+    await prisma.spec.create({
+      data: { orgId, source: "github", externalId: `openapi-${RUN_ID}.yaml`, title: "test spec" },
+    })
+  ).id;
 });
 
 afterAll(async () => {

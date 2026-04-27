@@ -138,10 +138,11 @@ beforeAll(async () => {
   userServiceV1Id = await seed("user-service-v1");
   userServiceV2Id = await seed("user-service-v2");
 
-  // SpecSource model is referenced via specId on DocCodeMatch as a free-form FK;
-  // we use a string id that exists in `Spec` if the model is present, otherwise
-  // a synthetic id (DocCodeMatch.specId has no FK constraint in the schema).
-  specCheckoutId = `spec-${RUN_ID}-checkout`;
+  // T6: DocCodeMatch.specId is now a real FK to Spec — create a row to bind to.
+  const checkoutSpec = await prisma.spec.create({
+    data: { orgId, source: "github", externalId: `checkout-${RUN_ID}.yaml`, title: "Checkout API" },
+  });
+  specCheckoutId = checkoutSpec.id;
 });
 
 afterAll(async () => {

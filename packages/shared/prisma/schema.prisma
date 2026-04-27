@@ -37,6 +37,7 @@ model Organization {
   matchSignals          MatchSignal[]
   matchDecisionLogs     MatchDecisionLog[]
   docFreshnessStates    DocFreshnessState[]
+  specs                 Spec[]
 
   @@map("organizations")
 }
@@ -462,6 +463,7 @@ model DocCodeMatch {
   org             Organization        @relation(fields: [orgId], references: [id], onDelete: Cascade)
   docSource       DocSource           @relation(fields: [docSourceId], references: [id], onDelete: Cascade)
   repo            Repository?         @relation(fields: [repoId], references: [id], onDelete: SetNull)
+  spec            Spec?               @relation(fields: [specId], references: [id], onDelete: SetNull)
   service         ServiceNode?        @relation(fields: [serviceId], references: [id], onDelete: SetNull)
   signals         MatchSignal[]
   decisionLogs    MatchDecisionLog[]
@@ -548,12 +550,41 @@ model MatchDecisionLog {
   match     DocCodeMatch? @relation(fields: [matchId], references: [id], onDelete: SetNull)
   docSource DocSource     @relation(fields: [docSourceId], references: [id], onDelete: Cascade)
   repo      Repository?   @relation(fields: [repoId], references: [id], onDelete: SetNull)
+  spec      Spec?         @relation(fields: [specId], references: [id], onDelete: SetNull)
 
   @@index([orgId, decidedAt])
   @@index([matchId])
   @@index([docSourceId])
   @@index([orgId, decision])
   @@map("match_decision_logs")
+}
+
+// ============================================================
+// SPEC (API contract — OpenAPI / GraphQL / Proto / etc.)
+// ============================================================
+// Minimum-viable model: schema + FK only. Producer (ingestSpec job) and signal
+// emitter (collectSpecSignals) are deferred — they require product input on
+// where specs come from (GitHub OpenAPI files? Confluence-stored YAML?
+// manual upload?). Until that producer ships, Spec rows can only be created
+// manually via direct DB writes; the FK exists so any such row links cleanly.
+
+model Spec {
+  id           String   @id @default(uuid())
+  orgId        String
+  source       String
+  externalId   String
+  title        String?
+  contentHash  String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  org           Organization       @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  matches       DocCodeMatch[]
+  decisionLogs  MatchDecisionLog[]
+
+  @@unique([orgId, source, externalId])
+  @@index([orgId])
+  @@map("specs")
 }
 
 // ============================================================

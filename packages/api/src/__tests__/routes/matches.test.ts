@@ -70,6 +70,7 @@ const baseMatch = {
     },
   ],
   repo: { id: "repo-1", name: "api", fullName: "acme/api" },
+  spec: null,
   service: null,
   freshnessStates: [],
 };
@@ -142,6 +143,28 @@ describe("GET /api/v1/matches/:id/evidence", () => {
 
     const body = JSON.parse(res.body);
     expect(body.freshness).toBeNull();
+    await app.close();
+  });
+
+  it("resolves a spec target when the match links to a spec (T6)", async () => {
+    mockPrisma.docCodeMatch.findUnique.mockResolvedValue({
+      ...baseMatch,
+      repoId: null,
+      repo: null,
+      specId: "spec-1",
+      spec: { id: "spec-1", title: "Payments OpenAPI", source: "github", externalId: "openapi.yaml" },
+    });
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/matches/match-1/evidence" });
+
+    const body = JSON.parse(res.body);
+    expect(body.target).toEqual({
+      kind: "spec",
+      id: "spec-1",
+      name: "Payments OpenAPI",
+      url: null,
+    });
     await app.close();
   });
 
@@ -262,7 +285,7 @@ describe("POST /api/v1/matches/:id/{approve,reject,defer,edit}", () => {
     await app.close();
   });
 
-  it("edit rejects kind:spec until the spec subsystem is implemented", async () => {
+  it("edit retargets to a spec (T6 — Spec FK exists; ingestion deferred)", async () => {
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({
       method: "POST",
@@ -270,8 +293,17 @@ describe("POST /api/v1/matches/:id/{approve,reject,defer,edit}", () => {
       payload: { target: { kind: "spec", id: "spec-7" }, reason: "spec match" },
     });
 
-    expect(res.statusCode).toBe(400);
-    expect(sharedHelpers.editMatch).not.toHaveBeenCalled();
+    expect(res.statusCode).toBe(200);
+    expect(sharedHelpers.editMatch).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        matchId: "match-1",
+        repoId: null,
+        specId: "spec-7",
+        serviceId: null,
+        reason: "spec match",
+      }),
+    );
     await app.close();
   });
 

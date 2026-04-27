@@ -14,12 +14,9 @@ const prisma = new PrismaClient();
 
 const reasonSchema = z.object({ reason: z.string().optional() });
 const requiredReasonSchema = z.object({ reason: z.string().min(1) });
-// Spec retargeting is not exposed yet — there is no Spec model or FK to bind to,
-// so accepting kind:"spec" would create unverifiable links. Add it back here when
-// the spec subsystem lands (model + producer + FK).
 const editSchema = z.object({
   target: z.object({
-    kind: z.enum(["repo", "service"]),
+    kind: z.enum(["repo", "spec", "service"]),
     id: z.string().min(1),
   }),
   reason: z.string().min(1),
@@ -98,7 +95,7 @@ export async function matchesRoutes(fastify: FastifyInstance) {
           userId: request.userId,
           reason: body.reason,
           repoId: body.target.kind === "repo" ? body.target.id : null,
-          specId: null,
+          specId: body.target.kind === "spec" ? body.target.id : null,
           serviceId: body.target.kind === "service" ? body.target.id : null,
         });
         const evidence = await loadEvidence(request.org.id, request.params.id);
@@ -114,6 +111,7 @@ async function loadEvidence(orgId: string, matchId: string) {
     include: {
       signals: { orderBy: { createdAt: "asc" } },
       repo: { select: { id: true, name: true, fullName: true } },
+      spec: { select: { id: true, title: true, source: true, externalId: true } },
       service: { select: { id: true, name: true } },
       freshnessStates: { orderBy: { computedAt: "desc" }, take: 1 },
     },
@@ -150,6 +148,7 @@ function resolveTarget(match: {
   specId: string | null;
   serviceId: string | null;
   repo: { id: string; name: string; fullName: string } | null;
+  spec: { id: string; title: string | null; source: string; externalId: string } | null;
   service: { id: string; name: string } | null;
 }) {
   if (match.repo) {
@@ -160,11 +159,16 @@ function resolveTarget(match: {
       url: `https://github.com/${match.repo.fullName}`,
     };
   }
+  if (match.spec) {
+    return {
+      kind: "spec" as const,
+      id: match.spec.id,
+      name: match.spec.title ?? match.spec.externalId,
+      url: null,
+    };
+  }
   if (match.service) {
     return { kind: "service" as const, id: match.service.id, name: match.service.name, url: null };
-  }
-  if (match.specId) {
-    return { kind: "spec" as const, id: match.specId, name: match.specId, url: null };
   }
   return null;
 }
