@@ -36,6 +36,7 @@ model Organization {
   docCodeMatches        DocCodeMatch[]
   matchSignals          MatchSignal[]
   matchDecisionLogs     MatchDecisionLog[]
+  docFreshnessStates    DocFreshnessState[]
 
   @@map("organizations")
 }
@@ -68,10 +69,11 @@ model DocSource {
   createdAt      DateTime    @default(now())
   updatedAt      DateTime    @updatedAt
 
-  org            Organization       @relation(fields: [orgId], references: [id], onDelete: Cascade)
-  confluencePage ConfluencePage?
-  matches        DocCodeMatch[]
-  decisionLogs   MatchDecisionLog[]
+  org             Organization        @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  confluencePage  ConfluencePage?
+  matches         DocCodeMatch[]
+  decisionLogs    MatchDecisionLog[]
+  freshnessStates DocFreshnessState[]
 
   @@unique([orgId, provider, externalId])
   @@index([orgId, provider])
@@ -457,12 +459,13 @@ model DocCodeMatch {
   createdAt       DateTime       @default(now())
   updatedAt       DateTime       @updatedAt
 
-  org          Organization       @relation(fields: [orgId], references: [id], onDelete: Cascade)
-  docSource    DocSource          @relation(fields: [docSourceId], references: [id], onDelete: Cascade)
-  repo         Repository?        @relation(fields: [repoId], references: [id], onDelete: SetNull)
-  service      ServiceNode?       @relation(fields: [serviceId], references: [id], onDelete: SetNull)
-  signals      MatchSignal[]
-  decisionLogs MatchDecisionLog[]
+  org             Organization        @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  docSource       DocSource           @relation(fields: [docSourceId], references: [id], onDelete: Cascade)
+  repo            Repository?         @relation(fields: [repoId], references: [id], onDelete: SetNull)
+  service         ServiceNode?        @relation(fields: [serviceId], references: [id], onDelete: SetNull)
+  signals         MatchSignal[]
+  decisionLogs    MatchDecisionLog[]
+  freshnessStates DocFreshnessState[]
 
   @@index([orgId, status])
   @@index([orgId, docType])
@@ -550,4 +553,40 @@ model MatchDecisionLog {
   @@index([docSourceId])
   @@index([orgId, decision])
   @@map("match_decision_logs")
+}
+
+// ============================================================
+// DOC FRESHNESS STATE (decoupled from match — only trusted matches drive freshness)
+// ============================================================
+
+enum FreshnessState {
+  fresh
+  drifting
+  stale
+  unknown
+}
+
+model DocFreshnessState {
+  id                       String         @id @default(uuid())
+  orgId                    String
+  docSourceId              String
+  matchId                  String?
+  state                    FreshnessState
+  reason                   String?
+  lastRelevantRepoChangeAt DateTime?
+  lastRelevantSpecChangeAt DateTime?
+  lastDocUpdateAt          DateTime?
+  computedAt               DateTime       @default(now())
+  createdAt                DateTime       @default(now())
+  updatedAt                DateTime       @updatedAt
+
+  org       Organization  @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  docSource DocSource     @relation(fields: [docSourceId], references: [id], onDelete: Cascade)
+  match     DocCodeMatch? @relation(fields: [matchId], references: [id], onDelete: SetNull)
+
+  @@unique([orgId, docSourceId])
+  @@index([orgId, state])
+  @@index([orgId, computedAt])
+  @@index([matchId])
+  @@map("doc_freshness_states")
 }

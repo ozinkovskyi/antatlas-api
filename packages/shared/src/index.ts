@@ -13,6 +13,8 @@ export * from "./utils/matchSignals.js";
 export * from "./matching/match_decision_engine.js";
 export * from "./matching/matchReview.js";
 export * from "./matching/freshnessEligibility.js";
+export * from "./matching/docFreshness.js";
+export * from "./matching/persistDocFreshness.js";
 
 // Types
 export type * from "./types/api.js";
