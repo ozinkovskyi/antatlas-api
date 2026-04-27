@@ -240,6 +240,35 @@ describe("match_decision_engine — spec primary", () => {
   });
 });
 
+describe("match_decision_engine — mixed-evidence boundary (T9)", () => {
+  // Pin the LLM_FACTOR=0.5 multiplier behavior at the threshold edge: a weak deterministic
+  // service_name (50pts) plus an LLM signal that on its own would be 70pts but is halved
+  // to 35pts — sums to 85pts, just over the 70-pt auto-link threshold. The single
+  // deterministic signal removes the LLM-only guardrail, so this *should* auto-link.
+  it("service_name 0.5 + llm_semantic_support 0.7 → 50 + 35 = 85 → auto_linked", () => {
+    const d = decide([
+      s({ type: "service_name", weight: 0.5, repoId: REPO_A }),
+      s({ type: "llm_semantic_support", weight: 0.7, repoId: REPO_A }),
+    ]);
+    expect(d.score).toBe(85);
+    expect(d.status).toBe("auto_linked");
+    expect(d.primaryRepoId).toBe(REPO_A);
+    // Guardrail does NOT trip — at least one deterministic signal is present.
+    expect(d.explanation).not.toContain("llm-only");
+  });
+
+  it("service_name 0.3 + llm_semantic_support 0.7 → 30 + 35 = 65 → needs_review (just under threshold)", () => {
+    // Symmetric near-miss: same evidence shape, deterministic weight slightly lower —
+    // should land squarely in needs_review, not auto_linked.
+    const d = decide([
+      s({ type: "service_name", weight: 0.3, repoId: REPO_A }),
+      s({ type: "llm_semantic_support", weight: 0.7, repoId: REPO_A }),
+    ]);
+    expect(d.score).toBe(65);
+    expect(d.status).toBe("needs_review");
+  });
+});
+
 describe("match_decision_engine — determinism", () => {
   it("same input produces the same output across calls", () => {
     const input: EngineSignal[] = [
