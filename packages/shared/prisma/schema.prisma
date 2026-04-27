@@ -35,6 +35,7 @@ model Organization {
   docSources            DocSource[]
   docCodeMatches        DocCodeMatch[]
   matchSignals          MatchSignal[]
+  matchDecisionLogs     MatchDecisionLog[]
 
   @@map("organizations")
 }
@@ -67,9 +68,10 @@ model DocSource {
   createdAt      DateTime    @default(now())
   updatedAt      DateTime    @updatedAt
 
-  org            Organization     @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  org            Organization       @relation(fields: [orgId], references: [id], onDelete: Cascade)
   confluencePage ConfluencePage?
   matches        DocCodeMatch[]
+  decisionLogs   MatchDecisionLog[]
 
   @@unique([orgId, provider, externalId])
   @@index([orgId, provider])
@@ -108,10 +110,11 @@ model Repository {
   createdAt     DateTime  @default(now())
   updatedAt     DateTime  @updatedAt
 
-  org            Organization   @relation(fields: [orgId], references: [id], onDelete: Cascade)
-  files          File[]
-  trailEvents    TrailEvent[]
-  docCodeMatches DocCodeMatch[]
+  org               Organization       @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  files             File[]
+  trailEvents       TrailEvent[]
+  docCodeMatches    DocCodeMatch[]
+  matchDecisionLogs MatchDecisionLog[]
 
   @@unique([orgId, githubRepoId])
   @@map("repositories")
@@ -452,11 +455,12 @@ model DocCodeMatch {
   createdAt       DateTime       @default(now())
   updatedAt       DateTime       @updatedAt
 
-  org       Organization  @relation(fields: [orgId], references: [id], onDelete: Cascade)
-  docSource DocSource     @relation(fields: [docSourceId], references: [id], onDelete: Cascade)
-  repo      Repository?   @relation(fields: [repoId], references: [id], onDelete: SetNull)
-  service   ServiceNode?  @relation(fields: [serviceId], references: [id], onDelete: SetNull)
-  signals   MatchSignal[]
+  org          Organization       @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  docSource    DocSource          @relation(fields: [docSourceId], references: [id], onDelete: Cascade)
+  repo         Repository?        @relation(fields: [repoId], references: [id], onDelete: SetNull)
+  service      ServiceNode?       @relation(fields: [serviceId], references: [id], onDelete: SetNull)
+  signals      MatchSignal[]
+  decisionLogs MatchDecisionLog[]
 
   @@index([orgId, status])
   @@index([orgId, docType])
@@ -502,4 +506,46 @@ model MatchSignal {
   @@index([matchId])
   @@index([orgId, type])
   @@map("match_signals")
+}
+
+// ============================================================
+// MATCH DECISION LOG (immutable history — auditability + ML labels)
+// ============================================================
+
+enum MatchDecisionAction {
+  accepted
+  rejected
+  deferred
+  edited
+  auto_linked
+  auto_unmapped
+}
+
+model MatchDecisionLog {
+  id              String              @id @default(uuid())
+  orgId           String
+  matchId         String?
+  docSourceId     String
+  repoId          String?
+  specId          String?
+  previousStatus  MatchStatus?
+  newStatus       MatchStatus
+  score           Float?
+  signalsSnapshot Json
+  decision        MatchDecisionAction
+  decidedBy       MatchDecidedBy
+  decidedByUserId String?
+  reason          String?
+  decidedAt       DateTime            @default(now())
+
+  org       Organization  @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  match     DocCodeMatch? @relation(fields: [matchId], references: [id], onDelete: SetNull)
+  docSource DocSource     @relation(fields: [docSourceId], references: [id], onDelete: Cascade)
+  repo      Repository?   @relation(fields: [repoId], references: [id], onDelete: SetNull)
+
+  @@index([orgId, decidedAt])
+  @@index([matchId])
+  @@index([docSourceId])
+  @@index([orgId, decision])
+  @@map("match_decision_logs")
 }
