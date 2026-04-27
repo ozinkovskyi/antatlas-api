@@ -6,21 +6,14 @@ const prisma = new PrismaClient();
 const RUN_ID = `test-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
 let orgId: string;
-let docSourceId: string;
 let repoId: string;
 let otherRepoId: string;
-let matchId: string;
 
 beforeAll(async () => {
   const org = await prisma.organization.create({
     data: { name: `sig-${RUN_ID}`, createdByClerkUserId: "user-test" },
   });
   orgId = org.id;
-
-  const docSource = await prisma.docSource.create({
-    data: { orgId, provider: "confluence", externalId: `ext-${RUN_ID}`, title: "Doc" },
-  });
-  docSourceId = docSource.id;
 
   repoId = (
     await prisma.repository.create({
@@ -32,13 +25,30 @@ beforeAll(async () => {
       data: { orgId, githubRepoId: BigInt(Date.now() + 1), name: `r2-${RUN_ID}`, fullName: `o/r2-${RUN_ID}` },
     })
   ).id;
-
-  matchId = (
-    await prisma.docCodeMatch.create({
-      data: { orgId, docSourceId, repoId, status: "auto_linked", docType: "service" },
-    })
-  ).id;
 });
+
+// Helper: each test gets its own (DocSource, DocCodeMatch) pair to respect the
+// (T5) @@unique([orgId, docSourceId]) invariant on DocCodeMatch.
+async function freshDocAndMatch(opts?: { docType?: "service" | "overview" | "runbook" | "rfc"; repoId?: string }) {
+  const ds = await prisma.docSource.create({
+    data: {
+      orgId,
+      provider: "confluence",
+      externalId: `ext-${RUN_ID}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      title: "Doc",
+    },
+  });
+  const m = await prisma.docCodeMatch.create({
+    data: {
+      orgId,
+      docSourceId: ds.id,
+      repoId: opts?.repoId ?? repoId,
+      status: "auto_linked",
+      docType: opts?.docType ?? "service",
+    },
+  });
+  return { docSourceId: ds.id, matchId: m.id };
+}
 
 afterAll(async () => {
   if (orgId) await prisma.organization.delete({ where: { id: orgId } });
@@ -47,6 +57,7 @@ afterAll(async () => {
 
 describe("MatchSignal — model & explainability", () => {
   it("creates a signal with all required fields", async () => {
+    const { matchId } = await freshDocAndMatch();
     const signal = await prisma.matchSignal.create({
       data: {
         orgId,
@@ -71,35 +82,31 @@ describe("MatchSignal — model & explainability", () => {
   });
 
   it("supports many signals attached to one match", async () => {
-    const m = await prisma.docCodeMatch.create({
-      data: { orgId, docSourceId, repoId, status: "auto_linked", docType: "service" },
-    });
+    const { matchId } = await freshDocAndMatch();
 
     await prisma.matchSignal.createMany({
       data: [
-        { orgId, matchId: m.id, type: "repo_url", source: "regex", value: "github.com/o/r1", weight: 1.0 },
-        { orgId, matchId: m.id, type: "repo_name", source: "regex", value: "r1", weight: 0.9 },
-        { orgId, matchId: m.id, type: "file_path", source: "regex", value: "src/index.ts", weight: 0.8 },
-        { orgId, matchId: m.id, type: "codeowners", source: "github_api", value: "@platform-team", weight: 0.7 },
+        { orgId, matchId, type: "repo_url", source: "regex", value: "github.com/o/r1", weight: 1.0 },
+        { orgId, matchId, type: "repo_name", source: "regex", value: "r1", weight: 0.9 },
+        { orgId, matchId, type: "file_path", source: "regex", value: "src/index.ts", weight: 0.8 },
+        { orgId, matchId, type: "codeowners", source: "github_api", value: "@platform-team", weight: 0.7 },
       ],
     });
 
-    const signals = await prisma.matchSignal.findMany({ where: { matchId: m.id } });
+    const signals = await prisma.matchSignal.findMany({ where: { matchId } });
     expect(signals).toHaveLength(4);
     const types = new Set(signals.map((s) => s.type));
     expect(types).toEqual(new Set(["repo_url", "repo_name", "file_path", "codeowners"]));
   });
 
   it("supports multiple evidence records pointing to the same repo (one match, many signals)", async () => {
-    const m = await prisma.docCodeMatch.create({
-      data: { orgId, docSourceId, repoId, status: "auto_linked", docType: "overview" },
-    });
+    const { matchId } = await freshDocAndMatch({ docType: "overview" });
 
     await prisma.matchSignal.createMany({
       data: [
         {
           orgId,
-          matchId: m.id,
+          matchId,
           type: "repo_url",
           source: "regex",
           value: "https://github.com/o/r1",
@@ -109,7 +116,7 @@ describe("MatchSignal — model & explainability", () => {
         },
         {
           orgId,
-          matchId: m.id,
+          matchId,
           type: "file_path",
           source: "regex",
           value: "src/freshness.ts",
@@ -119,7 +126,7 @@ describe("MatchSignal — model & explainability", () => {
         },
         {
           orgId,
-          matchId: m.id,
+          matchId,
           type: "package_name",
           source: "ast",
           value: "@antatlas/worker",
@@ -130,20 +137,18 @@ describe("MatchSignal — model & explainability", () => {
       ],
     });
 
-    const signals = await prisma.matchSignal.findMany({ where: { matchId: m.id } });
+    const signals = await prisma.matchSignal.findMany({ where: { matchId } });
     expect(signals).toHaveLength(3);
     expect(signals.every((s) => s.evidenceText && s.evidenceLocation)).toBe(true);
   });
 
   it("signal data can explain a match: each signal carries human-readable evidence", async () => {
-    const m = await prisma.docCodeMatch.create({
-      data: { orgId, docSourceId, repoId, status: "auto_linked", docType: "runbook" },
-    });
+    const { matchId } = await freshDocAndMatch({ docType: "runbook" });
     await prisma.matchSignal.createMany({
       data: [
         {
           orgId,
-          matchId: m.id,
+          matchId,
           type: "repo_name",
           source: "regex",
           value: "r1",
@@ -153,7 +158,7 @@ describe("MatchSignal — model & explainability", () => {
         },
         {
           orgId,
-          matchId: m.id,
+          matchId,
           type: "doc_link",
           source: "regex",
           value: "/wiki/spaces/ENG/pages/123",
@@ -165,7 +170,7 @@ describe("MatchSignal — model & explainability", () => {
     });
 
     const explained = await prisma.docCodeMatch.findUnique({
-      where: { id: m.id },
+      where: { id: matchId },
       include: { signals: true },
     });
 
@@ -178,26 +183,24 @@ describe("MatchSignal — model & explainability", () => {
   });
 
   it("signals are not lost when a second linking pass appends more signals to the same match", async () => {
-    const m = await prisma.docCodeMatch.create({
-      data: { orgId, docSourceId, repoId, status: "auto_linked", docType: "rfc" },
-    });
+    const { matchId } = await freshDocAndMatch({ docType: "rfc" });
 
     await prisma.matchSignal.createMany({
       data: [
-        { orgId, matchId: m.id, type: "repo_url", source: "regex", value: "github.com/o/r1", weight: 1.0 },
-        { orgId, matchId: m.id, type: "file_path", source: "regex", value: "src/a.ts", weight: 0.9 },
+        { orgId, matchId, type: "repo_url", source: "regex", value: "github.com/o/r1", weight: 1.0 },
+        { orgId, matchId, type: "file_path", source: "regex", value: "src/a.ts", weight: 0.9 },
       ],
     });
 
     // Second linking pass discovers two more signals — must not wipe the first batch.
     await prisma.matchSignal.createMany({
       data: [
-        { orgId, matchId: m.id, type: "package_name", source: "ast", value: "@antatlas/api", weight: 0.85 },
-        { orgId, matchId: m.id, type: "codeowners", source: "github_api", value: "@team", weight: 0.7 },
+        { orgId, matchId, type: "package_name", source: "ast", value: "@antatlas/api", weight: 0.85 },
+        { orgId, matchId, type: "codeowners", source: "github_api", value: "@team", weight: 0.7 },
       ],
     });
 
-    const all = await prisma.matchSignal.findMany({ where: { matchId: m.id }, orderBy: { createdAt: "asc" } });
+    const all = await prisma.matchSignal.findMany({ where: { matchId }, orderBy: { createdAt: "asc" } });
     expect(all).toHaveLength(4);
     const values = all.map((s) => s.value);
     expect(values).toEqual(["github.com/o/r1", "src/a.ts", "@antatlas/api", "@team"]);
@@ -228,28 +231,22 @@ describe("MatchSignal — model & explainability", () => {
     }
   });
 
-  it("supports multi-repo: two matches for one DocSource, each with its own evidence trail", async () => {
-    const ds = await prisma.docSource.create({
-      data: { orgId, provider: "notion", externalId: `multi-${RUN_ID}`, title: "Cross-repo doc" },
-    });
-    const mA = await prisma.docCodeMatch.create({
-      data: { orgId, docSourceId: ds.id, repoId, status: "auto_linked", docType: "overview" },
-    });
-    const mB = await prisma.docCodeMatch.create({
-      data: { orgId, docSourceId: ds.id, repoId: otherRepoId, status: "auto_linked", docType: "overview" },
-    });
+  it("multi-repo evidence flows through signals on a single match: one DocSource → one DocCodeMatch (T5)", async () => {
+    // Cross-repo evidence used to live on multiple matches; the (orgId, docSourceId) unique
+    // constraint added in T5 forces evidence into per-signal repoId hints instead.
+    const { matchId } = await freshDocAndMatch({ docType: "overview" });
 
     await prisma.matchSignal.createMany({
       data: [
-        { orgId, matchId: mA.id, type: "repo_url", source: "regex", value: "github.com/o/r1", weight: 1 },
-        { orgId, matchId: mB.id, type: "repo_url", source: "regex", value: "github.com/o/r2", weight: 1 },
+        { orgId, matchId, type: "repo_url", source: "regex", value: "github.com/o/r1", weight: 1 },
+        { orgId, matchId, type: "repo_url", source: "regex", value: "github.com/o/r2", weight: 1 },
       ],
     });
 
-    const sigsA = await prisma.matchSignal.findMany({ where: { matchId: mA.id } });
-    const sigsB = await prisma.matchSignal.findMany({ where: { matchId: mB.id } });
-    expect(sigsA[0]!.value).toBe("github.com/o/r1");
-    expect(sigsB[0]!.value).toBe("github.com/o/r2");
+    const sigs = await prisma.matchSignal.findMany({ where: { matchId } });
+    expect(sigs).toHaveLength(2);
+    const values = sigs.map((s) => s.value).sort();
+    expect(values).toEqual(["github.com/o/r1", "github.com/o/r2"]);
   });
 });
 

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { PrismaClient } from "@prisma/client";
 
 const prisma = new PrismaClient();
@@ -17,16 +17,6 @@ beforeAll(async () => {
   });
   orgId = org.id;
 
-  const docSource = await prisma.docSource.create({
-    data: {
-      orgId,
-      provider: "confluence",
-      externalId: `ext-${RUN_ID}`,
-      title: "Test Doc",
-    },
-  });
-  docSourceId = docSource.id;
-
   const repo = await prisma.repository.create({
     data: { orgId, githubRepoId: BigInt(Date.now()), name: `repo-a-${RUN_ID}`, fullName: `org/repo-a-${RUN_ID}` },
   });
@@ -41,6 +31,20 @@ beforeAll(async () => {
     data: { orgId, name: `svc-${RUN_ID}`, repoId },
   });
   serviceId = service.id;
+});
+
+// Each test gets a fresh DocSource: the @@unique([orgId, docSourceId]) constraint
+// (T5) means at most one match per doc, so tests can no longer share a doc.
+beforeEach(async () => {
+  const ds = await prisma.docSource.create({
+    data: {
+      orgId,
+      provider: "confluence",
+      externalId: `ext-${RUN_ID}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      title: "Test Doc",
+    },
+  });
+  docSourceId = ds.id;
 });
 
 afterAll(async () => {
@@ -130,32 +134,34 @@ describe("DocCodeMatch — model-level", () => {
     expect(match.score).toBeNull();
   });
 
-  it("supports a doc that does not belong to a single repo (multi-repo): two matches per docSource with different repoIds", async () => {
-    const m1 = await prisma.docCodeMatch.create({
+  it("rejects a second match for the same (orgId, docSourceId): one match per doc (T5 unique constraint)", async () => {
+    await prisma.docCodeMatch.create({
       data: { orgId, docSourceId, repoId, status: "auto_linked", docType: "overview", score: 0.7 },
     });
-    const m2 = await prisma.docCodeMatch.create({
-      data: { orgId, docSourceId, repoId: otherRepoId, status: "auto_linked", docType: "overview", score: 0.6 },
-    });
 
-    expect(m1.repoId).toBe(repoId);
-    expect(m2.repoId).toBe(otherRepoId);
-    expect(m1.docSourceId).toBe(m2.docSourceId);
-
-    const all = await prisma.docCodeMatch.findMany({
-      where: { docSourceId, status: "auto_linked", docType: "overview" },
-    });
-    const matchedRepos = new Set(all.map((m) => m.repoId));
-    expect(matchedRepos.has(repoId)).toBe(true);
-    expect(matchedRepos.has(otherRepoId)).toBe(true);
+    await expect(
+      prisma.docCodeMatch.create({
+        data: { orgId, docSourceId, repoId: otherRepoId, status: "auto_linked", docType: "overview", score: 0.6 },
+      }),
+    ).rejects.toThrow(/Unique constraint failed/);
   });
 
   it("score is decoupled from status: high score can be needs_review and low/null score can be auto_linked", async () => {
     const a = await prisma.docCodeMatch.create({
       data: { orgId, docSourceId, repoId, status: "needs_review", score: 0.99 },
     });
+
+    // Second match needs its own DocSource per the @@unique([orgId, docSourceId]) constraint.
+    const ds2 = await prisma.docSource.create({
+      data: {
+        orgId,
+        provider: "confluence",
+        externalId: `ext-${RUN_ID}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        title: "Test Doc 2",
+      },
+    });
     const b = await prisma.docCodeMatch.create({
-      data: { orgId, docSourceId, repoId: otherRepoId, status: "auto_linked", score: null },
+      data: { orgId, docSourceId: ds2.id, repoId: otherRepoId, status: "auto_linked", score: null },
     });
 
     expect(a.score).toBe(0.99);

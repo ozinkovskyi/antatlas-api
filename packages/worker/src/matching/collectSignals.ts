@@ -4,7 +4,7 @@
 // LLM contract: the LLM may ONLY produce `llm_semantic_support` signals.
 // Its raw confidence is captured as the signal weight, never as final match score.
 
-import type { EngineSignal } from "@antatlas/shared";
+import type { EngineSignal, SignalForPersistence } from "@antatlas/shared";
 
 const GITHUB_URL_RE = /github\.com\/[\w-]+\/([\w.-]+)(?:\/(?:blob|tree|raw)\/[\w-]+\/([\w./%-]+))?/g;
 const FILE_PATH_RE = /\b((?:src|lib|pkg|app|packages?|services?|cmd|internal)\/[\w./%-]+\.\w{2,6})\b/g;
@@ -24,10 +24,8 @@ export interface CollectInput {
   }>;
 }
 
-export interface SignalForPersistence extends EngineSignal {
-  evidenceText?: string;
-  evidenceLocation?: string;
-}
+// Re-exported from @antatlas/shared so existing call sites keep working.
+export type { SignalForPersistence };
 
 export interface LLMLink {
   repoName: string;
@@ -136,16 +134,32 @@ export function collectDeterministicSignals(input: CollectInput): SignalForPersi
   return signals;
 }
 
+export interface LlmLinkResult {
+  signals: SignalForPersistence[];
+  droppedRepoNames: string[];
+}
+
 export function llmLinksToSignals(
   links: ReadonlyArray<LLMLink>,
   repos: ReadonlyArray<{ id: string; name: string }>,
 ): SignalForPersistence[] {
+  return llmLinksToSignalsWithDrops(links, repos).signals;
+}
+
+export function llmLinksToSignalsWithDrops(
+  links: ReadonlyArray<LLMLink>,
+  repos: ReadonlyArray<{ id: string; name: string }>,
+): LlmLinkResult {
   const repoByName = new Map(repos.map((r) => [r.name, r]));
   const signals: SignalForPersistence[] = [];
+  const droppedRepoNames: string[] = [];
 
   for (const link of links) {
     const repo = repoByName.get(link.repoName);
-    if (!repo) continue;
+    if (!repo) {
+      droppedRepoNames.push(link.repoName);
+      continue;
+    }
     const weight = clamp(link.confidence, 0, LLM_WEIGHT_CAP);
     const evidenceText =
       link.filePaths.length > 0
@@ -161,7 +175,7 @@ export function llmLinksToSignals(
       evidenceLocation: "llm-response",
     });
   }
-  return signals;
+  return { signals, droppedRepoNames };
 }
 
 function snippet(text: string, idx: number, len: number, pad = 30): string {

@@ -4,7 +4,7 @@ import pino from "pino";
 import { JOBS, decide, type LinkDocsToCodePayload } from "@antatlas/shared";
 import { callClaude, LINKING_SYSTEM_PROMPT } from "../integrations/claude.client.js";
 import { getValidToken, getPageContent } from "../integrations/confluence.client.js";
-import { collectDeterministicSignals, llmLinksToSignals, type LLMLink, type SignalForPersistence } from "../matching/collectSignals.js";
+import { collectDeterministicSignals, llmLinksToSignalsWithDrops, type LLMLink, type SignalForPersistence } from "../matching/collectSignals.js";
 import { persistMatchDecision } from "../matching/persistMatchDecision.js";
 
 const LINK_CONCURRENCY = 3;
@@ -59,10 +59,11 @@ async function runLink(job: Job<LinkDocsToCodePayload>) {
   logger.info({ pageCount: pages.length }, "Processing pages for linking");
 
   // Replace stale legacy refs for these pages so consumers that still read DocCodeRef
-  // (computeFreshness, buildArchitecture, freshness route) reflect the current repo set.
+  // reflect the current repo set. Preserve refType="generated" rows so they survive
+  // re-link runs — generateDocs is the authoritative writer for those.
   if (pages.length > 0) {
     await prisma.docCodeRef.deleteMany({
-      where: { pageId: { in: pages.map((p) => p.id) } },
+      where: { pageId: { in: pages.map((p) => p.id) }, refType: { not: "generated" } },
     });
   }
 
@@ -116,7 +117,14 @@ ${repoSummary.map((r) => `- ${r.name}: ${r.topLevelDirs.join(", ")}`).join("\n")
 `;
         const llmResponse = await callClaude(LINKING_SYSTEM_PROMPT, userMessage);
         const parsed = JSON.parse(llmResponse) as { links: LLMLink[] };
-        llmSignals = llmLinksToSignals(parsed.links, repos);
+        const result = llmLinksToSignalsWithDrops(parsed.links, repos);
+        llmSignals = result.signals;
+        if (result.droppedRepoNames.length > 0) {
+          logger.warn(
+            { pageId: page.id, droppedRepoNames: result.droppedRepoNames, count: result.droppedRepoNames.length },
+            "LLM returned repo names not in our repository set — dropped",
+          );
+        }
       } catch (err) {
         logger.warn({ err, pageId: page.id }, "LLM linking failed, skipping");
       }

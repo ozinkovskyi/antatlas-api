@@ -16,16 +16,25 @@ const RUN_ID = `review-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
 let orgId: string;
 let otherOrgId: string;
-let docSourceId: string;
 let repoId: string;
 let altRepoId: string;
 let specId: string;
 
+// Each match needs its own DocSource — (T5) @@unique([orgId, docSourceId]) on
+// DocCodeMatch forbids two matches sharing a single doc.
 async function makeMatch(status: MatchStatus, opts: { repoId?: string | null } = {}) {
+  const ds = await prisma.docSource.create({
+    data: {
+      orgId,
+      provider: "confluence",
+      externalId: `ext-${RUN_ID}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      title: "Doc",
+    },
+  });
   return prisma.docCodeMatch.create({
     data: {
       orgId,
-      docSourceId,
+      docSourceId: ds.id,
       repoId: opts.repoId === undefined ? repoId : opts.repoId,
       status,
       docType: "service",
@@ -45,11 +54,6 @@ beforeAll(async () => {
   });
   otherOrgId = other.id;
 
-  docSourceId = (
-    await prisma.docSource.create({
-      data: { orgId, provider: "confluence", externalId: `ext-${RUN_ID}`, title: "Doc" },
-    })
-  ).id;
   repoId = (
     await prisma.repository.create({
       data: { orgId, githubRepoId: BigInt(Date.now()), name: `r-${RUN_ID}`, fullName: `o/r-${RUN_ID}` },
@@ -72,6 +76,7 @@ afterAll(async () => {
 beforeEach(async () => {
   await prisma.matchDecisionLog.deleteMany({ where: { orgId } });
   await prisma.docCodeMatch.deleteMany({ where: { orgId } });
+  await prisma.docSource.deleteMany({ where: { orgId } });
 });
 
 describe("approveMatch", () => {

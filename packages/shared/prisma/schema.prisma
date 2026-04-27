@@ -467,6 +467,7 @@ model DocCodeMatch {
   decisionLogs    MatchDecisionLog[]
   freshnessStates DocFreshnessState[]
 
+  @@unique([orgId, docSourceId])
   @@index([orgId, status])
   @@index([orgId, docType])
   @@index([docSourceId])

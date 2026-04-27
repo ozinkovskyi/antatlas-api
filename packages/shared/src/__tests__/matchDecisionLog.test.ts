@@ -337,14 +337,24 @@ describe("MatchDecisionLog — invariants", () => {
   });
 
   it("logs survive when the underlying match is deleted (matchId set to null)", async () => {
+    // Needs its own DocSource: the (T5) @@unique([orgId, docSourceId]) constraint
+    // forbids a second match on the shared docSource used by the rest of this file.
+    const ephemeralDS = await prisma.docSource.create({
+      data: {
+        orgId,
+        provider: "confluence",
+        externalId: `ephemeral-${RUN_ID}-${Date.now()}`,
+        title: "Ephemeral",
+      },
+    });
     const ephemeralMatch = await prisma.docCodeMatch.create({
-      data: { orgId, docSourceId, repoId, status: "auto_linked", docType: "service" },
+      data: { orgId, docSourceId: ephemeralDS.id, repoId, status: "auto_linked", docType: "service" },
     });
     const log = await prisma.matchDecisionLog.create({
       data: {
         orgId,
         matchId: ephemeralMatch.id,
-        docSourceId,
+        docSourceId: ephemeralDS.id,
         repoId,
         newStatus: "auto_linked",
         score: 100,
@@ -358,7 +368,7 @@ describe("MatchDecisionLog — invariants", () => {
 
     const survivor = await prisma.matchDecisionLog.findUniqueOrThrow({ where: { id: log.id } });
     expect(survivor.matchId).toBeNull();
-    expect(survivor.docSourceId).toBe(docSourceId);
+    expect(survivor.docSourceId).toBe(ephemeralDS.id);
     expect(survivor.decision).toBe("auto_linked");
   });
 

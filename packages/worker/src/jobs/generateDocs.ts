@@ -90,7 +90,10 @@ const DELAY_BETWEEN_SECTIONS_MS = 7000;
 const DELAY_BETWEEN_PAGES_MS = 1000;
 
 export async function process(job: Job<GenerateDocsPayload>) {
-  const { orgId, spaceId, parentPageId, serviceNodeIds, dryRun } = job.data;
+  const { orgId, spaceId, parentPageId, serviceNodeIds } = job.data;
+  // Default to dry-run so doc generation never publishes to Confluence implicitly.
+  // Callers must opt in with dryRun=false to actually write a page.
+  const dryRun = job.data.dryRun !== false;
   logger.info({ orgId, spaceId, dryRun }, "Starting doc generation");
 
   // Load target Confluence space

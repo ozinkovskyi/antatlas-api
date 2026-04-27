@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 vi.mock("@prisma/client", () => {
   const txClient = {
-    docCodeMatch: { findFirst: vi.fn(), update: vi.fn(), create: vi.fn() },
+    docCodeMatch: { findUnique: vi.fn(), upsert: vi.fn(), update: vi.fn(), create: vi.fn() },
     matchSignal: { deleteMany: vi.fn(), createMany: vi.fn() },
     matchDecisionLog: { create: vi.fn() },
   };
@@ -81,8 +81,8 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
     vi.clearAllMocks();
     prisma = makePrisma();
     (getValidToken as ReturnType<typeof vi.fn>).mockResolvedValue({ token: "cf-token", cloudId: "cloud-123" });
-    (prisma.docCodeMatch.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(null);
-    (prisma.docCodeMatch.create as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "match-1" });
+    (prisma.docCodeMatch.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    (prisma.docCodeMatch.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "match-1" });
     (prisma.matchSignal.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
     (prisma.matchSignal.createMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
     (prisma.matchDecisionLog.create as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "log-1" });
@@ -148,6 +148,20 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
     );
   });
 
+  it("preserves refType='generated' rows when re-linking (P14b)", async () => {
+    (prisma.repository.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([baseRepo]);
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      pageRow({ id: "page-gen", title: "anything", content: "anything" }),
+    ]);
+    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(JSON.stringify({ links: [] }));
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.docCodeRef.deleteMany).toHaveBeenCalledWith({
+      where: { pageId: { in: ["page-gen"] }, refType: { not: "generated" } },
+    });
+  });
+
   it("skips LLM when 2+ distinct repos already covered by deterministic signals", async () => {
     const repoB = { ...baseRepo, id: "repo-2", name: "other-service", fullName: "acme/other-service", files: [{ id: "f-b", path: "src/b.ts" }] };
     (prisma.repository.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([baseRepo, repoB]);
@@ -172,8 +186,8 @@ describe("linkDocsToCode job — new pipeline (DocCodeMatch + MatchSignal + Matc
     vi.clearAllMocks();
     prisma = makePrisma();
     (getValidToken as ReturnType<typeof vi.fn>).mockResolvedValue({ token: "cf-token", cloudId: "cloud-123" });
-    (prisma.docCodeMatch.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(null);
-    (prisma.docCodeMatch.create as ReturnType<typeof vi.fn>).mockImplementation(async ({ data }) => ({ id: "match-id-1", ...data }));
+    (prisma.docCodeMatch.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    (prisma.docCodeMatch.upsert as ReturnType<typeof vi.fn>).mockImplementation(async ({ create }) => ({ id: "match-id-1", ...create }));
     (prisma.matchSignal.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
     (prisma.matchSignal.createMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
     (prisma.matchDecisionLog.create as ReturnType<typeof vi.fn>).mockImplementation(async ({ data }) => ({ id: "log-id-1", ...data }));
@@ -190,8 +204,11 @@ describe("linkDocsToCode job — new pipeline (DocCodeMatch + MatchSignal + Matc
 
     await process(makeJob({ orgId: "org-1" }));
 
-    expect(prisma.docCodeMatch.create).toHaveBeenCalledWith(
-      expect.objectContaining({ data: expect.objectContaining({ orgId: "org-1", docSourceId: "ds-rn", repoId: "repo-1", decidedBy: "system" }) }),
+    expect(prisma.docCodeMatch.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { orgId_docSourceId: { orgId: "org-1", docSourceId: "ds-rn" } },
+        create: expect.objectContaining({ orgId: "org-1", docSourceId: "ds-rn", repoId: "repo-1", decidedBy: "system" }),
+      }),
     );
     expect(prisma.matchDecisionLog.create).toHaveBeenCalledWith(
       expect.objectContaining({ data: expect.objectContaining({ orgId: "org-1", docSourceId: "ds-rn", decidedBy: "system" }) }),
@@ -209,11 +226,11 @@ describe("linkDocsToCode job — new pipeline (DocCodeMatch + MatchSignal + Matc
 
     await process(makeJob({ orgId: "org-1" }));
 
-    const call = (prisma.docCodeMatch.create as ReturnType<typeof vi.fn>).mock.calls.find(
-      (c) => c[0]?.data?.docSourceId === "ds-llm",
+    const call = (prisma.docCodeMatch.upsert as ReturnType<typeof vi.fn>).mock.calls.find(
+      (c) => c[0]?.create?.docSourceId === "ds-llm",
     );
     expect(call).toBeDefined();
-    expect(call![0].data.status).not.toBe("auto_linked");
+    expect(call![0].create.status).not.toBe("auto_linked");
 
     const logCall = (prisma.matchDecisionLog.create as ReturnType<typeof vi.fn>).mock.calls.find(
       (c) => c[0]?.data?.docSourceId === "ds-llm",
@@ -230,10 +247,10 @@ describe("linkDocsToCode job — new pipeline (DocCodeMatch + MatchSignal + Matc
 
     await process(makeJob({ orgId: "org-1" }));
 
-    const call = (prisma.docCodeMatch.create as ReturnType<typeof vi.fn>).mock.calls.find(
-      (c) => c[0]?.data?.docSourceId === "ds-u",
+    const call = (prisma.docCodeMatch.upsert as ReturnType<typeof vi.fn>).mock.calls.find(
+      (c) => c[0]?.create?.docSourceId === "ds-u",
     );
-    expect(call![0].data.status).toBe("unmapped");
+    expect(call![0].create.status).toBe("unmapped");
     const logCall = (prisma.matchDecisionLog.create as ReturnType<typeof vi.fn>).mock.calls.find(
       (c) => c[0]?.data?.docSourceId === "ds-u",
     );
@@ -254,10 +271,10 @@ describe("linkDocsToCode job — new pipeline (DocCodeMatch + MatchSignal + Matc
 
     await process(makeJob({ orgId: "org-1" }));
 
-    const call = (prisma.docCodeMatch.create as ReturnType<typeof vi.fn>).mock.calls.find(
-      (c) => c[0]?.data?.docSourceId === "ds-mr",
+    const call = (prisma.docCodeMatch.upsert as ReturnType<typeof vi.fn>).mock.calls.find(
+      (c) => c[0]?.create?.docSourceId === "ds-mr",
     );
-    expect(call![0].data.status).toBe("needs_review");
+    expect(call![0].create.status).toBe("needs_review");
   });
 
   it("spec_endpoint signal flow: signals carrying specId set primarySpecId on the log", async () => {
@@ -302,7 +319,7 @@ describe("linkDocsToCode job — new pipeline (DocCodeMatch + MatchSignal + Matc
 
     await process(makeJob({ orgId: "org-1" }));
 
-    expect(prisma.docCodeMatch.create).not.toHaveBeenCalled();
+    expect(prisma.docCodeMatch.upsert).not.toHaveBeenCalled();
     expect(prisma.matchDecisionLog.create).not.toHaveBeenCalled();
     // But back-compat DocCodeRef writes still happen
     expect(prisma.docCodeRef.create).toHaveBeenCalled();

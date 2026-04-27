@@ -3,6 +3,7 @@ import { decide } from "@antatlas/shared";
 import {
   collectDeterministicSignals,
   llmLinksToSignals,
+  llmLinksToSignalsWithDrops,
 } from "../../matching/collectSignals.js";
 
 const REPO_A = {
@@ -129,6 +130,20 @@ describe("llmLinksToSignals", () => {
       [REPO_A],
     );
     expect(sigs).toHaveLength(0);
+  });
+
+  it("llmLinksToSignalsWithDrops surfaces unknown-repo names for telemetry (P14j)", () => {
+    const result = llmLinksToSignalsWithDrops(
+      [
+        { repoName: "user-service", filePaths: [], confidence: 0.9 },
+        { repoName: "ghost-service", filePaths: [], confidence: 0.9 },
+        { repoName: "phantom-service", filePaths: [], confidence: 0.9 },
+      ],
+      [REPO_A],
+    );
+    expect(result.signals).toHaveLength(1);
+    expect(result.signals[0]!.repoId).toBe(REPO_A.id);
+    expect(result.droppedRepoNames).toEqual(["ghost-service", "phantom-service"]);
   });
 });
 
