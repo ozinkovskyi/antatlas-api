@@ -12,6 +12,7 @@ import { freshnessRoutes } from "../../routes/freshness.js";
 import { architectureRoutes } from "../../routes/architecture.js";
 import { trailsRoutes } from "../../routes/trails.js";
 import { settingsRoutes } from "../../routes/settings.js";
+import { matchesRoutes } from "../../routes/matches.js";
 
 export type AuthMock = {
   getUserId: () => string | null;
@@ -46,6 +47,7 @@ export async function buildTestServer(auth: AuthMock = { getUserId: () => null }
   await fastify.register(architectureRoutes);
   await fastify.register(trailsRoutes);
   await fastify.register(settingsRoutes);
+  await fastify.register(matchesRoutes);
 
   return fastify;
 }

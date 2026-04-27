@@ -15,6 +15,7 @@ import { architectureRoutes } from "./routes/architecture.js";
 import { trailsRoutes } from "./routes/trails.js";
 import { settingsRoutes } from "./routes/settings.js";
 import { docsRoutes } from "./routes/docs.js";
+import { matchesRoutes } from "./routes/matches.js";
 
 export async function buildServer() {
   const fastify = Fastify({
@@ -50,6 +51,7 @@ export async function buildServer() {
   await fastify.register(trailsRoutes);
   await fastify.register(settingsRoutes);
   await fastify.register(docsRoutes);
+  await fastify.register(matchesRoutes);
 
   return fastify;
 }
