@@ -2,7 +2,13 @@ import { vi, describe, it, expect, beforeEach } from "vitest";
 
 const mockPrisma = vi.hoisted(() => ({
   organization: { findFirst: vi.fn() },
-  docCodeMatch: { findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
+  docCodeMatch: {
+    findUnique: vi.fn(),
+    update: vi.fn(),
+    updateMany: vi.fn(),
+    findMany: vi.fn(),
+    count: vi.fn(),
+  },
   matchDecisionLog: { create: vi.fn() },
 }));
 
@@ -316,6 +322,159 @@ describe("POST /api/v1/matches/:id/{approve,reject,defer,edit}", () => {
     });
 
     expect(res.statusCode).toBe(400);
+    await app.close();
+  });
+});
+
+// ── N5: Review queue listing ────────────────────────────────────────────
+
+describe("GET /api/v1/matches (review queue)", () => {
+  const baseListMatch = {
+    id: "match-1",
+    orgId: "org-1",
+    status: "needs_review" as const,
+    score: 65,
+    decidedAt: new Date("2026-04-20T12:00:00.000Z"),
+    updatedAt: new Date("2026-04-20T12:00:00.000Z"),
+    docSourceId: "ds-1",
+    docSource: {
+      id: "ds-1",
+      title: "Payments API Reference",
+      url: "https://acme.atlassian.net/wiki/spaces/API/pages/cf-1",
+      provider: "confluence",
+    },
+    repoId: "repo-1",
+    repo: { id: "repo-1", name: "api", fullName: "acme/api" },
+    specId: null,
+    spec: null,
+    serviceId: null,
+    service: null,
+    signals: [{ type: "repo_url" }],
+    _count: { signals: 3 },
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setupAuth();
+  });
+
+  it("returns 401 without auth", async () => {
+    const app = await buildTestServer({ getUserId: () => null });
+    const res = await app.inject({ method: "GET", url: "/api/v1/matches" });
+    expect(res.statusCode).toBe(401);
+    await app.close();
+  });
+
+  it("defaults to status=needs_review and returns enriched list rows", async () => {
+    mockPrisma.docCodeMatch.count.mockResolvedValue(1);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValue([baseListMatch]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/matches" });
+
+    expect(res.statusCode).toBe(200);
+    expect(mockPrisma.docCodeMatch.count).toHaveBeenCalledWith({
+      where: { orgId: "org-1", status: "needs_review" },
+    });
+    const body = JSON.parse(res.body);
+    expect(body.total).toBe(1);
+    expect(body.page).toBe(1);
+    expect(body.pageSize).toBe(50);
+    expect(body.hasMore).toBe(false);
+    expect(body.items).toHaveLength(1);
+    expect(body.items[0]).toEqual(
+      expect.objectContaining({
+        matchId: "match-1",
+        status: "needs_review",
+        score: 65,
+        signalCount: 3,
+        topSignalType: "repo_url",
+        docSource: expect.objectContaining({ title: "Payments API Reference" }),
+        target: expect.objectContaining({ kind: "repo", name: "acme/api" }),
+      }),
+    );
+    await app.close();
+  });
+
+  it("scopes the query to the caller's org (no cross-tenant leakage)", async () => {
+    mockPrisma.docCodeMatch.count.mockResolvedValue(0);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValue([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({ method: "GET", url: "/api/v1/matches" });
+
+    expect(mockPrisma.docCodeMatch.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { orgId: "org-1", status: "needs_review" } }),
+    );
+    await app.close();
+  });
+
+  it("honors explicit status filter (e.g. confirmed)", async () => {
+    mockPrisma.docCodeMatch.count.mockResolvedValue(0);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValue([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({ method: "GET", url: "/api/v1/matches?status=confirmed" });
+
+    expect(mockPrisma.docCodeMatch.count).toHaveBeenCalledWith({
+      where: { orgId: "org-1", status: "confirmed" },
+    });
+    await app.close();
+  });
+
+  it("400s when status is not a valid MatchStatus", async () => {
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/matches?status=bogus" });
+    expect(res.statusCode).toBe(400);
+    expect(mockPrisma.docCodeMatch.findMany).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("paginates with skip/take and reports hasMore correctly", async () => {
+    mockPrisma.docCodeMatch.count.mockResolvedValue(125);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValue(Array.from({ length: 50 }, (_, i) => ({
+      ...baseListMatch,
+      id: `match-${i + 51}`,
+    })));
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/matches?page=2&pageSize=50",
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(mockPrisma.docCodeMatch.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ skip: 50, take: 50 }),
+    );
+    const body = JSON.parse(res.body);
+    expect(body.page).toBe(2);
+    expect(body.pageSize).toBe(50);
+    expect(body.total).toBe(125);
+    // page 2 covers rows 51-100; 25 more remain on page 3
+    expect(body.hasMore).toBe(true);
+    await app.close();
+  });
+
+  it("clamps pageSize to 100 (rejects 999)", async () => {
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/matches?pageSize=999" });
+    expect(res.statusCode).toBe(400);
+    await app.close();
+  });
+
+  it("returns null topSignalType when a match has no signals yet", async () => {
+    mockPrisma.docCodeMatch.count.mockResolvedValue(1);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValue([
+      { ...baseListMatch, signals: [], _count: { signals: 0 } },
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/matches" });
+
+    const body = JSON.parse(res.body);
+    expect(body.items[0].topSignalType).toBeNull();
+    expect(body.items[0].signalCount).toBe(0);
     await app.close();
   });
 });

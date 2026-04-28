@@ -22,10 +22,79 @@ const editSchema = z.object({
   reason: z.string().min(1),
 });
 
+const listQuerySchema = z.object({
+  status: z
+    .enum(["auto_linked", "confirmed", "needs_review", "rejected", "deferred", "unmapped"])
+    .optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).default(50),
+});
+
 export async function matchesRoutes(fastify: FastifyInstance) {
   fastify.register(async (app) => {
     app.addHook("onRequest", app.authenticate);
     app.addHook("onRequest", orgContext);
+
+    // GET /api/v1/matches — review queue listing.
+    // Default status=needs_review so the page can be opened with no params.
+    // Returns enough per-row context (target, top signal, score) to render the
+    // queue without N+1 calls to /evidence.
+    app.get<{ Querystring: { status?: string; page?: string; pageSize?: string } }>(
+      "/api/v1/matches",
+      async (request, reply) => {
+        const query = listQuerySchema.parse(request.query ?? {});
+        const status = query.status ?? "needs_review";
+        const skip = (query.page - 1) * query.pageSize;
+
+        const where = { orgId: request.org.id, status };
+        const [total, matches] = await Promise.all([
+          prisma.docCodeMatch.count({ where }),
+          prisma.docCodeMatch.findMany({
+            where,
+            orderBy: { decidedAt: "desc" },
+            skip,
+            take: query.pageSize,
+            include: {
+              docSource: {
+                select: { id: true, title: true, url: true, provider: true },
+              },
+              repo: { select: { id: true, name: true, fullName: true } },
+              spec: { select: { id: true, title: true, source: true, externalId: true } },
+              service: { select: { id: true, name: true } },
+              signals: {
+                orderBy: { weight: "desc" },
+                take: 1,
+                select: { type: true },
+              },
+              _count: { select: { signals: true } },
+            },
+          }),
+        ]);
+
+        return reply.send({
+          items: matches.map((m) => ({
+            matchId: m.id,
+            status: m.status,
+            score: m.score,
+            decidedAt: m.decidedAt.toISOString(),
+            updatedAt: m.updatedAt.toISOString(),
+            docSource: {
+              id: m.docSource.id,
+              title: m.docSource.title,
+              url: m.docSource.url,
+              provider: m.docSource.provider,
+            },
+            target: resolveTarget(m),
+            signalCount: m._count.signals,
+            topSignalType: m.signals[0]?.type ?? null,
+          })),
+          total,
+          page: query.page,
+          pageSize: query.pageSize,
+          hasMore: skip + matches.length < total,
+        });
+      },
+    );
 
     // GET /api/v1/matches/:id/evidence — fetch all evidence for the panel
     app.get<{ Params: { id: string } }>(
