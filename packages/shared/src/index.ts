@@ -18,6 +18,9 @@ export * from "./matching/persistDocFreshness.js";
 export * from "./matching/persistMatchDecision.js";
 export * from "./matching/docUpdateProposal.js";
 
+// Sync
+export * from "./sync/reapStuckSyncs.js";
+
 // Types
 export type * from "./types/api.js";
 export type * from "./types/db.js";

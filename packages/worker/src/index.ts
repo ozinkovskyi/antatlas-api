@@ -1,6 +1,7 @@
 import { Worker, type Job, type Queue } from "bullmq";
 import pino from "pino";
-import { QUEUES } from "@antatlas/shared";
+import { PrismaClient } from "@prisma/client";
+import { QUEUES, reapStuckSyncs } from "@antatlas/shared";
 import {
   connection,
   confluenceQueue,
@@ -40,6 +41,25 @@ function runWithOrgLock<T>(
   handler: () => Promise<T>,
 ): Promise<T | undefined> {
   return runWithOrgLockBase({ scope, job, queueByName }, handler);
+}
+
+// B5.9: reap any sync left in-flight by a previous worker that was killed
+// mid-job. The /freshness/refresh route has its own takeover logic but only
+// fires when a user clicks; without this, the dashboard would show a stuck
+// spinner until they did. Failures here must NOT prevent worker boot — log
+// and proceed; the route-level reaper still kicks in eventually.
+{
+  const startupPrisma = new PrismaClient();
+  try {
+    const { reaped } = await reapStuckSyncs(startupPrisma);
+    if (reaped > 0) {
+      logger.warn({ reaped }, "Reaped stuck Confluence syncs at startup");
+    }
+  } catch (err) {
+    logger.error({ err }, "Startup stuck-sync reaper failed — continuing boot");
+  } finally {
+    await startupPrisma.$disconnect().catch(() => {});
+  }
 }
 
 // GitHub ingestion handles both INGEST_REPOS and EXTRACT_DEPENDENCIES jobs

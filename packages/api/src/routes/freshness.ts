@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { PrismaClient, type MatchStatus } from "@prisma/client";
 import { z } from "zod";
-import { NotFoundError, JOBS, isFreshnessEligible } from "@antatlas/shared";
+import { NotFoundError, JOBS, isFreshnessEligible, STUCK_SYNC_AFTER_MS } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
 import { confluenceQueue } from "../services/queue.service.js";
 
@@ -247,10 +247,11 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
       // updateMany with a status-guard where clause closes the TOCTOU window between
       // "is in flight?" and "set in flight" — concurrent clicks see count=0 and bail.
       // T11: a worker crash can leave syncStage stuck in an in-flight state forever.
-      // Allow takeover if the in-flight claim is older than STUCK_AFTER_MS so a
-      // dead sync doesn't permanently block refreshes.
-      const STUCK_AFTER_MS = 30 * 60 * 1000;
-      const stuckBefore = new Date(Date.now() - STUCK_AFTER_MS);
+      // Allow takeover if the in-flight claim is older than STUCK_SYNC_AFTER_MS so a
+      // dead sync doesn't permanently block refreshes. Worker startup also runs
+      // reapStuckSyncs (B5.9) using the same threshold so the dashboard recovers
+      // even when the user never opens the refresh path.
+      const stuckBefore = new Date(Date.now() - STUCK_SYNC_AFTER_MS);
       const claim = await prisma.confluenceConnection.updateMany({
         where: {
           orgId: request.org.id,
