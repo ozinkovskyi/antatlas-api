@@ -15,6 +15,7 @@ export const SIGNAL_TYPES = [
   "package_name",
   "doc_link",
   "manual_override",
+  "system_generated",
   "llm_semantic_support",
 ] as const;
 

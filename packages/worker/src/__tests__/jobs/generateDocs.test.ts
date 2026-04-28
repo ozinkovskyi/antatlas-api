@@ -1,10 +1,14 @@
-// M3 — generateDocs writes a `manual_override` signal at weight 1.0 and routes
-// through persistMatchDecision so the resulting DocCodeMatch is auto_linked.
+// M3 / N6 — generateDocs writes a `system_generated` signal at weight 1.0 and
+// routes through persistMatchDecision so the resulting DocCodeMatch is auto_linked.
 //
 // generateDocs is the only producer outside the linking pipeline that creates
 // matches. If its persist call drifts (wrong signal type, wrong weight, missing
 // docSource backfill), AI-generated pages would silently land as needs_review
 // and disappear from freshness reporting. This test pins the contract.
+//
+// N6 audit fix: the signal type is `system_generated`, NOT `manual_override`.
+// `manual_override` is reserved for human-confirmed links; conflating the two
+// pollutes audit queries that filter on "manually overridden by a reviewer".
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
@@ -82,7 +86,7 @@ function makeJob(data: GenerateDocsPayload): Job<GenerateDocsPayload> {
   return { data } as Job<GenerateDocsPayload>;
 }
 
-describe("generateDocs — M3 routes manual_override signal through persistMatchDecision", () => {
+describe("generateDocs — M3/N6 routes system_generated signal through persistMatchDecision", () => {
   let prisma: ReturnType<typeof makePrisma>;
 
   beforeEach(() => {
@@ -159,7 +163,7 @@ describe("generateDocs — M3 routes manual_override signal through persistMatch
     vi.unstubAllGlobals();
   });
 
-  it("calls persistMatchDecision exactly once with a single manual_override signal at weight 1.0", async () => {
+  it("calls persistMatchDecision exactly once with a single system_generated signal at weight 1.0", async () => {
     await runGenerateDocs(
       makeJob({
         orgId: "org-1",
@@ -177,14 +181,17 @@ describe("generateDocs — M3 routes manual_override signal through persistMatch
     expect(input.docSourceId).toBe("ds-99");
     expect(input.signals).toHaveLength(1);
     expect(input.signals[0]).toMatchObject({
-      type: "manual_override",
+      type: "system_generated",
       weight: 1.0,
       repoId: "repo-1",
       source: "doc-generator",
     });
+    // N6 regression: must NOT use manual_override — that label is reserved for
+    // human-confirmed matches. Mixing the two breaks audit queries.
+    expect(input.signals[0].type).not.toBe("manual_override");
   });
 
-  it("passes a decision through whose engine output is auto_linked (manual_override outweighs all thresholds)", async () => {
+  it("passes a decision through whose engine output is auto_linked (system_generated weight 1.0 → score 100)", async () => {
     await runGenerateDocs(
       makeJob({
         orgId: "org-1",

@@ -41,6 +41,7 @@ const TYPE_FACTOR: Record<SignalType, number> = {
   package_name: 1.0,
   doc_link: 1.0,
   manual_override: 1.0,
+  system_generated: 1.0,
   llm_semantic_support: LLM_FACTOR,
 };
 

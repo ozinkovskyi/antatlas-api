@@ -287,9 +287,13 @@ ${sectionPrompt}`;
           });
 
           // New pipeline — route through the engine so the match record exists with a decision log.
-          // The system KNOWS this is a real link (we just generated the doc for this repo), hence
-          // `manual_override` with weight 1.0. Doc-content review is a separate concern handled by
-          // DocGeneration.status + the freshness route's isAiGenerated flag.
+          // The system KNOWS this is a real link (we just generated the doc for this repo).
+          // `system_generated` is a strong signal type distinct from `manual_override`: the latter
+          // means a human confirmed the link, the former means the doc-generator created the doc
+          // FOR this repo and is the load-bearing source of the linkage. Auditors querying
+          // "all manual overrides" must not see generator-created matches.
+          // Doc-content review is a separate concern handled by DocGeneration.status + the
+          // freshness route's isAiGenerated flag.
           const docSource = await prisma.docSource.upsert({
             where: {
               orgId_provider_externalId: { orgId, provider: "confluence", externalId: page.id },
@@ -312,7 +316,7 @@ ${sectionPrompt}`;
           }
           const signals = [
             {
-              type: "manual_override" as const,
+              type: "system_generated" as const,
               source: "doc-generator",
               value: title,
               weight: 1.0,
