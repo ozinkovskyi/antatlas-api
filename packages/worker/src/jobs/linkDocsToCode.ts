@@ -17,10 +17,18 @@ export async function process(job: Job<LinkDocsToCodePayload>) {
     return await runLink(job);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    await prisma.confluenceConnection.update({
-      where: { orgId: job.data.orgId },
-      data: { syncStage: "done", syncFinishedAt: new Date(), syncError: message },
-    }).catch(() => {});
+    // B5.4: mirror B5.1's gate from computeFreshness. The org-wide link is the
+    // middle stage of the sync chain (ingest → link → compute); a targeted
+    // link (pageIds present — a side channel like B4.5's edit-triggered
+    // recompute) must not stamp syncStage on the connection. Without this
+    // gate, a side-channel error would prematurely close out an in-flight
+    // org-wide sync from the dashboard's perspective.
+    if (!job.data.pageIds) {
+      await prisma.confluenceConnection.update({
+        where: { orgId: job.data.orgId },
+        data: { syncStage: "done", syncFinishedAt: new Date(), syncError: message },
+      }).catch(() => {});
+    }
     throw err;
   }
 }
@@ -172,20 +180,28 @@ ${repoSummary.map((r) => `- ${r.name}: ${r.topLevelDirs.join(", ")}`).join("\n")
     await Promise.all(pages.slice(i, i + LINK_CONCURRENCY).map(processPage));
   }
 
-  await prisma.confluenceConnection.update({
-    where: { orgId },
-    data: { syncStage: "computing" },
-  }).catch(() => {});
+  // B5.4: only the org-wide link advances the sync chain. A targeted relink
+  // (pageIds present) is a side channel — flipping syncStage to "computing"
+  // would prematurely move an already-in-flight org sync forward.
+  if (!pageIds) {
+    await prisma.confluenceConnection.update({
+      where: { orgId },
+      data: { syncStage: "computing" },
+    }).catch(() => {});
+  }
 
   const { Queue } = await import("bullmq");
   const { config } = await import("../config.js");
   const freshnessQueue = new Queue("freshness-computation", {
     connection: { host: config.REDIS_HOST, port: config.REDIS_PORT },
   });
-  await freshnessQueue.add(JOBS.COMPUTE_FRESHNESS, { orgId });
+  // Forward pageIds so a side-channel link drives a side-channel compute and
+  // both stay targeted end-to-end (otherwise computeFreshness would run org-
+  // wide and B5.1's gate would no longer apply, re-opening the same hole).
+  await freshnessQueue.add(JOBS.COMPUTE_FRESHNESS, pageIds ? { orgId, pageIds } : { orgId });
   await freshnessQueue.close();
 
-  logger.info({ orgId }, "Doc-code linking complete");
+  logger.info({ orgId, targeted: !!pageIds }, "Doc-code linking complete");
 }
 
 interface LegacyRefRow {

@@ -482,3 +482,90 @@ describe("linkDocsToCode job — new pipeline (DocCodeMatch + MatchSignal + Matc
     expect(prisma.docCodeRef.createMany).toHaveBeenCalled();
   });
 });
+
+describe("linkDocsToCode job — syncStage gate (B5.4)", () => {
+  // Mirror of B5.1's gate on computeFreshness. linkDocsToCode is the middle
+  // stage of the sync chain; a targeted relink (pageIds present) is a side
+  // channel and must not advance/close the connection's syncStage. Without
+  // these gates a future side-channel dispatch (e.g. mirror of B4.5's edit-
+  // triggered recompute) would prematurely flip syncStage="computing" or
+  // syncStage="done" mid-sync.
+  let prisma: ReturnType<typeof makePrisma>;
+  let queueAdd: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma = makePrisma();
+    queueAdd = vi.fn();
+    (Queue as unknown as ReturnType<typeof vi.fn>).mockImplementation(() => ({
+      add: queueAdd,
+      close: vi.fn(),
+    }));
+    (getValidToken as ReturnType<typeof vi.fn>).mockResolvedValue({ token: "cf-token", cloudId: "cloud-123" });
+    (prisma.spec.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.repository.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([baseRepo]);
+    (prisma.docCodeMatch.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    (prisma.docCodeMatch.upsert as ReturnType<typeof vi.fn>).mockImplementation(async ({ create }) => ({ id: "match-1", ...create }));
+    (prisma.matchSignal.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.matchSignal.createMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.matchDecisionLog.create as ReturnType<typeof vi.fn>).mockImplementation(async ({ data }) => ({ id: "log-1", ...data }));
+    (prisma.docCodeRef.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.docCodeRef.createMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.confluencePage.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
+    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(JSON.stringify({ links: [] }));
+  });
+
+  it("org-wide success advances syncStage='computing' and dispatches a non-targeted compute", async () => {
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      pageRow({ id: "page-1", title: "my-service", content: "x", docSourceId: "ds-1" }),
+    ]);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { orgId: "org-1" },
+        data: { syncStage: "computing" },
+      }),
+    );
+    expect(queueAdd).toHaveBeenCalledWith("compute-freshness", { orgId: "org-1" });
+  });
+
+  it("targeted success does NOT touch syncStage and forwards pageIds to compute", async () => {
+    // A side-channel link must keep the chain side-channel: the downstream
+    // computeFreshness needs the pageIds too, otherwise B5.1's gate (which
+    // checks pageIds presence) would treat the compute as org-wide and write
+    // syncStage="done" — defeating this gate.
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      pageRow({ id: "page-1", title: "my-service", content: "x", docSourceId: "ds-1" }),
+    ]);
+
+    await process(makeJob({ orgId: "org-1", pageIds: ["page-1"] }));
+
+    expect(prisma.confluenceConnection.update).not.toHaveBeenCalled();
+    expect(queueAdd).toHaveBeenCalledWith("compute-freshness", { orgId: "org-1", pageIds: ["page-1"] });
+  });
+
+  it("org-wide error writes syncStage='done' with syncError and re-throws", async () => {
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("DB down"));
+
+    await expect(process(makeJob({ orgId: "org-1" }))).rejects.toThrow("DB down");
+
+    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { orgId: "org-1" },
+        data: expect.objectContaining({ syncStage: "done", syncError: "DB down" }),
+      }),
+    );
+  });
+
+  it("targeted error does NOT touch syncStage but still re-throws", async () => {
+    // A side-channel link failure must surface as a job failure (BullMQ retry
+    // semantics) without prematurely closing out the in-flight org sync.
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("transient"));
+
+    await expect(process(makeJob({ orgId: "org-1", pageIds: ["page-1"] }))).rejects.toThrow("transient");
+
+    expect(prisma.confluenceConnection.update).not.toHaveBeenCalled();
+  });
+});
