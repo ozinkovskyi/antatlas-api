@@ -37,6 +37,35 @@ export async function matchesRoutes(fastify: FastifyInstance) {
     app.addHook("onRequest", app.authenticate);
     app.addHook("onRequest", orgContext);
 
+    // GET /api/v1/matches/queue/summary — canonical bucket totals.
+    // Single source of truth so the Freshness page's "Needs review" badge and
+    // the Review Queue tab counts cannot drift apart. See queueBuckets.ts and
+    // queueReconciliation.test.ts.
+    app.get("/api/v1/matches/queue/summary", async (request, reply) => {
+      const grouped = await prisma.docCodeMatch.groupBy({
+        by: ["status"],
+        where: { orgId: request.org.id },
+        _count: { _all: true },
+      });
+      const byStatus = Object.fromEntries(grouped.map((g) => [g.status, g._count._all])) as Record<string, number>;
+
+      const needs_review = byStatus["needs_review"] ?? 0;
+      const unmapped = byStatus["unmapped"] ?? 0;
+      const rejected = byStatus["rejected"] ?? 0;
+      const deferred = byStatus["deferred"] ?? 0;
+
+      return reply.send({
+        // What the Freshness page should equal.
+        actionRequired: needs_review + unmapped,
+        buckets: {
+          needs_review,
+          unmapped,
+          rejected,
+          deferred,
+        },
+      });
+    });
+
     // GET /api/v1/matches — review queue listing.
     // Default status=needs_review so the page can be opened with no params.
     // Returns enough per-row context (target, top signal, score) to render the

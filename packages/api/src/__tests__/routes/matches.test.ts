@@ -8,6 +8,7 @@ const mockPrisma = vi.hoisted(() => ({
     updateMany: vi.fn(),
     findMany: vi.fn(),
     count: vi.fn(),
+    groupBy: vi.fn(),
   },
   matchDecisionLog: { create: vi.fn() },
   confluencePage: { findFirst: vi.fn() },
@@ -561,6 +562,84 @@ describe("GET /api/v1/matches (review queue)", () => {
     const body = JSON.parse(res.body);
     expect(body.items[0].topSignalType).toBeNull();
     expect(body.items[0].signalCount).toBe(0);
+    await app.close();
+  });
+});
+
+// ── Queue reconciliation: /api/v1/matches/queue/summary ────────────────────
+//
+// Single source of truth for the Freshness page's "Needs review" badge AND the
+// Review Queue tab counts. The 14-vs-0 incident (org had 0 needs_review and 14
+// unmapped; Freshness conflated both into "14" while Review Queue filtered
+// strictly to needs_review) is what motivated this contract.
+//
+// Invariant: actionRequired === buckets.needs_review + buckets.unmapped.
+
+describe("GET /api/v1/matches/queue/summary (canonical bucket reconciliation)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setupAuth();
+  });
+
+  it("returns 401 without auth", async () => {
+    const app = await buildTestServer({ getUserId: () => null });
+    const res = await app.inject({ method: "GET", url: "/api/v1/matches/queue/summary" });
+    expect(res.statusCode).toBe(401);
+    await app.close();
+  });
+
+  it("scopes the groupBy to the caller's org", async () => {
+    mockPrisma.docCodeMatch.groupBy.mockResolvedValue([]);
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({ method: "GET", url: "/api/v1/matches/queue/summary" });
+    expect(mockPrisma.docCodeMatch.groupBy).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { orgId: "org-1" } }),
+    );
+    await app.close();
+  });
+
+  it("returns zeroed buckets for an inbox-zero org", async () => {
+    mockPrisma.docCodeMatch.groupBy.mockResolvedValue([]);
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/matches/queue/summary" });
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({
+      actionRequired: 0,
+      buckets: { needs_review: 0, unmapped: 0, rejected: 0, deferred: 0 },
+    });
+    await app.close();
+  });
+
+  // Pins the fix to the original incident.
+  it("collapses needs_review + unmapped into actionRequired (14-vs-0 regression net)", async () => {
+    mockPrisma.docCodeMatch.groupBy.mockResolvedValue([
+      { status: "needs_review", _count: { _all: 0 } },
+      { status: "unmapped", _count: { _all: 14 } },
+      { status: "auto_linked", _count: { _all: 3 } },
+      { status: "confirmed", _count: { _all: 1 } },
+      { status: "deferred", _count: { _all: 1 } },
+    ]);
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/matches/queue/summary" });
+    const body = JSON.parse(res.body);
+    expect(body.actionRequired).toBe(14);
+    expect(body.buckets).toEqual({ needs_review: 0, unmapped: 14, rejected: 0, deferred: 1 });
+    expect(body.actionRequired).toBe(body.buckets.needs_review + body.buckets.unmapped);
+    await app.close();
+  });
+
+  it("excludes auto_linked and confirmed from every bucket (trusted, not queue-visible)", async () => {
+    mockPrisma.docCodeMatch.groupBy.mockResolvedValue([
+      { status: "auto_linked", _count: { _all: 99 } },
+      { status: "confirmed", _count: { _all: 99 } },
+      { status: "needs_review", _count: { _all: 2 } },
+    ]);
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/matches/queue/summary" });
+    const body = JSON.parse(res.body);
+    expect(body.actionRequired).toBe(2);
+    expect(body.buckets).toEqual({ needs_review: 2, unmapped: 0, rejected: 0, deferred: 0 });
+    expect(JSON.stringify(body)).not.toMatch(/auto_linked|confirmed/);
     await app.close();
   });
 });
