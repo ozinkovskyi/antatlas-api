@@ -149,6 +149,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
               spaceKey: item.page.space.key,
               spaceName: item.page.space.name,
               matchId: match?.id ?? null,
+              matchStatus: match?.status ?? null,
               repoName,
               isAiGenerated: item.page.docCodeRefs.some((r) => r.refType === "generated"),
               isDraft: item.page.status === "draft",

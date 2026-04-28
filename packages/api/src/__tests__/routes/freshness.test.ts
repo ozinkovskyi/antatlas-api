@@ -230,12 +230,14 @@ describe("GET /api/v1/freshness/pages", () => {
     expect(body.items[0].repoName).toBeNull();
     // matchId is still exposed so the UI can navigate to /api/v1/matches/:id/evidence.
     expect(body.items[0].matchId).toBe("match-untrusted");
+    // matchStatus is exposed verbatim so the frontend can derive review state from it.
+    expect(body.items[0].matchStatus).toBe("needs_review");
     await app.close();
   });
 
   // T3 — auto_linked/confirmed matches expose both matchId and repoName. The matchId
   // is the load-bearing field the freshness UI uses to fetch evidence on row expand.
-  it("T3 — exposes matchId and repoName for trusted (auto_linked) matches", async () => {
+  it("T3 — exposes matchId, matchStatus, and repoName for trusted (auto_linked) matches", async () => {
     mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
     mockPrisma.freshnessScore.count.mockResolvedValue(1);
     mockPrisma.docFreshnessState.findMany.mockResolvedValue([
@@ -250,11 +252,12 @@ describe("GET /api/v1/freshness/pages", () => {
 
     const body = JSON.parse(res.body);
     expect(body.items[0].matchId).toBe("match-trusted");
+    expect(body.items[0].matchStatus).toBe("auto_linked");
     expect(body.items[0].repoName).toBe("acme/api");
     await app.close();
   });
 
-  it("T3 — matchId is null when the page has no DocCodeMatch yet", async () => {
+  it("T3 — matchId and matchStatus are null when the page has no DocCodeMatch yet", async () => {
     mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
     mockPrisma.freshnessScore.count.mockResolvedValue(1);
     mockPrisma.docCodeMatch.findMany.mockResolvedValue([]);
@@ -264,6 +267,7 @@ describe("GET /api/v1/freshness/pages", () => {
 
     const body = JSON.parse(res.body);
     expect(body.items[0].matchId).toBeNull();
+    expect(body.items[0].matchStatus).toBeNull();
     expect(body.items[0].repoName).toBeNull();
     await app.close();
   });
