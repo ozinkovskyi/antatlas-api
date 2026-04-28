@@ -240,6 +240,48 @@ describe("match_decision_engine — spec primary", () => {
   });
 });
 
+describe("match_decision_engine — conflict scoping (N7)", () => {
+  // Audit regression: conflict on the NON-primary side used to demote a strong
+  // primary match to needs_review. A confident spec match should not be punished
+  // because two unrelated repos in the same signal set happened to score close.
+  it("strong primary spec is NOT demoted when the runner-up REPO is close (conflict scoped to spec side)", () => {
+    const d = decide([
+      // Spec has a single dominant signal — no spec ambiguity
+      { type: "spec_endpoint", weight: 0.9, specId: SPEC_A, repoId: null },
+      // Two repos that score close (40 vs 35) — would trip repoConflict
+      { type: "file_path", weight: 0.4, repoId: REPO_A, specId: null },
+      { type: "file_path", weight: 0.35, repoId: REPO_B, specId: null },
+    ]);
+    expect(d.primarySpecId).toBe(SPEC_A);
+    expect(d.score).toBe(90);
+    expect(d.status).toBe("auto_linked");
+  });
+
+  it("strong primary repo is NOT demoted when the runner-up SPEC is close (conflict scoped to repo side)", () => {
+    const SPEC_B = "spec-b";
+    const d = decide([
+      // Repo has a single dominant signal — no repo ambiguity
+      { type: "repo_url", weight: 0.9, repoId: REPO_A, specId: null },
+      // Two specs that score close (40 vs 35) — would trip specConflict
+      { type: "spec_schema", weight: 0.4, specId: SPEC_A, repoId: null },
+      { type: "spec_schema", weight: 0.35, specId: SPEC_B, repoId: null },
+    ]);
+    expect(d.primaryRepoId).toBe(REPO_A);
+    expect(d.score).toBe(90);
+    expect(d.status).toBe("auto_linked");
+  });
+
+  it("conflict on the PRIMARY side still demotes (regression: don't accidentally disable conflict)", () => {
+    const d = decide([
+      // Two repos at the auto_linked threshold with gap < 15 — true repo conflict
+      { type: "repo_url", weight: 0.8, repoId: REPO_A, specId: null },
+      { type: "repo_url", weight: 0.75, repoId: REPO_B, specId: null },
+    ]);
+    expect(d.status).toBe("needs_review");
+    expect(d.explanation).toContain("repo-conflict");
+  });
+});
+
 describe("match_decision_engine — mixed-evidence boundary (T9)", () => {
   // Pin the LLM_FACTOR=0.5 multiplier behavior at the threshold edge: a weak deterministic
   // service_name (50pts) plus an LLM signal that on its own would be 70pts but is halved

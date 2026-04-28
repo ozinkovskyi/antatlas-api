@@ -63,15 +63,21 @@ export function decide(signals: ReadonlyArray<EngineSignal>): Decision {
   const primarySpec = specScores[0];
 
   const primaryScore = Math.max(primaryRepo?.score ?? 0, primarySpec?.score ?? 0);
+  const primaryFromRepo = (primaryRepo?.score ?? 0) >= (primarySpec?.score ?? 0);
   const allLLM = signals.every((s) => isWeakEvidence(s.type));
 
   const repoConflict = isConflict(repoScores);
   const specConflict = isConflict(specScores);
 
+  // Conflict only matters for the side that contributed the primary score.
+  // A strong primary spec must not be downgraded to needs_review just because
+  // two unrelated repos happen to score close to each other (and vice versa).
+  const primaryConflict = primaryFromRepo ? repoConflict : specConflict;
+
   const status = computeStatus({
     primaryScore,
     allLLM,
-    conflict: repoConflict || specConflict,
+    conflict: primaryConflict,
   });
 
   const explanation = buildExplanation({
