@@ -200,7 +200,7 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
     // *trusted* match transitions INTO drifting/stale — repeated computes that
     // stay in drift do not spam new proposals (maybeCreateProposal dedupes).
     if (newFreshnessState && match?.id && page.docSourceId) {
-      await maybeCreateProposal(prisma, {
+      const result = await maybeCreateProposal(prisma, {
         orgId,
         matchId: match.id,
         docSourceId: page.docSourceId,
@@ -209,6 +209,17 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
         changeSummary: changeSummary ?? null,
         relatedCommits,
       });
+      // B5.6: the upstream guard (trusted match + persisted freshness row)
+      // *should* prevent reaching maybeCreateProposal with an untrusted match,
+      // but a reviewer rejecting/deferring the match between persistDocFreshness
+      // and this call races the trust gate. Log it so the operator can see
+      // when this happens — silent today.
+      if (result.reason === "untrusted") {
+        logger.warn(
+          { orgId, matchId: match.id, docSourceId: page.docSourceId, pageId: page.id },
+          "Drift detected on a match that became untrusted mid-compute — proposal suppressed",
+        );
+      }
     }
   }
 

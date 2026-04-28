@@ -4,8 +4,8 @@ vi.mock("@prisma/client", () => {
   const mockPrisma = {
     confluencePage: { findMany: vi.fn() },
     freshnessScore: { deleteMany: vi.fn(), create: vi.fn() },
-    docCodeMatch: { findFirst: vi.fn() },
-    docFreshnessState: { upsert: vi.fn(), findUnique: vi.fn().mockResolvedValue(null) },
+    docCodeMatch: { findFirst: vi.fn(), findUnique: vi.fn() },
+    docFreshnessState: { upsert: vi.fn(), findUnique: vi.fn().mockResolvedValue(null), deleteMany: vi.fn() },
     docUpdateProposal: { findFirst: vi.fn().mockResolvedValue(null), create: vi.fn() },
     spec: { findUnique: vi.fn().mockResolvedValue(null) },
     confluenceConnection: { update: vi.fn().mockResolvedValue({}) },
@@ -481,6 +481,51 @@ describe("B5.1 — targeted compute does not touch ConfluenceConnection.syncStag
           syncError: "simulated DB failure",
         }),
       }),
+    );
+  });
+});
+
+// B5.6: a reviewer can reject/defer a match BETWEEN persistDocFreshness (which
+// reads match.status via the matchStatusForFreshness arg passed by the worker)
+// and maybeCreateProposal (which re-reads match.status as a B5.2 trust gate).
+// In that race window, computeFreshness reaches the proposal-creation branch
+// thinking the match is trusted, but maybeCreateProposal's findUnique sees
+// the post-rejection state and returns reason="untrusted". The proposal must
+// NOT be created — and the suppression must be observable.
+describe("B5.6 — mid-compute rejection race suppresses the proposal", () => {
+  let prisma: ReturnType<typeof makePrisma>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma = makePrisma();
+  });
+
+  it("trusted at freshness write but rejected before proposal create → no proposal created", async () => {
+    const docDate = new Date("2024-01-01T00:00:00Z");
+    const codeDate = new Date("2024-01-15T00:00:00Z"); // 14 days → drifting
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: "page-race", lastUpdatedAt: docDate, codeDate }),
+    ]);
+    // Outer read in computeFreshness: match looks trusted.
+    setMatchStatus(prisma, "auto_linked");
+    // persistDocFreshness writes a drifting row (the upsert mock returns it).
+    (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "dfs-race",
+      state: "drifting",
+    });
+    // Race: by the time maybeCreateProposal's trust gate (findUnique) runs,
+    // a reviewer has flipped status=rejected. B5.2 returns reason="untrusted".
+    (prisma.docCodeMatch.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      status: "rejected",
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // The suppression invariant: no proposal row created in this race.
+    expect(prisma.docUpdateProposal.create).not.toHaveBeenCalled();
+    // The trust gate was actually consulted.
+    expect(prisma.docCodeMatch.findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: "match-1" } }),
     );
   });
 });
