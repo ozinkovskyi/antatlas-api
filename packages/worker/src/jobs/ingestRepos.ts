@@ -125,6 +125,18 @@ async function doIngestion(job: Job<IngestReposPayload>) {
       fileCount += batch.length;
     }
 
+    // B5.10: prune File rows whose path is no longer in the GitHub tree.
+    // Without this, every rename/delete leaves a dead File behind, and
+    // DocCodeRef.fileId (ON DELETE SET NULL) never gets nulled — orphan
+    // refs accumulate and point at paths that don't exist anymore.
+    const currentTreePaths = treeFiles.map((f) => f.path);
+    const pruned = await prisma.file.deleteMany({
+      where: { repoId: repo.id, path: { notIn: currentTreePaths } },
+    });
+    if (pruned.count > 0) {
+      logger.info({ repoId: repo.id, prunedCount: pruned.count }, "Pruned files removed from repo tree");
+    }
+
     // Fetch commit dates for code files (limited to avoid rate limits)
     const codeFiles = treeFiles
       .filter((f) => {

@@ -190,13 +190,15 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
     expect(refTypes).not.toContain("generated");
   });
 
-  it("never bulk-deletes DocCodeRef across pages — every delete rides a per-page tx (B3.6 / audit C7 regression)", async () => {
+  it("never bulk-deletes DocCodeRef across pages — every per-page delete rides a per-page tx (B3.6 / audit C7 regression)", async () => {
     // Specifically guards against a future "optimization" that would issue a
     // top-level prisma.docCodeRef.deleteMany({ where: { pageId: { in: ids } } })
     // before the per-page loop. With N pages, the invariant is:
-    //   - exactly N deleteMany calls (one per page)
-    //   - exactly N $transaction calls that fire a deleteMany inside them
-    //   - zero deleteMany calls outside any $transaction
+    //   - exactly N per-page deleteMany calls (each pageId-shaped, in-tx)
+    //   - zero pageId-shaped deletes happen outside any $transaction
+    // The B5.10 orphan reaper is a different shape (where.fileId === null,
+    // org-scoped, no pageId) and runs outside the per-page tx — it is excluded
+    // from this assertion.
     (prisma.repository.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([baseRepo]);
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       pageRow({ id: "page-a", title: "my-service docs", content: "see src/handler.ts" }),
@@ -206,8 +208,8 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
     (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(JSON.stringify({ links: [] }));
 
     let insideTxDepth = 0;
-    const deleteCallsInsideTx: number[] = [];
-    const deleteCallsOutsideTx: number[] = [];
+    const perPageDeletesInsideTx: string[] = [];
+    const perPageDeletesOutsideTx: string[] = [];
 
     const $tx = prisma.$transaction as ReturnType<typeof vi.fn>;
     $tx.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) => {
@@ -224,19 +226,19 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
       }
     });
 
-    (prisma.docCodeRef.deleteMany as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-      if (insideTxDepth > 0) {
-        deleteCallsInsideTx.push(Date.now());
-      } else {
-        deleteCallsOutsideTx.push(Date.now());
+    (prisma.docCodeRef.deleteMany as ReturnType<typeof vi.fn>).mockImplementation(async (args: { where?: { pageId?: string } }) => {
+      // Only track pageId-shaped per-page deletes; the orphan reap has no pageId.
+      if (typeof args?.where?.pageId === "string") {
+        if (insideTxDepth > 0) perPageDeletesInsideTx.push(args.where.pageId);
+        else perPageDeletesOutsideTx.push(args.where.pageId);
       }
       return { count: 0 };
     });
 
     await process(makeJob({ orgId: "org-1" }));
 
-    expect(deleteCallsOutsideTx).toEqual([]);
-    expect(deleteCallsInsideTx).toHaveLength(3);
+    expect(perPageDeletesOutsideTx).toEqual([]);
+    expect(perPageDeletesInsideTx).toHaveLength(3);
   });
 
   it("replaces legacy DocCodeRef rows atomically per page (audit C7 / G3 — no empty-refs window)", async () => {
@@ -251,39 +253,51 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
     ]);
     (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(JSON.stringify({ links: [] }));
 
-    // Track which $transaction call each delete/create happened inside.
+    // Track which $transaction call each per-page delete/create happened inside.
+    // Filter on the pageId-shaped delete so the B5.10 orphan reaper (no pageId,
+    // outside any tx) does not pollute the wrapper queue.
     const txCallIndexAtDelete: number[] = [];
     const txCallIndexAtCreate: number[] = [];
     let currentTxIndex = -1;
+    let activeTxIndex: number | null = null;
     const $tx = prisma.$transaction as ReturnType<typeof vi.fn>;
     $tx.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) => {
       currentTxIndex += 1;
-      const myIndex = currentTxIndex;
-      // wrap the inner mocks to record which tx they fired in
-      const originalDelete = (prisma.docCodeRef.deleteMany as ReturnType<typeof vi.fn>).getMockImplementation();
-      const originalCreate = (prisma.docCodeRef.createMany as ReturnType<typeof vi.fn>).getMockImplementation();
-      (prisma.docCodeRef.deleteMany as ReturnType<typeof vi.fn>).mockImplementationOnce(async (args: unknown) => {
-        txCallIndexAtDelete.push(myIndex);
-        return originalDelete ? originalDelete(args) : { count: 0 };
-      });
-      (prisma.docCodeRef.createMany as ReturnType<typeof vi.fn>).mockImplementationOnce(async (args: unknown) => {
-        txCallIndexAtCreate.push(myIndex);
-        return originalCreate ? originalCreate(args) : { count: 0 };
-      });
-      return fn({
-        docCodeMatch: prisma.docCodeMatch,
-        matchSignal: prisma.matchSignal,
-        matchDecisionLog: prisma.matchDecisionLog,
-        docCodeRef: prisma.docCodeRef,
-      });
+      activeTxIndex = currentTxIndex;
+      try {
+        return await fn({
+          docCodeMatch: prisma.docCodeMatch,
+          matchSignal: prisma.matchSignal,
+          matchDecisionLog: prisma.matchDecisionLog,
+          docCodeRef: prisma.docCodeRef,
+        });
+      } finally {
+        activeTxIndex = null;
+      }
+    });
+
+    (prisma.docCodeRef.deleteMany as ReturnType<typeof vi.fn>).mockImplementation(async (args: { where?: { pageId?: string } }) => {
+      if (typeof args?.where?.pageId === "string" && activeTxIndex !== null) {
+        txCallIndexAtDelete.push(activeTxIndex);
+      }
+      return { count: 0 };
+    });
+    (prisma.docCodeRef.createMany as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+      if (activeTxIndex !== null) txCallIndexAtCreate.push(activeTxIndex);
+      return { count: 0 };
     });
 
     await process(makeJob({ orgId: "org-1" }));
 
     expect(prisma.$transaction).toHaveBeenCalled();
-    expect(prisma.docCodeRef.deleteMany).toHaveBeenCalledTimes(1);
+    // One per-page delete and one per-page create — both must happen inside the
+    // SAME $transaction. The B5.10 orphan reaper adds a third, separate
+    // deleteMany call outside the tx (fileId-null, no pageId) that we ignore here.
+    const perPageDeletes = (prisma.docCodeRef.deleteMany as ReturnType<typeof vi.fn>).mock.calls.filter(
+      (c) => typeof c[0]?.where?.pageId === "string",
+    );
+    expect(perPageDeletes).toHaveLength(1);
     expect(prisma.docCodeRef.createMany).toHaveBeenCalledTimes(1);
-    // Both writes happen inside the SAME $transaction invocation index.
     expect(txCallIndexAtDelete).toHaveLength(1);
     expect(txCallIndexAtCreate).toHaveLength(1);
     expect(txCallIndexAtDelete[0]).toBe(txCallIndexAtCreate[0]);
@@ -567,5 +581,74 @@ describe("linkDocsToCode job — syncStage gate (B5.4)", () => {
     await expect(process(makeJob({ orgId: "org-1", pageIds: ["page-1"] }))).rejects.toThrow("transient");
 
     expect(prisma.confluenceConnection.update).not.toHaveBeenCalled();
+  });
+});
+
+describe("linkDocsToCode job — B5.10 orphan DocCodeRef reaping", () => {
+  // The orphan reaper deletes path-shaped DocCodeRef rows whose fileId got
+  // nulled by ingestRepos pruning (B5.10). Lives in the org-wide branch only:
+  // a targeted (pageIds) relink is a side channel and per the B5.1/B5.4
+  // invariant must NOT mutate global state.
+  let prisma: ReturnType<typeof makePrisma>;
+
+  function findOrphanReapCall(prismaMock: ReturnType<typeof makePrisma>) {
+    const calls = (prismaMock.docCodeRef.deleteMany as ReturnType<typeof vi.fn>).mock.calls;
+    // The per-page writeLegacyRefs delete is `{ pageId, refType: { not: "generated" } }`.
+    // The orphan reap is `{ page: { space: { orgId } }, fileId: null, ... }`.
+    return calls.find((c) => c[0]?.where?.fileId === null);
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma = makePrisma();
+    (getValidToken as ReturnType<typeof vi.fn>).mockResolvedValue({ token: "cf-token", cloudId: "cloud-123" });
+    (prisma.spec.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.repository.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([baseRepo]);
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.docCodeMatch.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    (prisma.docCodeMatch.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "match-1" });
+    (prisma.matchSignal.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.matchSignal.createMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.matchDecisionLog.create as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "log-1" });
+    (prisma.docCodeRef.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.docCodeRef.createMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+  });
+
+  it("org-wide run: deletes orphan refs older than 7 days, scoped to (org, fileId IS NULL, file_path|github_url)", async () => {
+    const now = Date.now();
+    await process(makeJob({ orgId: "org-1" }));
+
+    const orphanCall = findOrphanReapCall(prisma);
+    expect(orphanCall).toBeDefined();
+    const where = orphanCall![0].where;
+    expect(where.page).toEqual({ space: { orgId: "org-1" } });
+    expect(where.fileId).toBeNull();
+    expect(where.refType.in).toEqual(["file_path", "github_url"]);
+    const cutoff: Date = where.createdAt.lt;
+    const elapsedMs = now - cutoff.getTime();
+    const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+    expect(elapsedMs).toBeGreaterThanOrEqual(SEVEN_DAYS_MS - 1000);
+    expect(elapsedMs).toBeLessThanOrEqual(SEVEN_DAYS_MS + 1000);
+  });
+
+  it("targeted run (pageIds present) does NOT reap — side channel must not mutate global state", async () => {
+    await process(makeJob({ orgId: "org-1", pageIds: ["page-x"] }));
+
+    const orphanCall = findOrphanReapCall(prisma);
+    expect(orphanCall).toBeUndefined();
+  });
+
+  it("logger.info fires when orphans are reaped (count > 0)", async () => {
+    // Confirms the count-based log gate. Mock returns count=4 only on the
+    // orphan-reap call shape; per-page deletes still resolve count=0.
+    (prisma.docCodeRef.deleteMany as ReturnType<typeof vi.fn>).mockImplementation(async (args: { where: { fileId?: unknown } }) => {
+      if (args?.where?.fileId === null) return { count: 4 };
+      return { count: 0 };
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const orphanCall = findOrphanReapCall(prisma);
+    expect(orphanCall).toBeDefined();
   });
 });

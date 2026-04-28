@@ -3,7 +3,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 vi.mock("@prisma/client", () => {
   const mockPrisma = {
     repository: { upsert: vi.fn(), update: vi.fn(), deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
-    file: { upsert: vi.fn(), updateMany: vi.fn() },
+    file: { upsert: vi.fn(), updateMany: vi.fn(), deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
     spec: { findUnique: vi.fn(), upsert: vi.fn() },
     syncJob: { update: vi.fn() },
     $transaction: vi.fn(async (ops: Array<Promise<unknown>>) => Promise.all(ops)),
@@ -148,5 +148,44 @@ describe("ingestRepos — Spec.lastModifiedAt is contentHash-gated (G8)", () => 
     await processGitHubIngestion(makeJob({ orgId: "org-1", installationId: 1 }));
 
     expect(prisma.spec.upsert).not.toHaveBeenCalled();
+  });
+});
+
+describe("ingestRepos — B5.10 prunes File rows removed from the GitHub tree", () => {
+  let prisma: ReturnType<typeof makePrisma>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma = makePrisma();
+    (getInstallationToken as ReturnType<typeof vi.fn>).mockResolvedValue("ghs-token");
+    (listRepos as ReturnType<typeof vi.fn>).mockResolvedValue([baseRepo]);
+    (prisma.repository.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "repo-row-1" });
+    (prisma.file.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({});
+    (prisma.repository.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
+  });
+
+  it("calls file.deleteMany scoped to the repo with notIn the current tree paths", async () => {
+    (getFileTree as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { path: "src/kept.ts", sha: "sha-1", size: 10, type: "blob" },
+      { path: "src/also-kept.ts", sha: "sha-2", size: 20, type: "blob" },
+    ]);
+
+    await processGitHubIngestion(makeJob({ orgId: "org-1", installationId: 1 }));
+
+    expect(prisma.file.deleteMany).toHaveBeenCalledTimes(1);
+    const call = (prisma.file.deleteMany as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(call.where.repoId).toBe("repo-row-1");
+    expect(call.where.path.notIn).toEqual(["src/kept.ts", "src/also-kept.ts"]);
+  });
+
+  it("empty tree → deleteMany called with notIn:[] so every File row for the repo is wiped", async () => {
+    (getFileTree as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await processGitHubIngestion(makeJob({ orgId: "org-1", installationId: 1 }));
+
+    expect(prisma.file.deleteMany).toHaveBeenCalledTimes(1);
+    const call = (prisma.file.deleteMany as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(call.where.repoId).toBe("repo-row-1");
+    expect(call.where.path.notIn).toEqual([]);
   });
 });

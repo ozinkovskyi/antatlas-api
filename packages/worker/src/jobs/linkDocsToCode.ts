@@ -184,6 +184,27 @@ ${repoSummary.map((r) => `- ${r.name}: ${r.topLevelDirs.join(", ")}`).join("\n")
   // (pageIds present) is a side channel — flipping syncStage to "computing"
   // would prematurely move an already-in-flight org sync forward.
   if (!pageIds) {
+    // B5.10: reap orphan DocCodeRef rows whose file vanished from the tree
+    // (ingestRepos pruning nulls fileId via ON DELETE SET NULL). Only path-
+    // shaped refs are affected — service_name/codeowners/llm_inferred refer
+    // to logical names, not paths. The 7-day age guard avoids racing with
+    // the per-page delete→createMany window inside writeLegacyRefs(): a
+    // freshly inserted row never matches, so an in-flight relink for the
+    // same orgId can't lose its just-written refs to this reaper.
+    const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+    const orphanCutoff = new Date(Date.now() - SEVEN_DAYS_MS);
+    const reaped = await prisma.docCodeRef.deleteMany({
+      where: {
+        page: { space: { orgId } },
+        fileId: null,
+        refType: { in: ["file_path", "github_url"] },
+        createdAt: { lt: orphanCutoff },
+      },
+    });
+    if (reaped.count > 0) {
+      logger.info({ orgId, orphanCount: reaped.count }, "Reaped stale orphan DocCodeRef rows");
+    }
+
     await prisma.confluenceConnection.update({
       where: { orgId },
       data: { syncStage: "computing" },
