@@ -87,6 +87,27 @@ describe("orgLock", () => {
     expect(second).toEqual({ acquired: true, value: "ok" });
   });
 
+  it("serializes two doc-pipeline calls for the same org (B5.8)", async () => {
+    let releaseFirst: () => void = () => {};
+    const firstDone = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const firstPromise = withOrgLock("org-1", "doc-pipeline", async () => {
+      await firstDone;
+      return "first";
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    const secondHandler = vi.fn(async () => "second");
+    const secondResult = await withOrgLock("org-1", "doc-pipeline", secondHandler);
+
+    expect(secondResult).toEqual({ acquired: false });
+    expect(secondHandler).not.toHaveBeenCalled();
+
+    releaseFirst();
+    await firstPromise;
+  });
+
   it("scopes locks separately per (orgId, scope) tuple", async () => {
     let releaseA: () => void = () => {};
     const aDone = new Promise<void>((r) => { releaseA = r; });
