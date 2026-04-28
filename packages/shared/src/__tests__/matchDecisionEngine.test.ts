@@ -179,6 +179,31 @@ describe("match_decision_engine — conflicting signals", () => {
     expect(d.score).toBe(50);
     expect(d.status).toBe("needs_review");
   });
+
+  it("G5: two strong signals (0.8 + 0.7) at the SAME repo → auto_linked (no false-conflict demotion)", () => {
+    // Audit gap: ensure the conflict guardrail only triggers across different
+    // targets. Two strong signals pointing at the same repo must aggregate
+    // cleanly into auto_linked, not be split by the conflict-gap heuristic.
+    const d = decide([
+      s({ type: "repo_url", weight: 0.8, repoId: REPO_A }),
+      s({ type: "file_path", weight: 0.7, repoId: REPO_A }),
+    ]);
+    expect(d.score).toBe(100); // 80 + 70 capped at 100
+    expect(d.status).toBe("auto_linked");
+    expect(d.primaryRepoId).toBe(REPO_A);
+    expect(d.explanation).not.toContain("conflict");
+  });
+
+  it("G5: spec equivalent — two strong signals (0.8 + 0.7) at the SAME spec → auto_linked", () => {
+    const SPEC_A = "spec-a";
+    const d = decide([
+      s({ type: "spec_endpoint", weight: 0.8, specId: SPEC_A }),
+      s({ type: "operation_id", weight: 0.7, specId: SPEC_A }),
+    ]);
+    expect(d.status).toBe("auto_linked");
+    expect(d.primarySpecId).toBe(SPEC_A);
+    expect(d.explanation).not.toContain("conflict");
+  });
 });
 
 describe("match_decision_engine — rename-divergence case", () => {

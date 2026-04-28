@@ -165,34 +165,79 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
     );
   });
 
-  it("preserves refType='generated' rows when re-linking (P14b)", async () => {
+  it("preserves refType='generated' rows when re-linking (P14b / G2)", async () => {
+    // Audit C3: generateDocs writes DocCodeRef with refType='generated'. The
+    // re-link job must NOT wipe those — only refs it owns. Two checks:
+    // (1) deleteMany scopes by refType: { not: "generated" }
+    // (2) createMany never re-introduces a row with refType="generated"
     (prisma.repository.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([baseRepo]);
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
-      pageRow({ id: "page-gen", title: "anything", content: "anything" }),
+      pageRow({ id: "page-gen", title: "my-service architecture", content: "see src/handler.ts and github.com/acme/my-service" }),
     ]);
-    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(JSON.stringify({ links: [] }));
+    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(
+      JSON.stringify({ links: [{ repoName: "my-service", filePaths: ["src/handler.ts"], confidence: 0.6 }] }),
+    );
 
     await process(makeJob({ orgId: "org-1" }));
 
     expect(prisma.docCodeRef.deleteMany).toHaveBeenCalledWith({
       where: { pageId: "page-gen", refType: { not: "generated" } },
     });
+
+    const createCall = (prisma.docCodeRef.createMany as ReturnType<typeof vi.fn>).mock.calls[0];
+    expect(createCall).toBeDefined();
+    const refTypes = (createCall![0].data as Array<{ refType: string }>).map((r) => r.refType);
+    expect(refTypes).not.toContain("generated");
   });
 
-  it("replaces legacy DocCodeRef rows atomically per page (audit C7 — no empty-refs window)", async () => {
+  it("replaces legacy DocCodeRef rows atomically per page (audit C7 / G3 — no empty-refs window)", async () => {
+    // Race-window guard: between deleteMany() and createMany(), a concurrent
+    // computeFreshness reader must NEVER observe an empty-refs state. The
+    // protection is that both writes run inside the SAME $transaction
+    // callback. We assert order by tracking call timestamps relative to
+    // $transaction invocations.
     (prisma.repository.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([baseRepo]);
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       pageRow({ id: "page-atomic", title: "my-service architecture", content: "see src/handler.ts" }),
     ]);
     (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(JSON.stringify({ links: [] }));
 
+    // Track which $transaction call each delete/create happened inside.
+    const txCallIndexAtDelete: number[] = [];
+    const txCallIndexAtCreate: number[] = [];
+    let currentTxIndex = -1;
+    const $tx = prisma.$transaction as ReturnType<typeof vi.fn>;
+    $tx.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) => {
+      currentTxIndex += 1;
+      const myIndex = currentTxIndex;
+      // wrap the inner mocks to record which tx they fired in
+      const originalDelete = (prisma.docCodeRef.deleteMany as ReturnType<typeof vi.fn>).getMockImplementation();
+      const originalCreate = (prisma.docCodeRef.createMany as ReturnType<typeof vi.fn>).getMockImplementation();
+      (prisma.docCodeRef.deleteMany as ReturnType<typeof vi.fn>).mockImplementationOnce(async (args: unknown) => {
+        txCallIndexAtDelete.push(myIndex);
+        return originalDelete ? originalDelete(args) : { count: 0 };
+      });
+      (prisma.docCodeRef.createMany as ReturnType<typeof vi.fn>).mockImplementationOnce(async (args: unknown) => {
+        txCallIndexAtCreate.push(myIndex);
+        return originalCreate ? originalCreate(args) : { count: 0 };
+      });
+      return fn({
+        docCodeMatch: prisma.docCodeMatch,
+        matchSignal: prisma.matchSignal,
+        matchDecisionLog: prisma.matchDecisionLog,
+        docCodeRef: prisma.docCodeRef,
+      });
+    });
+
     await process(makeJob({ orgId: "org-1" }));
 
-    // Both delete and createMany must be issued — and they must run inside a $transaction
-    // call so a concurrent reader never sees an empty-refs intermediate state.
     expect(prisma.$transaction).toHaveBeenCalled();
     expect(prisma.docCodeRef.deleteMany).toHaveBeenCalledTimes(1);
     expect(prisma.docCodeRef.createMany).toHaveBeenCalledTimes(1);
+    // Both writes happen inside the SAME $transaction invocation index.
+    expect(txCallIndexAtDelete).toHaveLength(1);
+    expect(txCallIndexAtCreate).toHaveLength(1);
+    expect(txCallIndexAtDelete[0]).toBe(txCallIndexAtCreate[0]);
   });
 
   it("skips LLM when 2+ distinct repos already covered by deterministic signals", async () => {
@@ -311,23 +356,52 @@ describe("linkDocsToCode job — new pipeline (DocCodeMatch + MatchSignal + Matc
     expect(call![0].create.status).toBe("needs_review");
   });
 
-  it("spec_endpoint signal flow: signals carrying specId set primarySpecId on the log", async () => {
-    // collectSignals doesn't generate spec signals today, but the engine + persistence layer must
-    // handle them when other producers emit them. We assert pipeline plumbing here, not detection.
-    // Inject by monkeying repos with no matching content — the log will only fire if the engine runs.
-    (prisma.repository.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([baseRepo]);
+  it("spec_endpoint E2E: page content mentioning a known spec endpoint produces a match with specId set (G1)", async () => {
+    // Drives collectSpecSignals → decide() → persistMatchDecision via the real
+    // worker flow. Asserts: (a) signals are emitted with specId, (b) the
+    // upserted DocCodeMatch carries specId, (c) MatchSignal rows include the
+    // spec_endpoint type and value, (d) the decision log records primarySpecId.
+    (prisma.repository.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.spec.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "spec-1",
+        title: "Users API",
+        summary: {
+          endpoints: ["/v1/users", "/v1/users/{id}"],
+          schemas: ["UserProfile"],
+          operationIds: ["listUsers", "createUser"],
+        },
+      },
+    ]);
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
-      pageRow({ id: "page-spec", title: "API endpoints", content: "POST /v1/users", docSourceId: "ds-spec" }),
+      pageRow({
+        id: "page-spec",
+        title: "Users API guide",
+        content: "GET /v1/users returns users; see also operationId listUsers and createUser",
+        docSourceId: "ds-spec",
+      }),
     ]);
     (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(JSON.stringify({ links: [] }));
 
     await process(makeJob({ orgId: "org-1" }));
 
+    const upsert = (prisma.docCodeMatch.upsert as ReturnType<typeof vi.fn>).mock.calls.find(
+      (c) => c[0]?.create?.docSourceId === "ds-spec",
+    );
+    expect(upsert).toBeDefined();
+    expect(upsert![0].create.specId).toBe("spec-1");
+    expect(upsert![0].create.repoId).toBeNull();
+    expect(upsert![0].create.status).toBe("auto_linked");
+
+    const signalCall = (prisma.matchSignal.createMany as ReturnType<typeof vi.fn>).mock.calls[0];
+    expect(signalCall).toBeDefined();
+    const types = (signalCall![0].data as Array<{ type: string; value: string }>).map((s) => s.type);
+    expect(types).toEqual(expect.arrayContaining(["spec_endpoint", "operation_id"]));
+
     const logCall = (prisma.matchDecisionLog.create as ReturnType<typeof vi.fn>).mock.calls.find(
       (c) => c[0]?.data?.docSourceId === "ds-spec",
     );
-    // No spec signals collected → primarySpecId stays null (plumbing works either way)
-    expect(logCall![0].data.specId).toBeNull();
+    expect(logCall![0].data.specId).toBe("spec-1");
   });
 
   it("CODEOWNERS match: @acme/my-service mention emits codeowners signal — match decision log captures it", async () => {
