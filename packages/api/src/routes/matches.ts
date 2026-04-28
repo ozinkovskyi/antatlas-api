@@ -53,6 +53,8 @@ export async function matchesRoutes(fastify: FastifyInstance) {
       const unmapped = byStatus["unmapped"] ?? 0;
       const rejected = byStatus["rejected"] ?? 0;
       const deferred = byStatus["deferred"] ?? 0;
+      const auto_linked = byStatus["auto_linked"] ?? 0;
+      const confirmed = byStatus["confirmed"] ?? 0;
 
       return reply.send({
         // What the Freshness page should equal.
@@ -62,6 +64,13 @@ export async function matchesRoutes(fastify: FastifyInstance) {
           unmapped,
           rejected,
           deferred,
+        },
+        // Trusted statuses surfaced as read-only tabs in Review Queue so
+        // reviewers can verify what the engine auto-linked. Kept separate
+        // from `buckets` so they don't pollute the action-required total.
+        trusted: {
+          auto_linked,
+          confirmed,
         },
       });
     });

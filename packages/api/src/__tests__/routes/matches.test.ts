@@ -606,6 +606,7 @@ describe("GET /api/v1/matches/queue/summary (canonical bucket reconciliation)", 
     expect(JSON.parse(res.body)).toEqual({
       actionRequired: 0,
       buckets: { needs_review: 0, unmapped: 0, rejected: 0, deferred: 0 },
+      trusted: { auto_linked: 0, confirmed: 0 },
     });
     await app.close();
   });
@@ -624,14 +625,15 @@ describe("GET /api/v1/matches/queue/summary (canonical bucket reconciliation)", 
     const body = JSON.parse(res.body);
     expect(body.actionRequired).toBe(14);
     expect(body.buckets).toEqual({ needs_review: 0, unmapped: 14, rejected: 0, deferred: 1 });
+    expect(body.trusted).toEqual({ auto_linked: 3, confirmed: 1 });
     expect(body.actionRequired).toBe(body.buckets.needs_review + body.buckets.unmapped);
     await app.close();
   });
 
-  it("excludes auto_linked and confirmed from every bucket (trusted, not queue-visible)", async () => {
+  it("surfaces auto_linked + confirmed as trusted (read-only audit tabs, NOT in actionRequired)", async () => {
     mockPrisma.docCodeMatch.groupBy.mockResolvedValue([
       { status: "auto_linked", _count: { _all: 99 } },
-      { status: "confirmed", _count: { _all: 99 } },
+      { status: "confirmed", _count: { _all: 7 } },
       { status: "needs_review", _count: { _all: 2 } },
     ]);
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
@@ -639,7 +641,11 @@ describe("GET /api/v1/matches/queue/summary (canonical bucket reconciliation)", 
     const body = JSON.parse(res.body);
     expect(body.actionRequired).toBe(2);
     expect(body.buckets).toEqual({ needs_review: 2, unmapped: 0, rejected: 0, deferred: 0 });
-    expect(JSON.stringify(body)).not.toMatch(/auto_linked|confirmed/);
+    expect(body.trusted).toEqual({ auto_linked: 99, confirmed: 7 });
+    // Trusted counts must NOT pollute actionRequired or the queue-visible buckets.
+    expect(body.actionRequired).toBe(body.buckets.needs_review + body.buckets.unmapped);
+    expect(Object.keys(body.buckets)).not.toContain("auto_linked");
+    expect(Object.keys(body.buckets)).not.toContain("confirmed");
     await app.close();
   });
 });
