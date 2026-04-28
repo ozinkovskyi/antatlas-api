@@ -264,8 +264,12 @@ describe("computeFreshness — untrusted matches are blocked from producing fres
     expect(prisma.freshnessScore.deleteMany).toHaveBeenCalledWith(
       expect.objectContaining({ where: { pageId: "page-orphan-repo" } }),
     );
-    // DocFreshnessState is still upserted — the helper records the orphan state.
-    expect(prisma.docFreshnessState.upsert).toHaveBeenCalled();
+    // DocFreshnessState IS upserted, but with state='unknown' — never 'fresh'.
+    // Without this assertion, the old code passed because it wrote state='fresh'
+    // (computeDocFreshness saw a trusted status + all-null inputs → "fresh").
+    const upsertCall = (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(upsertCall.create.state).toBe("unknown");
+    expect(upsertCall.update.state).toBe("unknown");
   });
 
   it("confirmed match with NULL repoId AND null specId is treated as untrusted (no target) (T10)", async () => {
@@ -277,6 +281,29 @@ describe("computeFreshness — untrusted matches are blocked from producing fres
     await process(makeJob({ orgId: "org-1" }));
 
     expect(prisma.freshnessScore.create).not.toHaveBeenCalled();
+    const upsertCall = (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(upsertCall.create.state).toBe("unknown");
+  });
+
+  it("auto_linked + null FK + drifted code on legacy DocCodeRef → state=unknown, no proposal (BUG #1 regression)", async () => {
+    // The most dangerous variant: linked files still exist on the page (legacy
+    // DocCodeRef), so codeDate is non-null, but the match's repo FK was nulled.
+    // Old code wrote state='stale' to DocFreshnessState (computeDocFreshness saw
+    // auto_linked + lastRelevantRepoChange after doc → stale) AND then created a
+    // DocUpdateProposal off that fabricated drift. New code coerces to 'unknown'.
+    const docDate = new Date("2024-01-01T00:00:00Z");
+    const codeDate = new Date("2024-04-30T00:00:00Z");
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: "page-bug1", lastUpdatedAt: docDate, codeDate }),
+    ]);
+    setMatchStatus(prisma, "auto_linked", { repoId: null, specId: null });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const upsertCall = (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(upsertCall.create.state).toBe("unknown");
+    expect(upsertCall.update.state).toBe("unknown");
+    expect(prisma.docUpdateProposal.create).not.toHaveBeenCalled();
   });
 
   it("auto_linked match with specId only (no repoId) IS trusted (spec target survives repo delete) (T10)", async () => {

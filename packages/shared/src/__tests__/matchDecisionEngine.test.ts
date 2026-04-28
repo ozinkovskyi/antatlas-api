@@ -336,6 +336,117 @@ describe("match_decision_engine — mixed-evidence boundary (T9)", () => {
   });
 });
 
+describe("match_decision_engine — CONFLICT_GAP=15 exact boundary (P1.1)", () => {
+  // The conflict heuristic is `top - runnerUp < CONFLICT_GAP` — strict inequality.
+  // Pin the exact transition at 14/15/16 so a future tweak surfaces as a test failure.
+
+  it("gap = 14 → conflict, demote to needs_review", () => {
+    const d = decide([
+      s({ type: "repo_url", weight: 0.8, repoId: REPO_A }),
+      s({ type: "repo_url", weight: 0.66, repoId: REPO_B }),
+    ]);
+    expect(d.score).toBe(80);
+    expect(d.status).toBe("needs_review");
+    expect(d.explanation).toContain("repo-conflict");
+  });
+
+  it("gap = 15 → NOT a conflict, auto_linked stands (boundary is strict <)", () => {
+    const d = decide([
+      s({ type: "repo_url", weight: 0.8, repoId: REPO_A }),
+      s({ type: "repo_url", weight: 0.65, repoId: REPO_B }),
+    ]);
+    expect(d.score).toBe(80);
+    expect(d.status).toBe("auto_linked");
+    expect(d.explanation).not.toContain("conflict");
+  });
+
+  it("gap = 16 → clearly no conflict", () => {
+    const d = decide([
+      s({ type: "repo_url", weight: 0.8, repoId: REPO_A }),
+      s({ type: "repo_url", weight: 0.64, repoId: REPO_B }),
+    ]);
+    expect(d.status).toBe("auto_linked");
+    expect(d.explanation).not.toContain("conflict");
+  });
+});
+
+describe("match_decision_engine — LLM-only guardrail boundary (P1.1)", () => {
+  // Existing coverage pins the "max weight 100 → still needs_review" case, but not
+  // the threshold edges where the guardrail meets unmapped/needs_review boundaries.
+
+  it("LLM-only score = 40 (NEEDS_REVIEW threshold) → needs_review", () => {
+    const d = decide([s({ type: "llm_semantic_support", weight: 0.8 })]);
+    // 0.8 * 100 * 0.5 = 40 — exactly at the lower bound of needs_review band.
+    expect(d.score).toBe(40);
+    expect(d.status).toBe("needs_review");
+    expect(d.explanation).toContain("llm-only");
+  });
+
+  it("LLM-only score just below 40 → unmapped (guardrail still applies, but score gate fires first)", () => {
+    const d = decide([s({ type: "llm_semantic_support", weight: 0.78 })]);
+    // 0.78 * 100 * 0.5 = 39 → strictly less than 40
+    expect(d.score).toBe(39);
+    expect(d.status).toBe("unmapped");
+  });
+
+  it("LLM-only score = 70 (would-be AUTO threshold) stays needs_review (guardrail wins over threshold)", () => {
+    const d = decide([
+      s({ type: "llm_semantic_support", weight: 1.0, repoId: REPO_A }),
+      s({ type: "llm_semantic_support", weight: 0.4, repoId: REPO_A }),
+    ]);
+    // 1.0 * 50 + 0.4 * 50 = 70 — at the auto_linked threshold but allLLM=true → cap at needs_review.
+    expect(d.score).toBe(70);
+    expect(d.status).toBe("needs_review");
+    expect(d.explanation).toContain("llm-only");
+  });
+});
+
+describe("match_decision_engine — mixed weak-det + LLM, full-band coverage (P1.2)", () => {
+  // Existing T9 pair pins LLM_FACTOR against UPWARD drift (raise factor → 65 jumps
+  // to auto_linked, T9 second test breaks). These add the symmetric DOWNWARD-drift
+  // and multi-weak-deterministic patterns that real pilot pages produce.
+
+  it("weak-det 0.2 + llm 1.0 → exactly 70 → auto_linked (pins LLM_FACTOR=0.5 against downward drift)", () => {
+    // 0.2*100*1.0 + 1.0*100*0.5 = 20 + 50 = 70 — sits ON the auto_linked threshold.
+    // If LLM_FACTOR drops to 0.4, score becomes 60 → needs_review and this test breaks.
+    // Combined with T9, this pins LLM_FACTOR in both directions at the threshold edge.
+    const d = decide([
+      s({ type: "service_name", weight: 0.2, repoId: REPO_A }),
+      s({ type: "llm_semantic_support", weight: 1.0, repoId: REPO_A }),
+    ]);
+    expect(d.score).toBe(70);
+    expect(d.status).toBe("auto_linked");
+    expect(d.explanation).not.toContain("llm-only");
+  });
+
+  it("weak-det 0.19 + llm 1.0 → 69 → needs_review (one point below threshold)", () => {
+    const d = decide([
+      s({ type: "service_name", weight: 0.19, repoId: REPO_A }),
+      s({ type: "llm_semantic_support", weight: 1.0, repoId: REPO_A }),
+    ]);
+    expect(d.score).toBe(69);
+    expect(d.status).toBe("needs_review");
+  });
+
+  it("two weak-det (0.2 + 0.2) + llm 0.5 → 65 → needs_review (multi-signal review-band pattern)", () => {
+    // Realistic pilot shape: two weak deterministic hints "agree" (same repo) plus
+    // LLM context. Neither hint alone is strong; combined they're still in the
+    // review band even with a moderate LLM nudge. Pins the engine's behaviour
+    // for a common pilot scenario where reviewers need to confirm the link.
+    const d = decide([
+      s({ type: "service_name", weight: 0.2, repoId: REPO_A }),
+      s({ type: "file_path", weight: 0.2, repoId: REPO_A }),
+      s({ type: "llm_semantic_support", weight: 0.5, repoId: REPO_A }),
+    ]);
+    // 20 + 20 + 25 = 65
+    expect(d.score).toBe(65);
+    expect(d.status).toBe("needs_review");
+    expect(d.primaryRepoId).toBe(REPO_A);
+    // Guardrail does NOT trip — at least one deterministic signal is present.
+    expect(d.explanation).not.toContain("llm-only");
+  });
+});
+
 describe("match_decision_engine — determinism", () => {
   it("same input produces the same output across calls", () => {
     const input: EngineSignal[] = [

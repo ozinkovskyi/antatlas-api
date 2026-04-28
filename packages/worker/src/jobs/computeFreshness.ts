@@ -78,6 +78,15 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
     const matchStatus: MatchStatus | null = match?.status ?? null;
     const hasTarget = match !== null && (match.repoId !== null || match.specId !== null);
     const trusted = matchStatus !== null && isFreshnessEligible(matchStatus) && hasTarget;
+    // When a trusted status survives but the target FK was set null (e.g. the
+    // Repository was deleted), do NOT let the freshness writer treat the match
+    // as trusted — without a target there is nothing to compare against, and
+    // computeDocFreshness would emit a fabricated "fresh" with all-null inputs.
+    // Coerce to null so it falls through to the untrusted "unknown" branch.
+    const matchStatusForFreshness: MatchStatus | null =
+      matchStatus !== null && isFreshnessEligible(matchStatus) && !hasTarget
+        ? null
+        : matchStatus;
 
     // Spec drift: when the matched spec's source-of-truth file changed after
     // the doc was last updated, the doc is drifting even if no code file did.
@@ -101,7 +110,7 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
         orgId,
         docSourceId: page.docSourceId,
         matchId: match?.id ?? null,
-        matchStatus,
+        matchStatus: matchStatusForFreshness,
         lastDocUpdateAt: docLastUpdatedAt,
         lastRelevantRepoChangeAt: codeLastChangedAt,
         lastRelevantSpecChangeAt: specLastChangedAt,

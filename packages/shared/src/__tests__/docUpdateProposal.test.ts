@@ -180,6 +180,141 @@ describe("maybeCreateProposal — drift detection", () => {
     expect(all[1].status).toBe("open");
   });
 
+  it("escalation while open: drifting (open) → stale recompute → already_open (single proposal, not two)", async () => {
+    // Open proposal dominates over level transition. Pilot dedupe rule: as long
+    // as the reviewer hasn't acted, escalation is informational on the EXISTING
+    // proposal (the freshness state row tracks the current level), not a new row.
+    const first = await maybeCreateProposal(prisma, {
+      orgId,
+      matchId,
+      docSourceId,
+      previousState: "fresh",
+      newState: "drifting",
+    });
+    expect(first.reason).toBe("created");
+
+    const escalation = await maybeCreateProposal(prisma, {
+      orgId,
+      matchId,
+      docSourceId,
+      previousState: "drifting",
+      newState: "stale",
+    });
+    expect(escalation.reason).toBe("already_open");
+    expect(escalation.existing?.id).toBe(first.created?.id);
+
+    const all = await prisma.docUpdateProposal.findMany({ where: { matchId } });
+    expect(all).toHaveLength(1);
+    // Original proposal's triggeringState is unchanged — it captures the level
+    // that triggered the FIRST surfacing, not the current level.
+    expect(all[0]!.triggeringState).toBe("drifting");
+  });
+
+  it("de-escalation while open: stale (open) → drifting recompute → already_open", async () => {
+    const first = await maybeCreateProposal(prisma, {
+      orgId,
+      matchId,
+      docSourceId,
+      previousState: null,
+      newState: "stale",
+    });
+    expect(first.reason).toBe("created");
+
+    const repeat = await maybeCreateProposal(prisma, {
+      orgId,
+      matchId,
+      docSourceId,
+      previousState: "stale",
+      newState: "drifting",
+    });
+    expect(repeat.reason).toBe("already_open");
+
+    const all = await prisma.docUpdateProposal.findMany({ where: { matchId } });
+    expect(all).toHaveLength(1);
+  });
+
+  it("full lifecycle: drifting → dismissed → stale → fresh → drifting (P1.3)", async () => {
+    // The realistic pilot flow:
+    //   1. Doc drifts. Proposal P1 opens.
+    //   2. Reviewer dismisses ("not worth fixing yet").
+    //   3. Code keeps churning — doc escalates to stale. Latest is P1 dismissed
+    //      at drifting; new level differs → P2 opens at stale.
+    //   4. Doc gets updated, freshness flips to fresh. computeFreshness STILL
+    //      calls maybeCreateProposal but with newState=fresh → no_drift, no-op.
+    //   5. Code churns again, doc drifts back to drifting. Latest is P2 (open
+    //      at stale) → already_open. Reviewer sees P2, not a new P3.
+    const p1 = await maybeCreateProposal(prisma, {
+      orgId, matchId, docSourceId,
+      previousState: "fresh", newState: "drifting",
+    });
+    expect(p1.reason).toBe("created");
+
+    await prisma.docUpdateProposal.update({
+      where: { id: p1.created!.id },
+      data: { status: "dismissed", dismissedReason: "not yet" },
+    });
+
+    const p2 = await maybeCreateProposal(prisma, {
+      orgId, matchId, docSourceId,
+      previousState: "drifting", newState: "stale",
+    });
+    expect(p2.reason).toBe("created");
+    expect(p2.created?.triggeringState).toBe("stale");
+
+    const freshNoOp = await maybeCreateProposal(prisma, {
+      orgId, matchId, docSourceId,
+      previousState: "stale", newState: "fresh",
+    });
+    expect(freshNoOp.reason).toBe("no_drift");
+
+    const reDrift = await maybeCreateProposal(prisma, {
+      orgId, matchId, docSourceId,
+      previousState: "fresh", newState: "drifting",
+    });
+    expect(reDrift.reason).toBe("already_open");
+    expect(reDrift.existing?.id).toBe(p2.created?.id);
+
+    const all = await prisma.docUpdateProposal.findMany({
+      where: { matchId },
+      orderBy: { createdAt: "asc" },
+    });
+    expect(all).toHaveLength(2);
+    expect(all[0]!.status).toBe("dismissed");
+    expect(all[1]!.status).toBe("open");
+    expect(all[1]!.triggeringState).toBe("stale");
+  });
+
+  it("dismissed at drifting + brief fresh dip + drifts again → no_transition (don't re-surface what was already dismissed at this level)", async () => {
+    // Variant of the dedupe rule: even with a 'fresh' interlude, if the latest
+    // closed proposal was at the same drift level the reviewer is now seeing,
+    // we trust their dismissal. Pinning this prevents a regression where the
+    // dedupe key becomes 'previousState' (which would re-open).
+    const p1 = await maybeCreateProposal(prisma, {
+      orgId, matchId, docSourceId,
+      previousState: "fresh", newState: "drifting",
+    });
+    await prisma.docUpdateProposal.update({
+      where: { id: p1.created!.id },
+      data: { status: "dismissed", dismissedReason: "no" },
+    });
+
+    // freshness recovers briefly — no_drift call short-circuits
+    await maybeCreateProposal(prisma, {
+      orgId, matchId, docSourceId,
+      previousState: "drifting", newState: "fresh",
+    });
+
+    // Drifts back to the same level — reviewer already said "no" at this level.
+    const reDrift = await maybeCreateProposal(prisma, {
+      orgId, matchId, docSourceId,
+      previousState: "fresh", newState: "drifting",
+    });
+    expect(reDrift.reason).toBe("no_transition");
+
+    const all = await prisma.docUpdateProposal.findMany({ where: { matchId } });
+    expect(all).toHaveLength(1); // still just the dismissed one
+  });
+
   it("persists changeSummary and relatedCommits as provenance", async () => {
     const commits = [
       { sha: "abc1234", message: "msg", author: "alice", date: "2026-04-20", repoName: "api" },

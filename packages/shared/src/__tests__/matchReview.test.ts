@@ -78,6 +78,7 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
+  await prisma.docUpdateProposal.deleteMany({ where: { orgId } });
   await prisma.matchDecisionLog.deleteMany({ where: { orgId } });
   await prisma.docCodeMatch.deleteMany({ where: { orgId } });
   await prisma.docSource.deleteMany({ where: { orgId } });
@@ -121,11 +122,15 @@ describe("approveMatch", () => {
     expect(after).toBe(before);
   });
 
-  it("rejects approval of an auto_linked match (only needs_review eligible)", async () => {
+  // B4.1 widened the gate: auto_linked is now reviewable (approve/reject/defer).
+  // A human approving auto_linked promotes it to confirmed and locks it from
+  // future engine recompute — this is the path used to "lock in" a high-
+  // confidence engine guess without altering the target.
+  it("promotes an auto_linked match to confirmed (B4.1 — auto_linked is reviewable)", async () => {
     const m = await makeMatch("auto_linked");
-    await expect(
-      approveMatch(prisma, { matchId: m.id, orgId, userId: "user-1" }),
-    ).rejects.toBeInstanceOf(ConflictError);
+    const updated = await approveMatch(prisma, { matchId: m.id, orgId, userId: "user-1" });
+    expect(updated.status).toBe("confirmed");
+    expect(updated.decidedBy).toBe("human");
   });
 });
 
@@ -235,6 +240,197 @@ describe("editMatch", () => {
       editMatch(prisma, { matchId: m.id, orgId, userId: "user-4", repoId: altRepoId, reason: "x" }),
     ).rejects.toBeInstanceOf(ConflictError);
   });
+
+  // B3.5 — editMatch accepts auto_linked so reviewers can correct a
+  // high-confidence-but-wrong match without the reject-then-relink dance.
+  // Human-terminal statuses (confirmed/rejected/deferred) remain locked.
+  describe("editable-status policy (B3.5)", () => {
+    it("accepts an edit on an auto_linked match and switches to confirmed", async () => {
+      const m = await makeMatch("auto_linked", { repoId });
+      const updated = await editMatch(prisma, {
+        matchId: m.id,
+        orgId,
+        userId: "user-5",
+        repoId: altRepoId,
+        reason: "Engine picked the wrong sibling repo",
+      });
+      expect(updated.status).toBe("confirmed");
+      expect(updated.repoId).toBe(altRepoId);
+      expect(updated.decidedBy).toBe("human");
+    });
+
+    it("rejects edit of a rejected match", async () => {
+      const m = await makeMatch("needs_review");
+      await rejectMatch(prisma, { matchId: m.id, orgId, userId: "u", reason: "no" });
+      await expect(
+        editMatch(prisma, { matchId: m.id, orgId, userId: "u", repoId: altRepoId, reason: "x" }),
+      ).rejects.toBeInstanceOf(ConflictError);
+    });
+
+    it("rejects edit of a deferred match", async () => {
+      const m = await makeMatch("needs_review");
+      await deferMatch(prisma, { matchId: m.id, orgId, userId: "u" });
+      await expect(
+        editMatch(prisma, { matchId: m.id, orgId, userId: "u", repoId: altRepoId, reason: "x" }),
+      ).rejects.toBeInstanceOf(ConflictError);
+    });
+  });
+
+  // B3.1 — target-switch correctness. The route always sends all three target
+  // fields with explicit nulls for the non-target kinds; if editMatch treated
+  // null as "preserve" (the old `??` semantics), a kind switch would silently
+  // keep the previous side, producing a match with two targets at once.
+  describe("target-switch (B3.1 regression)", () => {
+    it("repo → spec switch clears repoId", async () => {
+      const m = await makeMatch("needs_review", { repoId });
+      const updated = await editMatch(prisma, {
+        matchId: m.id,
+        orgId,
+        userId: "user-4",
+        repoId: null,
+        specId,
+        serviceId: null,
+        reason: "Doc actually documents the OpenAPI spec, not the repo",
+      });
+      expect(updated.repoId).toBeNull();
+      expect(updated.specId).toBe(specId);
+      expect(updated.status).toBe("confirmed");
+    });
+
+    it("spec → repo switch clears specId", async () => {
+      // Seed a fresh match that already has a spec target (skip the editMatch
+      // round-trip — confirmed status would block the kind switch under test).
+      const ds = await prisma.docSource.create({
+        data: {
+          orgId,
+          provider: "confluence",
+          externalId: `ext-spec2repo-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          title: "Doc",
+        },
+      });
+      const seeded = await prisma.docCodeMatch.create({
+        data: {
+          orgId,
+          docSourceId: ds.id,
+          specId,
+          repoId: null,
+          status: "needs_review",
+          docType: "service",
+          score: 60,
+          decidedBy: "system",
+        },
+      });
+
+      const switched = await editMatch(prisma, {
+        matchId: seeded.id,
+        orgId,
+        userId: "user-4",
+        repoId: altRepoId,
+        specId: null,
+        serviceId: null,
+        reason: "Reviewer corrected: doc is about repo, not spec",
+      });
+      expect(switched.repoId).toBe(altRepoId);
+      expect(switched.specId).toBeNull();
+    });
+
+    it("omitted fields preserve existing values (undefined ≠ null)", async () => {
+      // Reviewer only changes the reason / repo, doesn't touch spec.
+      // Pre-seed a match that has a spec attached so we can prove preservation.
+      const ds = await prisma.docSource.create({
+        data: {
+          orgId,
+          provider: "confluence",
+          externalId: `ext-preserve-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          title: "Doc",
+        },
+      });
+      const seeded = await prisma.docCodeMatch.create({
+        data: {
+          orgId,
+          docSourceId: ds.id,
+          repoId,
+          specId,
+          status: "needs_review",
+          docType: "service",
+          score: 60,
+          decidedBy: "system",
+        },
+      });
+
+      const updated = await editMatch(prisma, {
+        matchId: seeded.id,
+        orgId,
+        userId: "user-4",
+        repoId: altRepoId,
+        // specId omitted — undefined must mean "preserve existing"
+        reason: "Repo correction only",
+      });
+      expect(updated.repoId).toBe(altRepoId);
+      expect(updated.specId).toBe(specId);
+    });
+  });
+
+  // B3.2 — cross-org target validation. Without this, a reviewer in org A
+  // could send a repoId/specId/serviceId from org B and have it stored.
+  // Downstream evidence resolution joins by id only, not by orgId, so the
+  // foreign target would surface in the panel.
+  describe("cross-org target validation (B3.2 regression)", () => {
+    it("rejects a foreign repoId", async () => {
+      const foreignRepo = await prisma.repository.create({
+        data: {
+          orgId: otherOrgId,
+          githubRepoId: BigInt(Date.now() + 1000),
+          name: `foreign-${RUN_ID}`,
+          fullName: `o/foreign-${RUN_ID}`,
+        },
+      });
+      try {
+        const m = await makeMatch("needs_review");
+        await expect(
+          editMatch(prisma, {
+            matchId: m.id,
+            orgId,
+            userId: "user-4",
+            repoId: foreignRepo.id,
+            reason: "x",
+          }),
+        ).rejects.toBeInstanceOf(NotFoundError);
+        const fresh = await prisma.docCodeMatch.findUniqueOrThrow({ where: { id: m.id } });
+        expect(fresh.status).toBe("needs_review");
+        expect(fresh.repoId).not.toBe(foreignRepo.id);
+      } finally {
+        await prisma.repository.delete({ where: { id: foreignRepo.id } });
+      }
+    });
+
+    it("rejects a foreign specId", async () => {
+      const foreignSpec = await prisma.spec.create({
+        data: {
+          orgId: otherOrgId,
+          source: "github",
+          externalId: `foreign-${RUN_ID}.yaml`,
+          title: "foreign spec",
+        },
+      });
+      try {
+        const m = await makeMatch("needs_review");
+        await expect(
+          editMatch(prisma, {
+            matchId: m.id,
+            orgId,
+            userId: "user-4",
+            repoId: null,
+            specId: foreignSpec.id,
+            serviceId: null,
+            reason: "x",
+          }),
+        ).rejects.toBeInstanceOf(NotFoundError);
+      } finally {
+        await prisma.spec.delete({ where: { id: foreignSpec.id } });
+      }
+    });
+  });
 });
 
 describe("cross-org isolation", () => {
@@ -305,6 +501,145 @@ describe("freshness eligibility gate", () => {
   });
 });
 
+describe("orphan proposal cascade (BUG #2 regression)", () => {
+  // When a reviewer rejects or defers a match, any open DocUpdateProposal that
+  // was created off that match's prior trusted state must be auto-dismissed —
+  // otherwise the review queue keeps surfacing a proposal whose underlying
+  // link the reviewer just disowned.
+
+  async function seedOpenProposal(matchId: string, docSourceId: string) {
+    return prisma.docUpdateProposal.create({
+      data: {
+        orgId,
+        matchId,
+        docSourceId,
+        triggeringState: "drifting",
+        status: "open",
+        changeSummary: "code moved",
+      },
+    });
+  }
+
+  it("rejectMatch dismisses any open proposal on the same match", async () => {
+    const m = await makeMatch("needs_review");
+    const p = await seedOpenProposal(m.id, m.docSourceId);
+
+    await rejectMatch(prisma, { matchId: m.id, orgId, userId: "u", reason: "wrong" });
+
+    const after = await prisma.docUpdateProposal.findUniqueOrThrow({ where: { id: p.id } });
+    expect(after.status).toBe("dismissed");
+    expect(after.dismissedReason).toBe("match_rejected");
+  });
+
+  it("deferMatch dismisses any open proposal with reason=match_deferred", async () => {
+    const m = await makeMatch("needs_review");
+    const p = await seedOpenProposal(m.id, m.docSourceId);
+
+    await deferMatch(prisma, { matchId: m.id, orgId, userId: "u", reason: "later" });
+
+    const after = await prisma.docUpdateProposal.findUniqueOrThrow({ where: { id: p.id } });
+    expect(after.status).toBe("dismissed");
+    expect(after.dismissedReason).toBe("match_deferred");
+  });
+
+  it("approveMatch does NOT dismiss the open proposal — match is still trusted, drift signal remains valid", async () => {
+    const m = await makeMatch("needs_review");
+    const p = await seedOpenProposal(m.id, m.docSourceId);
+
+    await approveMatch(prisma, { matchId: m.id, orgId, userId: "u" });
+
+    const after = await prisma.docUpdateProposal.findUniqueOrThrow({ where: { id: p.id } });
+    expect(after.status).toBe("open");
+    expect(after.dismissedReason).toBeNull();
+  });
+
+  it("does not touch already-dismissed or applied proposals", async () => {
+    const m = await makeMatch("needs_review");
+    const dismissed = await prisma.docUpdateProposal.create({
+      data: {
+        orgId,
+        matchId: m.id,
+        docSourceId: m.docSourceId,
+        triggeringState: "drifting",
+        status: "dismissed",
+        dismissedReason: "user_dismissed",
+      },
+    });
+
+    await rejectMatch(prisma, { matchId: m.id, orgId, userId: "u", reason: "x" });
+
+    const after = await prisma.docUpdateProposal.findUniqueOrThrow({ where: { id: dismissed.id } });
+    expect(after.status).toBe("dismissed");
+    expect(after.dismissedReason).toBe("user_dismissed"); // not overwritten
+  });
+
+  it("cross-org: rejecting org A's match leaves org B's open proposal untouched (P1.5 belt-and-suspenders)", async () => {
+    // Today the cascade is keyed on matchId (a globally unique UUID FK), so
+    // cross-org leakage is structurally impossible. This test is the canary:
+    // if a future refactor changes the cascade query to use a non-globally-
+    // unique key (e.g. (orgId, externalMatchId) compound) and forgets to
+    // include orgId in the WHERE, this test will catch the leak.
+    const matchA = await makeMatch("needs_review");
+    const propA = await prisma.docUpdateProposal.create({
+      data: {
+        orgId,
+        matchId: matchA.id,
+        docSourceId: matchA.docSourceId,
+        triggeringState: "drifting",
+        status: "open",
+      },
+    });
+
+    // Seed a parallel match + open proposal in the OTHER org.
+    const otherDs = await prisma.docSource.create({
+      data: {
+        orgId: otherOrgId,
+        provider: "confluence",
+        externalId: `ext-other-${RUN_ID}-${Date.now()}`,
+        title: "Other-org doc",
+      },
+    });
+    const matchB = await prisma.docCodeMatch.create({
+      data: {
+        orgId: otherOrgId,
+        docSourceId: otherDs.id,
+        repoId: null,
+        status: "auto_linked",
+        docType: "service",
+        score: 90,
+        decidedBy: "system",
+      },
+    });
+    const propB = await prisma.docUpdateProposal.create({
+      data: {
+        orgId: otherOrgId,
+        matchId: matchB.id,
+        docSourceId: otherDs.id,
+        triggeringState: "drifting",
+        status: "open",
+      },
+    });
+
+    try {
+      await rejectMatch(prisma, { matchId: matchA.id, orgId, userId: "u", reason: "x" });
+
+      const afterA = await prisma.docUpdateProposal.findUniqueOrThrow({ where: { id: propA.id } });
+      expect(afterA.status).toBe("dismissed");
+      expect(afterA.dismissedReason).toBe("match_rejected");
+
+      const afterB = await prisma.docUpdateProposal.findUniqueOrThrow({ where: { id: propB.id } });
+      expect(afterB.status).toBe("open");
+      expect(afterB.dismissedReason).toBeNull();
+    } finally {
+      // beforeEach only cleans the primary org — clean other-org artefacts
+      // here so subsequent tests are not contaminated.
+      await prisma.docUpdateProposal.deleteMany({ where: { orgId: otherOrgId } });
+      await prisma.docCodeMatch.deleteMany({ where: { orgId: otherOrgId } });
+      await prisma.docSource.deleteMany({ where: { orgId: otherOrgId } });
+    }
+  });
+});
+
 describe("audit trail invariants", () => {
   it("every action produces exactly one MatchDecisionLog row", async () => {
     const m1 = await makeMatch("needs_review");
@@ -330,5 +665,204 @@ describe("audit trail invariants", () => {
     await approveMatch(prisma, { matchId: m.id, orgId, userId: "user-audit-99" });
     const log = await prisma.matchDecisionLog.findFirstOrThrow({ where: { matchId: m.id } });
     expect(log.decidedByUserId).toBe("user-audit-99");
+  });
+});
+
+// B4 — auto_linked review parity + edit-retarget proposal cascade.
+//
+// Before B4: auto_linked matches were a one-way street — humans could neither
+// approve, reject, nor defer them, and editing was the only escape. That left
+// reviewers stranded when an auto_linked match was wrong but had no retarget
+// candidate (e.g. a doc that should never link to anything). B4.1/B4.3 widen
+// the gate; B4.2 adds the missing proposal cascade on retarget so a freshly
+// retargeted match cannot leave a stale proposal hanging in the review queue.
+describe("B4 — auto_linked is reviewable", () => {
+  it("rejectMatch on auto_linked transitions to rejected (B4.1)", async () => {
+    const m = await makeMatch("auto_linked");
+    const updated = await rejectMatch(prisma, {
+      matchId: m.id,
+      orgId,
+      userId: "user-b4",
+      reason: "engine guess was wrong, no correct target",
+    });
+    expect(updated.status).toBe("rejected");
+    expect(updated.decidedBy).toBe("human");
+    const log = await prisma.matchDecisionLog.findFirstOrThrow({ where: { matchId: m.id } });
+    expect(log.previousStatus).toBe("auto_linked");
+    expect(log.newStatus).toBe("rejected");
+  });
+
+  it("deferMatch on auto_linked transitions to deferred (B4.1)", async () => {
+    const m = await makeMatch("auto_linked");
+    const updated = await deferMatch(prisma, {
+      matchId: m.id,
+      orgId,
+      userId: "user-b4",
+      reason: "will revisit",
+    });
+    expect(updated.status).toBe("deferred");
+    expect(updated.decidedBy).toBe("human");
+  });
+
+  it("approveMatch on auto_linked transitions to confirmed (B4.3)", async () => {
+    const m = await makeMatch("auto_linked");
+    const updated = await approveMatch(prisma, { matchId: m.id, orgId, userId: "user-b4" });
+    expect(updated.status).toBe("confirmed");
+    expect(updated.decidedBy).toBe("human");
+    const log = await prisma.matchDecisionLog.findFirstOrThrow({ where: { matchId: m.id } });
+    expect(log.previousStatus).toBe("auto_linked");
+    expect(log.newStatus).toBe("confirmed");
+  });
+
+  it("rejectMatch on auto_linked dismisses any open proposal (cascade still fires)", async () => {
+    const m = await makeMatch("auto_linked");
+    const p = await prisma.docUpdateProposal.create({
+      data: {
+        orgId,
+        matchId: m.id,
+        docSourceId: m.docSourceId,
+        triggeringState: "drifting",
+        status: "open",
+      },
+    });
+    await rejectMatch(prisma, { matchId: m.id, orgId, userId: "u", reason: "x" });
+    const after = await prisma.docUpdateProposal.findUniqueOrThrow({ where: { id: p.id } });
+    expect(after.status).toBe("dismissed");
+    expect(after.dismissedReason).toBe("match_rejected");
+  });
+
+  it("locked statuses (confirmed/rejected/deferred) still throw ConflictError on review actions", async () => {
+    const mc = await makeMatch("needs_review");
+    await approveMatch(prisma, { matchId: mc.id, orgId, userId: "u" });
+    await expect(
+      rejectMatch(prisma, { matchId: mc.id, orgId, userId: "u", reason: "x" }),
+    ).rejects.toBeInstanceOf(ConflictError);
+
+    const mr = await makeMatch("needs_review");
+    await rejectMatch(prisma, { matchId: mr.id, orgId, userId: "u", reason: "x" });
+    await expect(
+      approveMatch(prisma, { matchId: mr.id, orgId, userId: "u" }),
+    ).rejects.toBeInstanceOf(ConflictError);
+
+    const md = await makeMatch("needs_review");
+    await deferMatch(prisma, { matchId: md.id, orgId, userId: "u" });
+    await expect(
+      rejectMatch(prisma, { matchId: md.id, orgId, userId: "u", reason: "x" }),
+    ).rejects.toBeInstanceOf(ConflictError);
+  });
+});
+
+describe("B4.2 — editMatch dismisses open proposals on target change", () => {
+  // The retargeted match's repoId/specId/serviceId no longer matches the
+  // commits/summary captured on the open proposal. Surface a fresh proposal
+  // on the next freshness recompute instead of confusing reviewers with a
+  // proposal whose evidence describes a target that's no longer linked.
+
+  it("dismisses any open proposal when the target changes", async () => {
+    const m = await makeMatch("auto_linked", { repoId });
+    const p = await prisma.docUpdateProposal.create({
+      data: {
+        orgId,
+        matchId: m.id,
+        docSourceId: m.docSourceId,
+        triggeringState: "drifting",
+        status: "open",
+        changeSummary: "old-target commits",
+      },
+    });
+
+    await editMatch(prisma, {
+      matchId: m.id,
+      orgId,
+      userId: "u",
+      repoId: altRepoId,
+      reason: "Doc actually documents a different repo",
+    });
+
+    const after = await prisma.docUpdateProposal.findUniqueOrThrow({ where: { id: p.id } });
+    expect(after.status).toBe("dismissed");
+    expect(after.dismissedReason).toBe("match_retargeted");
+  });
+
+  it("does NOT dismiss proposals when only the reason changes (no target shift)", async () => {
+    const m = await makeMatch("auto_linked", { repoId });
+    const p = await prisma.docUpdateProposal.create({
+      data: {
+        orgId,
+        matchId: m.id,
+        docSourceId: m.docSourceId,
+        triggeringState: "drifting",
+        status: "open",
+      },
+    });
+
+    // Pass the same repoId — the route would do this if the reviewer only
+    // edited the reason field. Cascade must not fire.
+    await editMatch(prisma, {
+      matchId: m.id,
+      orgId,
+      userId: "u",
+      repoId,
+      reason: "Reviewer reaffirms the existing target after closer look",
+    });
+
+    const after = await prisma.docUpdateProposal.findUniqueOrThrow({ where: { id: p.id } });
+    expect(after.status).toBe("open");
+    expect(after.dismissedReason).toBeNull();
+  });
+
+  it("kind switch (repo → spec) dismisses open proposals", async () => {
+    const m = await makeMatch("needs_review", { repoId });
+    const p = await prisma.docUpdateProposal.create({
+      data: {
+        orgId,
+        matchId: m.id,
+        docSourceId: m.docSourceId,
+        triggeringState: "stale",
+        status: "open",
+      },
+    });
+
+    await editMatch(prisma, {
+      matchId: m.id,
+      orgId,
+      userId: "u",
+      repoId: null,
+      specId,
+      serviceId: null,
+      reason: "Doc covers OpenAPI spec, not the repo",
+    });
+
+    const after = await prisma.docUpdateProposal.findUniqueOrThrow({ where: { id: p.id } });
+    expect(after.status).toBe("dismissed");
+    expect(after.dismissedReason).toBe("match_retargeted");
+  });
+});
+
+describe("B4.4 — reason-only edit still writes audit log", () => {
+  it("editMatch with same target ids and only a new reason emits a MatchDecisionLog row", async () => {
+    // Guards against a future "skip when no diff" optimization that would
+    // silently drop the audit entry, breaking the "every human decision is
+    // logged" invariant. The reason field is itself the decision artifact.
+    const m = await makeMatch("auto_linked", { repoId });
+
+    await editMatch(prisma, {
+      matchId: m.id,
+      orgId,
+      userId: "user-b4-4",
+      repoId,
+      specId: null,
+      serviceId: null,
+      reason: "Reviewer confirms target after closer review of repo structure",
+    });
+
+    const logs = await prisma.matchDecisionLog.findMany({ where: { matchId: m.id } });
+    expect(logs).toHaveLength(1);
+    expect(logs[0]!.decision).toBe("edited");
+    expect(logs[0]!.previousStatus).toBe("auto_linked");
+    expect(logs[0]!.newStatus).toBe("confirmed");
+    expect(logs[0]!.reason).toBe(
+      "Reviewer confirms target after closer review of repo structure",
+    );
   });
 });

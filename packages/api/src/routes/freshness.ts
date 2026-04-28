@@ -117,7 +117,9 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         const stateByDocSourceId = new Map(
           freshnessStates.map((s) => [s.docSourceId, { state: s.state, reason: s.reason }]),
         );
-        // First match per docSourceId wins; T5 will add a unique constraint making this unambiguous.
+        // The (orgId, docSourceId) compound unique on DocCodeMatch already
+        // makes this a 1:1 mapping; the dedupe-on-insert is defensive only
+        // (cheaper than a second round-trip if a duplicate ever leaks in).
         const matchByDocSourceId = new Map<string, { id: string; status: MatchStatus; repoName: string | null }>();
         for (const m of matches) {
           if (matchByDocSourceId.has(m.docSourceId)) continue;

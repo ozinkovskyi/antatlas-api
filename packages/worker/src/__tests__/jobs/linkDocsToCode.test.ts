@@ -190,6 +190,55 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
     expect(refTypes).not.toContain("generated");
   });
 
+  it("never bulk-deletes DocCodeRef across pages — every delete rides a per-page tx (B3.6 / audit C7 regression)", async () => {
+    // Specifically guards against a future "optimization" that would issue a
+    // top-level prisma.docCodeRef.deleteMany({ where: { pageId: { in: ids } } })
+    // before the per-page loop. With N pages, the invariant is:
+    //   - exactly N deleteMany calls (one per page)
+    //   - exactly N $transaction calls that fire a deleteMany inside them
+    //   - zero deleteMany calls outside any $transaction
+    (prisma.repository.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([baseRepo]);
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      pageRow({ id: "page-a", title: "my-service docs", content: "see src/handler.ts" }),
+      pageRow({ id: "page-b", title: "my-service ops", content: "see src/handler.ts again" }),
+      pageRow({ id: "page-c", title: "my-service api", content: "see src/handler.ts once more" }),
+    ]);
+    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(JSON.stringify({ links: [] }));
+
+    let insideTxDepth = 0;
+    const deleteCallsInsideTx: number[] = [];
+    const deleteCallsOutsideTx: number[] = [];
+
+    const $tx = prisma.$transaction as ReturnType<typeof vi.fn>;
+    $tx.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) => {
+      insideTxDepth += 1;
+      try {
+        return await fn({
+          docCodeMatch: prisma.docCodeMatch,
+          matchSignal: prisma.matchSignal,
+          matchDecisionLog: prisma.matchDecisionLog,
+          docCodeRef: prisma.docCodeRef,
+        });
+      } finally {
+        insideTxDepth -= 1;
+      }
+    });
+
+    (prisma.docCodeRef.deleteMany as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+      if (insideTxDepth > 0) {
+        deleteCallsInsideTx.push(Date.now());
+      } else {
+        deleteCallsOutsideTx.push(Date.now());
+      }
+      return { count: 0 };
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(deleteCallsOutsideTx).toEqual([]);
+    expect(deleteCallsInsideTx).toHaveLength(3);
+  });
+
   it("replaces legacy DocCodeRef rows atomically per page (audit C7 / G3 — no empty-refs window)", async () => {
     // Race-window guard: between deleteMany() and createMany(), a concurrent
     // computeFreshness reader must NEVER observe an empty-refs state. The

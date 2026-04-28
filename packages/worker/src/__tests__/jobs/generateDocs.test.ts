@@ -239,6 +239,37 @@ describe("generateDocs — M3/N6 routes system_generated signal through persistM
     );
   });
 
+  it("dual-writer invariant: a successful run writes BOTH the legacy DocCodeRef AND the engine DocCodeMatch, targeting the same repoId (P1.4)", async () => {
+    // Audit C3: generateDocs is the only producer that writes a legacy DocCodeRef
+    // alongside an engine-routed DocCodeMatch. The two rows track ORTHOGONAL
+    // concerns: refType='generated' powers the freshness API's isAiGenerated
+    // flag (content review), while DocCodeMatch + system_generated powers the
+    // trust gate (link review). A future refactor that drops either side will
+    // silently break a different downstream — this test catches both directions.
+    await runGenerateDocs(
+      makeJob({
+        orgId: "org-1",
+        spaceId: "space-1",
+        parentPageId: null,
+        serviceNodeIds: ["svc-1"],
+        dryRun: false,
+      }),
+    );
+
+    expect(prisma.docCodeRef.upsert).toHaveBeenCalledTimes(1);
+    const refCall = (prisma.docCodeRef.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(refCall.create).toMatchObject({ repoId: "repo-1", refType: "generated", confidence: 1.0 });
+
+    expect(persistMatchDecision).toHaveBeenCalledTimes(1);
+    const persistInput = (persistMatchDecision as ReturnType<typeof vi.fn>).mock.calls[0]![1];
+    expect(persistInput.signals[0].repoId).toBe("repo-1");
+
+    // Both paths must agree on the target repo. Drift between them would mean
+    // freshness UI ("AI-generated") and trust gate ("link to repo X") show
+    // different repos for the same page.
+    expect(refCall.create.repoId).toBe(persistInput.signals[0].repoId);
+  });
+
   it("dry-run path skips Confluence write and the persistMatchDecision call entirely", async () => {
     await runGenerateDocs(
       makeJob({

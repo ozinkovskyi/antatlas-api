@@ -10,7 +10,10 @@ const mockPrisma = vi.hoisted(() => ({
     count: vi.fn(),
   },
   matchDecisionLog: { create: vi.fn() },
+  confluencePage: { findFirst: vi.fn() },
 }));
+
+const queueMock = vi.hoisted(() => ({ add: vi.fn(), close: vi.fn() }));
 
 const sharedHelpers = vi.hoisted(() => ({
   approveMatch: vi.fn(),
@@ -35,7 +38,7 @@ vi.mock("@antatlas/shared", async () => {
 });
 
 vi.mock("bullmq", () => ({
-  Queue: vi.fn(() => ({ add: vi.fn(), close: vi.fn() })),
+  Queue: vi.fn(() => queueMock),
 }));
 
 const redisMock = vi.hoisted(() => ({ set: vi.fn(), get: vi.fn(), del: vi.fn(), quit: vi.fn() }));
@@ -323,6 +326,89 @@ describe("POST /api/v1/matches/:id/{approve,reject,defer,edit}", () => {
 
     expect(res.statusCode).toBe(400);
     await app.close();
+  });
+
+  // B4.5 — after a successful edit, the route dispatches a targeted
+  // computeFreshness for the affected page so the dashboard reflects the new
+  // target (or the trust-gate flip from needs_review/auto_linked → confirmed)
+  // without waiting for the next org-wide sync.
+  describe("B4.5 — edit dispatches a targeted computeFreshness", () => {
+    it("queues COMPUTE_FRESHNESS scoped to the page tied to the edited match", async () => {
+      mockPrisma.confluencePage.findFirst.mockResolvedValue({ id: "page-7" });
+      mockPrisma.docCodeMatch.findUnique.mockResolvedValue({
+        ...baseMatch,
+        status: "confirmed",
+        repoId: "repo-99",
+        repo: { id: "repo-99", name: "billing", fullName: "acme/billing" },
+      });
+
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/v1/matches/match-1/edit",
+        payload: { target: { kind: "repo", id: "repo-99" }, reason: "wrong repo" },
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(mockPrisma.confluencePage.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { docSourceId: "ds-1" } }),
+      );
+      expect(queueMock.add).toHaveBeenCalledWith(
+        "compute-freshness",
+        expect.objectContaining({ orgId: "org-1", pageIds: ["page-7"] }),
+      );
+      await app.close();
+    });
+
+    it("skips the queue dispatch when no page is tied to the docSource (e.g. raw spec match)", async () => {
+      mockPrisma.confluencePage.findFirst.mockResolvedValue(null);
+      mockPrisma.docCodeMatch.findUnique.mockResolvedValue({
+        ...baseMatch,
+        status: "confirmed",
+        repoId: null,
+        repo: null,
+        specId: "spec-9",
+        spec: { id: "spec-9", title: "Billing API", source: "github", externalId: "openapi.yaml" },
+      });
+
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/v1/matches/match-1/edit",
+        payload: { target: { kind: "spec", id: "spec-9" }, reason: "spec target" },
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(queueMock.add).not.toHaveBeenCalled();
+      await app.close();
+    });
+
+    it("does NOT dispatch a targeted compute on approve/reject/defer (only edit)", async () => {
+      // Edit is the only review action that can change the target file. The
+      // others can change trust state but the freshness inputs (file commits)
+      // stay identical, so the next scheduled compute is sufficient. Pinning
+      // this here so a later well-meaning generalization doesn't quietly turn
+      // approve into a queue-storm vector.
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      await app.inject({
+        method: "POST",
+        url: "/api/v1/matches/match-1/approve",
+        payload: { reason: "ok" },
+      });
+      await app.inject({
+        method: "POST",
+        url: "/api/v1/matches/match-1/reject",
+        payload: { reason: "wrong" },
+      });
+      await app.inject({
+        method: "POST",
+        url: "/api/v1/matches/match-1/defer",
+        payload: {},
+      });
+
+      expect(queueMock.add).not.toHaveBeenCalled();
+      await app.close();
+    });
   });
 });
 

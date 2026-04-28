@@ -7,8 +7,10 @@ import {
   deferMatch,
   editMatch,
   NotFoundError,
+  JOBS,
 } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
+import { freshnessQueue } from "../services/queue.service.js";
 
 const prisma = new PrismaClient();
 
@@ -158,7 +160,7 @@ export async function matchesRoutes(fastify: FastifyInstance) {
       "/api/v1/matches/:id/edit",
       async (request, reply) => {
         const body = editSchema.parse(request.body ?? {});
-        await editMatch(prisma, {
+        const updated = await editMatch(prisma, {
           matchId: request.params.id,
           orgId: request.org.id,
           userId: request.userId,
@@ -167,6 +169,23 @@ export async function matchesRoutes(fastify: FastifyInstance) {
           specId: body.target.kind === "spec" ? body.target.id : null,
           serviceId: body.target.kind === "service" ? body.target.id : null,
         });
+
+        // B4.5: an edit either retargets the match (different repo/spec/service →
+        // freshness inputs change) or flips status to confirmed (trust gate now
+        // admits this page). Either way the previously computed freshness is
+        // stale. Dispatch a single-page recompute so the dashboard reflects the
+        // new state immediately rather than waiting for the next org-wide run.
+        const page = await prisma.confluencePage.findFirst({
+          where: { docSourceId: updated.docSourceId },
+          select: { id: true },
+        });
+        if (page) {
+          await freshnessQueue.add(JOBS.COMPUTE_FRESHNESS, {
+            orgId: request.org.id,
+            pageIds: [page.id],
+          });
+        }
+
         const evidence = await loadEvidence(request.org.id, request.params.id);
         return reply.send(evidence);
       },
