@@ -79,6 +79,18 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
     const hasTarget = match !== null && (match.repoId !== null || match.specId !== null);
     const trusted = matchStatus !== null && isFreshnessEligible(matchStatus) && hasTarget;
 
+    // Spec drift: when the matched spec's source-of-truth file changed after
+    // the doc was last updated, the doc is drifting even if no code file did.
+    // Spec-only matches (no repoId) rely entirely on this signal.
+    let specLastChangedAt: Date | null = null;
+    if (match?.specId) {
+      const spec = await prisma.spec.findUnique({
+        where: { id: match.specId },
+        select: { lastModifiedAt: true },
+      });
+      specLastChangedAt = spec?.lastModifiedAt ?? null;
+    }
+
     let previousFreshnessState: Awaited<ReturnType<typeof persistDocFreshness>> = null;
     let newFreshnessState: Awaited<ReturnType<typeof persistDocFreshness>> = null;
     if (page.docSourceId) {
@@ -92,7 +104,7 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
         matchStatus,
         lastDocUpdateAt: docLastUpdatedAt,
         lastRelevantRepoChangeAt: codeLastChangedAt,
-        lastRelevantSpecChangeAt: null,
+        lastRelevantSpecChangeAt: specLastChangedAt,
       });
     }
 
@@ -105,10 +117,19 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
       return;
     }
 
+    // Legacy FreshnessScore row: staleDays is driven by whichever upstream
+    // changed most recently — code commit OR spec lastModifiedAt. A spec-only
+    // match still drifts when the spec moves; staying on codeLastChangedAt
+    // would silently mark such pages "fresh".
+    const lastRelevantChangeAt =
+      codeLastChangedAt && specLastChangedAt
+        ? codeLastChangedAt > specLastChangedAt ? codeLastChangedAt : specLastChangedAt
+        : codeLastChangedAt ?? specLastChangedAt;
+
     let staleDays = 0;
     let score: FreshnessScore = "fresh";
-    if (codeLastChangedAt && docLastUpdatedAt) {
-      staleDays = computeStaleDays(codeLastChangedAt, docLastUpdatedAt);
+    if (lastRelevantChangeAt && docLastUpdatedAt) {
+      staleDays = computeStaleDays(lastRelevantChangeAt, docLastUpdatedAt);
       score = scoreFromStaleDays(staleDays);
     }
 

@@ -7,6 +7,7 @@ vi.mock("@prisma/client", () => {
     docCodeMatch: { findFirst: vi.fn() },
     docFreshnessState: { upsert: vi.fn(), findUnique: vi.fn().mockResolvedValue(null) },
     docUpdateProposal: { findFirst: vi.fn().mockResolvedValue(null), create: vi.fn() },
+    spec: { findUnique: vi.fn().mockResolvedValue(null) },
     confluenceConnection: { update: vi.fn().mockResolvedValue({}) },
   };
   return { PrismaClient: vi.fn(() => mockPrisma) };
@@ -309,5 +310,80 @@ describe("computeFreshness — untrusted matches are blocked from producing fres
     expect(prisma.freshnessScore.create).not.toHaveBeenCalled();
     expect(prisma.docFreshnessState.upsert).not.toHaveBeenCalled();
     expect(prisma.docCodeMatch.findFirst).not.toHaveBeenCalled();
+  });
+});
+
+describe("computeFreshness — spec drift (N2)", () => {
+  let prisma: ReturnType<typeof makePrisma>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma = makePrisma();
+  });
+
+  it("spec-only match where Spec.lastModifiedAt is after the doc → stale", async () => {
+    const docDate = new Date("2024-01-01T00:00:00Z");
+    const specChangedAt = new Date("2024-02-15T00:00:00Z"); // 45 days after doc → stale
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: "page-spec-stale", lastUpdatedAt: docDate, codeDate: null }),
+    ]);
+    setMatchStatus(prisma, "auto_linked", { repoId: null, specId: "spec-1" });
+    (prisma.spec.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({ lastModifiedAt: specChangedAt });
+    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue("spec changed");
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.freshnessScore.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ score: "stale" }),
+      }),
+    );
+  });
+
+  it("spec drift later than code drift drives staleDays", async () => {
+    const docDate = new Date("2024-01-01T00:00:00Z");
+    const codeDate = new Date("2024-01-10T00:00:00Z"); // 9 days → fresh on its own
+    const specChangedAt = new Date("2024-04-01T00:00:00Z"); // 91 days → dead
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: "page-spec-drift", lastUpdatedAt: docDate, codeDate }),
+    ]);
+    setMatchStatus(prisma, "auto_linked", { repoId: "repo-1", specId: "spec-1" });
+    (prisma.spec.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({ lastModifiedAt: specChangedAt });
+    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue("spec churned");
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const call = (prisma.freshnessScore.create as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(call.data.score).toBe("dead");
+    expect(call.data.staleDays).toBeGreaterThanOrEqual(90);
+  });
+
+  it("passes lastRelevantSpecChangeAt to the DocFreshnessState helper so the new pipeline sees spec drift", async () => {
+    const docDate = new Date("2024-01-01T00:00:00Z");
+    const specChangedAt = new Date("2024-02-01T00:00:00Z");
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: "page-spec-state", lastUpdatedAt: docDate, codeDate: null }),
+    ]);
+    setMatchStatus(prisma, "auto_linked", { repoId: null, specId: "spec-1" });
+    (prisma.spec.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({ lastModifiedAt: specChangedAt });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.docFreshnessState.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        create: expect.objectContaining({ lastRelevantSpecChangeAt: specChangedAt }),
+      }),
+    );
+  });
+
+  it("does NOT look up Spec.lastModifiedAt when match has no specId (avoids extra round-trip)", async () => {
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ lastUpdatedAt: new Date("2024-06-01"), codeDate: new Date("2024-06-03") }),
+    ]);
+    setMatchStatus(prisma, "auto_linked", { repoId: "repo-1", specId: null });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.spec.findUnique).not.toHaveBeenCalled();
   });
 });
