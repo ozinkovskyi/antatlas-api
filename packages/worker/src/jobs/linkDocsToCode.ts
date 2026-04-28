@@ -58,14 +58,10 @@ async function runLink(job: Job<LinkDocsToCodePayload>) {
 
   logger.info({ pageCount: pages.length }, "Processing pages for linking");
 
-  // Replace stale legacy refs for these pages so consumers that still read DocCodeRef
-  // reflect the current repo set. Preserve refType="generated" rows so they survive
-  // re-link runs — generateDocs is the authoritative writer for those.
-  if (pages.length > 0) {
-    await prisma.docCodeRef.deleteMany({
-      where: { pageId: { in: pages.map((p) => p.id) }, refType: { not: "generated" } },
-    });
-  }
+  // Legacy DocCodeRef rows are replaced per-page inside writeLegacyRefs() in a
+  // single transaction. We deliberately do NOT bulk-deleteMany up-front: a
+  // concurrent computeFreshness reader would otherwise observe an empty-refs
+  // window and emit a false "fresh" snapshot before re-link finishes (audit C7).
 
   const missingContent = pages.filter((p) => !p.content);
   let confluenceToken: string | null = null;
@@ -172,19 +168,30 @@ ${repoSummary.map((r) => `- ${r.name}: ${r.topLevelDirs.join(", ")}`).join("\n")
   logger.info({ orgId }, "Doc-code linking complete");
 }
 
+interface LegacyRefRow {
+  pageId: string;
+  fileId: string | null;
+  repoId: string;
+  refType: string;
+  refValue: string;
+  confidence: number;
+}
+
 async function writeLegacyRefs(
   pageId: string,
   deterministic: ReadonlyArray<SignalForPersistence>,
   llmSignals: ReadonlyArray<SignalForPersistence>,
   fileByKey: Map<string, { id: string; repoId: string }>,
 ): Promise<void> {
+  const rows: LegacyRefRow[] = [];
+
   for (const sig of deterministic) {
     if (!sig.repoId) continue;
     const refType = legacyRefType(sig.type);
     const fileRef = sig.type === "file_path"
       ? fileByKey.get(`${sig.repoId}:${sig.value ?? ""}`)
       : null;
-    await safeCreateRef({
+    rows.push({
       pageId,
       fileId: fileRef?.id ?? null,
       repoId: sig.repoId,
@@ -195,7 +202,7 @@ async function writeLegacyRefs(
   }
   for (const sig of llmSignals) {
     if (!sig.repoId) continue;
-    await safeCreateRef({
+    rows.push({
       pageId,
       fileId: null,
       repoId: sig.repoId,
@@ -204,6 +211,18 @@ async function writeLegacyRefs(
       confidence: sig.weight,
     });
   }
+
+  // Single transaction: a concurrent reader of DocCodeRef for this pageId
+  // sees either the old or the new ref set, never the empty in-between.
+  // Preserves refType="generated" rows — generateDocs owns those.
+  await prisma.$transaction(async (tx) => {
+    await tx.docCodeRef.deleteMany({
+      where: { pageId, refType: { not: "generated" } },
+    });
+    if (rows.length > 0) {
+      await tx.docCodeRef.createMany({ data: rows, skipDuplicates: true });
+    }
+  });
 }
 
 function legacyRefType(type: SignalForPersistence["type"]): string {
@@ -222,17 +241,3 @@ function legacyRefType(type: SignalForPersistence["type"]): string {
   }
 }
 
-async function safeCreateRef(data: {
-  pageId: string;
-  fileId: string | null;
-  repoId: string;
-  refType: string;
-  refValue: string;
-  confidence: number;
-}) {
-  try {
-    await prisma.docCodeRef.create({ data });
-  } catch {
-    // Duplicate (pageId, refType, refValue) — skip.
-  }
-}

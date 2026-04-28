@@ -5,12 +5,13 @@ vi.mock("@prisma/client", () => {
     docCodeMatch: { findUnique: vi.fn(), upsert: vi.fn(), update: vi.fn(), create: vi.fn() },
     matchSignal: { deleteMany: vi.fn(), createMany: vi.fn() },
     matchDecisionLog: { create: vi.fn() },
+    docCodeRef: { deleteMany: vi.fn(), createMany: vi.fn() },
   };
   const mockPrisma = {
     repository: { findMany: vi.fn() },
     confluencePage: { findMany: vi.fn(), update: vi.fn() },
     confluenceConnection: { update: vi.fn().mockResolvedValue({}) },
-    docCodeRef: { create: vi.fn(), deleteMany: vi.fn() },
+    docCodeRef: txClient.docCodeRef,
     docCodeMatch: txClient.docCodeMatch,
     matchSignal: txClient.matchSignal,
     matchDecisionLog: txClient.matchDecisionLog,
@@ -87,6 +88,7 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
     (prisma.matchSignal.createMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
     (prisma.matchDecisionLog.create as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "log-1" });
     (prisma.docCodeRef.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.docCodeRef.createMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
     (prisma.confluencePage.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
   });
 
@@ -98,8 +100,13 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
 
     await process(makeJob({ orgId: "org-1" }));
 
-    expect(prisma.docCodeRef.create).toHaveBeenCalledWith(
-      expect.objectContaining({ data: expect.objectContaining({ fileId: "file-1", repoId: "repo-1", refType: "file_path" }) }),
+    expect(prisma.docCodeRef.createMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.arrayContaining([
+          expect.objectContaining({ fileId: "file-1", repoId: "repo-1", refType: "file_path" }),
+        ]),
+        skipDuplicates: true,
+      }),
     );
   });
 
@@ -112,8 +119,12 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
 
     await process(makeJob({ orgId: "org-1" }));
 
-    expect(prisma.docCodeRef.create).toHaveBeenCalledWith(
-      expect.objectContaining({ data: expect.objectContaining({ repoId: "repo-1", refType: "service_name" }) }),
+    expect(prisma.docCodeRef.createMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.arrayContaining([
+          expect.objectContaining({ repoId: "repo-1", refType: "service_name" }),
+        ]),
+      }),
     );
   });
 
@@ -129,8 +140,12 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
     await process(makeJob({ orgId: "org-1" }));
 
     expect(callClaude).toHaveBeenCalled();
-    expect(prisma.docCodeRef.create).toHaveBeenCalledWith(
-      expect.objectContaining({ data: expect.objectContaining({ refType: "llm_inferred" }) }),
+    expect(prisma.docCodeRef.createMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.arrayContaining([
+          expect.objectContaining({ refType: "llm_inferred" }),
+        ]),
+      }),
     );
   });
 
@@ -158,8 +173,24 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
     await process(makeJob({ orgId: "org-1" }));
 
     expect(prisma.docCodeRef.deleteMany).toHaveBeenCalledWith({
-      where: { pageId: { in: ["page-gen"] }, refType: { not: "generated" } },
+      where: { pageId: "page-gen", refType: { not: "generated" } },
     });
+  });
+
+  it("replaces legacy DocCodeRef rows atomically per page (audit C7 — no empty-refs window)", async () => {
+    (prisma.repository.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([baseRepo]);
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      pageRow({ id: "page-atomic", title: "my-service architecture", content: "see src/handler.ts" }),
+    ]);
+    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(JSON.stringify({ links: [] }));
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // Both delete and createMany must be issued — and they must run inside a $transaction
+    // call so a concurrent reader never sees an empty-refs intermediate state.
+    expect(prisma.$transaction).toHaveBeenCalled();
+    expect(prisma.docCodeRef.deleteMany).toHaveBeenCalledTimes(1);
+    expect(prisma.docCodeRef.createMany).toHaveBeenCalledTimes(1);
   });
 
   it("skips LLM when 2+ distinct repos already covered by deterministic signals", async () => {
@@ -322,6 +353,6 @@ describe("linkDocsToCode job — new pipeline (DocCodeMatch + MatchSignal + Matc
     expect(prisma.docCodeMatch.upsert).not.toHaveBeenCalled();
     expect(prisma.matchDecisionLog.create).not.toHaveBeenCalled();
     // But back-compat DocCodeRef writes still happen
-    expect(prisma.docCodeRef.create).toHaveBeenCalled();
+    expect(prisma.docCodeRef.createMany).toHaveBeenCalled();
   });
 });
