@@ -21,7 +21,9 @@
     "db:migrate": "pnpm --filter @antatlas/shared prisma migrate dev",
     "db:push": "pnpm --filter @antatlas/shared prisma db push",
     "lint": "pnpm -r lint",
+    "pretest": "pnpm --filter @antatlas/shared build",
     "test": "pnpm -r test",
+    "pretypecheck": "pnpm --filter @antatlas/shared build",
     "typecheck": "pnpm -r typecheck"
   },
   "devDependencies": {
