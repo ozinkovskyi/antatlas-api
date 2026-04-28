@@ -67,6 +67,7 @@ export async function persistInTx(tx: Tx, input: PersistInput): Promise<PersistR
     orgId,
     docSourceId,
     repoId: decision.primaryRepoId ?? null,
+    specId: decision.primarySpecId ?? null,
     status: decision.status,
     score: decision.score,
     docType,

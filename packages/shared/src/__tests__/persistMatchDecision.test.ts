@@ -194,6 +194,56 @@ describe("persistMatchDecision — M6 idempotent repeat calls", () => {
   });
 });
 
+describe("persistMatchDecision — primary spec is propagated to DocCodeMatch", () => {
+  // Audit regression: persistMatchDecision used to write decision.primarySpecId
+  // ONLY to MatchDecisionLog, leaving DocCodeMatch.specId null. That broke the
+  // freshness trust gate (which checks repoId !== null || specId !== null) for
+  // any spec-only match. The matchingWorkflow.regression suite passed because
+  // it inlined its own persistence helper that did set specId — i.e. tests
+  // gave false confidence. This case calls the production helper directly.
+  it("sets DocCodeMatch.specId when the engine identifies a primary spec", async () => {
+    const spec = await prisma.spec.create({
+      data: {
+        orgId,
+        source: "github",
+        externalId: `checkout-${RUN_ID}.yaml`,
+        title: "Checkout API",
+      },
+    });
+
+    const signals: SignalForPersistence[] = [
+      {
+        type: "spec_endpoint",
+        weight: 0.9,
+        specId: spec.id,
+        repoId: repoPaymentsId,
+        value: "POST /checkout",
+        source: "regex",
+        evidenceText: "POST /checkout",
+        evidenceLocation: "doc body, line 4",
+      },
+      {
+        type: "operation_id",
+        weight: 0.4,
+        specId: spec.id,
+        repoId: repoPaymentsId,
+        value: "createCheckout",
+        source: "regex",
+      },
+    ];
+    const decision = decide(signals);
+    expect(decision.primarySpecId).toBe(spec.id);
+
+    const result = await persistMatchDecision(prisma, { orgId, docSourceId, signals, decision });
+    const match = await prisma.docCodeMatch.findUnique({ where: { id: result.matchId } });
+    expect(match!.specId).toBe(spec.id);
+    expect(match!.repoId).toBe(repoPaymentsId);
+
+    const log = await prisma.matchDecisionLog.findUnique({ where: { id: result.decisionLogId } });
+    expect(log!.specId).toBe(spec.id);
+  });
+});
+
 describe("persistMatchDecision — M9 repo rename does not invalidate signals", () => {
   it("signals reference repoId, so renaming the repo's name keeps the linkage intact", async () => {
     const signals = makeStrongSignals();
