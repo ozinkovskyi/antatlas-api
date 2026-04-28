@@ -105,7 +105,7 @@ describe("persistMatchDecision — M1 atomic write", () => {
     expect(matchSignals[0]!.weight).toBe(1.0);
     expect(matchSignals[0]!.evidenceText).toContain("acme/payments");
 
-    const log = await prisma.matchDecisionLog.findUnique({ where: { id: result.decisionLogId } });
+    const log = await prisma.matchDecisionLog.findUnique({ where: { id: result.decisionLogId! } });
     expect(log).not.toBeNull();
     expect(log!.matchId).toBe(result.matchId);
     expect(log!.previousStatus).toBeNull();
@@ -239,7 +239,7 @@ describe("persistMatchDecision — primary spec is propagated to DocCodeMatch", 
     expect(match!.specId).toBe(spec.id);
     expect(match!.repoId).toBe(repoPaymentsId);
 
-    const log = await prisma.matchDecisionLog.findUnique({ where: { id: result.decisionLogId } });
+    const log = await prisma.matchDecisionLog.findUnique({ where: { id: result.decisionLogId! } });
     expect(log!.specId).toBe(spec.id);
   });
 });
@@ -288,7 +288,7 @@ describe("persistMatchDecision — M10 signalsSnapshot validation", () => {
       decision,
     });
 
-    const log = await prisma.matchDecisionLog.findUnique({ where: { id: decisionLogId } });
+    const log = await prisma.matchDecisionLog.findUnique({ where: { id: decisionLogId! } });
     expect(Array.isArray(log!.signalsSnapshot)).toBe(true);
     const parsed = SignalsSnapshotSchema.parse(log!.signalsSnapshot);
     expect(parsed).toHaveLength(1);
@@ -304,5 +304,132 @@ describe("persistMatchDecision — M10 signalsSnapshot validation", () => {
 
   it("rejects a snapshot that is not an array", () => {
     expect(() => SignalsSnapshotSchema.parse({ not: "an array" })).toThrow();
+  });
+});
+
+describe("persistMatchDecision — demotion semantics: human-set status is sticky", () => {
+  it("does not overwrite a 'confirmed' match when a system re-decide produces 'needs_review'", async () => {
+    const strong = makeStrongSignals();
+    const initial = decide(strong);
+    const { matchId } = await persistMatchDecision(prisma, {
+      orgId,
+      docSourceId,
+      signals: strong,
+      decision: initial,
+    });
+    // Human reviewer confirms the auto-link.
+    await prisma.docCodeMatch.update({
+      where: { id: matchId },
+      data: { status: "confirmed", decidedBy: "human", decidedAt: new Date() },
+    });
+
+    // System re-decides with weakened evidence (would normally produce needs_review/unmapped).
+    const weak: SignalForPersistence[] = [
+      { type: "service_name", weight: 0.5, repoId: repoPaymentsId, value: "pay", source: "regex", evidenceText: "space=pay", evidenceLocation: "space" },
+    ];
+    const weakDecision = decide(weak);
+    const result = await persistMatchDecision(prisma, {
+      orgId,
+      docSourceId,
+      signals: weak,
+      decision: weakDecision,
+    });
+
+    expect(result.skipped).toBe(true);
+    expect(result.decisionLogId).toBeNull();
+
+    // The match itself is unchanged.
+    const after = await prisma.docCodeMatch.findUnique({ where: { id: matchId } });
+    expect(after!.status).toBe("confirmed");
+    expect(after!.decidedBy).toBe("human");
+
+    // No "system tried to demote" entry is appended — the human decision
+    // remains the latest log entry for this match.
+    const logs = await prisma.matchDecisionLog.findMany({
+      where: { matchId },
+      orderBy: { decidedAt: "asc" },
+    });
+    // Only the original auto_linked log + (optionally) any human-action log
+    // applied directly via the review API. There must be NO new "system" log
+    // entry from the second persistMatchDecision call.
+    const systemLogsAfterConfirm = logs.filter((l) => l.decidedBy === "system");
+    expect(systemLogsAfterConfirm).toHaveLength(1);
+  });
+
+  it("does not overwrite a 'rejected' match", async () => {
+    const strong = makeStrongSignals();
+    const { matchId } = await persistMatchDecision(prisma, {
+      orgId,
+      docSourceId,
+      signals: strong,
+      decision: decide(strong),
+    });
+    await prisma.docCodeMatch.update({
+      where: { id: matchId },
+      data: { status: "rejected", decidedBy: "human", decidedAt: new Date() },
+    });
+
+    const result = await persistMatchDecision(prisma, {
+      orgId,
+      docSourceId,
+      signals: strong,
+      decision: decide(strong),
+    });
+
+    expect(result.skipped).toBe(true);
+    const after = await prisma.docCodeMatch.findUnique({ where: { id: matchId } });
+    expect(after!.status).toBe("rejected");
+  });
+
+  it("does not overwrite a 'deferred' match", async () => {
+    const strong = makeStrongSignals();
+    const { matchId } = await persistMatchDecision(prisma, {
+      orgId,
+      docSourceId,
+      signals: strong,
+      decision: decide(strong),
+    });
+    await prisma.docCodeMatch.update({
+      where: { id: matchId },
+      data: { status: "deferred", decidedBy: "human", decidedAt: new Date() },
+    });
+
+    const result = await persistMatchDecision(prisma, {
+      orgId,
+      docSourceId,
+      signals: strong,
+      decision: decide(strong),
+    });
+
+    expect(result.skipped).toBe(true);
+    const after = await prisma.docCodeMatch.findUnique({ where: { id: matchId } });
+    expect(after!.status).toBe("deferred");
+  });
+
+  it("CAN re-decide system-set 'auto_linked' (system writes are not sticky to itself)", async () => {
+    const strong = makeStrongSignals();
+    const { matchId } = await persistMatchDecision(prisma, {
+      orgId,
+      docSourceId,
+      signals: strong,
+      decision: decide(strong),
+    });
+
+    // Doc text was edited; signals weakened.
+    const weak: SignalForPersistence[] = [
+      { type: "service_name", weight: 0.5, repoId: repoPaymentsId, value: "pay", source: "regex", evidenceText: "space=pay", evidenceLocation: "space" },
+    ];
+    const result = await persistMatchDecision(prisma, {
+      orgId,
+      docSourceId,
+      signals: weak,
+      decision: decide(weak),
+    });
+
+    expect(result.skipped).toBe(false);
+    const after = await prisma.docCodeMatch.findUnique({ where: { id: matchId } });
+    // System auto_linked → system unmapped is allowed; the audit gap was
+    // about HUMAN-set status being sticky, not system-set.
+    expect(after!.status).not.toBe("auto_linked");
   });
 });

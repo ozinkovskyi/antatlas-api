@@ -58,12 +58,14 @@ async function runIngest(job: Job<IngestConfluencePayload>) {
 
     logger.info({ spaceKey: space.key, pageCount: pages.length }, "Upserting pages");
 
-    // Load existing hashes to skip re-fetching content for unchanged pages
+    // Load existing hashes + last-known versions to skip re-fetching content for unchanged pages
     const existingPages = await prisma.confluencePage.findMany({
       where: { spaceId: dbSpace.id },
-      select: { confluencePageId: true, contentHash: true },
+      select: { confluencePageId: true, contentHash: true, lastUpdatedAt: true },
     });
-    const existingHashMap = new Map(existingPages.map((p) => [p.confluencePageId, p.contentHash]));
+    const existingMeta = new Map(
+      existingPages.map((p) => [p.confluencePageId, { contentHash: p.contentHash, lastUpdatedAt: p.lastUpdatedAt }]),
+    );
 
     // Fetch content for all pages in parallel (up to 5 at a time) — skip if hash unchanged
     const CONCURRENCY = 5;
@@ -73,12 +75,16 @@ async function runIngest(job: Job<IngestConfluencePayload>) {
         chunk.map(async (page) => {
           const lastUpdatedAt = page.version.createdAt ? new Date(page.version.createdAt) : undefined;
 
-          // Only fetch full content if the page is new or the version changed
-          const existingHash = existingHashMap.get(page.id);
-          const isNew = existingHash === undefined;
-          const versionChanged = page.version.createdAt
-            ? new Date(page.version.createdAt) > (new Date(0))
-            : false;
+          // Only fetch full content if the page is new or the upstream version
+          // is strictly newer than what we last stored. Comparing against
+          // new Date(0) (the previous behavior) was always true and forced a
+          // fetch on every run — the contentHash check below caught the DB
+          // write but we still burned API quota.
+          const existing = existingMeta.get(page.id);
+          const isNew = existing === undefined;
+          const versionChanged =
+            !!lastUpdatedAt && (!existing?.lastUpdatedAt || lastUpdatedAt > existing.lastUpdatedAt);
+          const existingHash = existing?.contentHash;
 
           let content: string | undefined;
           let contentHash: string | undefined;

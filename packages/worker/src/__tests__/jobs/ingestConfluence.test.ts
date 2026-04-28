@@ -138,3 +138,136 @@ describe("ingestConfluence job — DocSource dual-write", () => {
     expect(pageUpsertOrder).toBeLessThan(docSourceUpsertOrder);
   });
 });
+
+describe("ingestConfluence — version-changed short-circuit (bug #1)", () => {
+  let prisma: ReturnType<typeof makePrisma>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma = makePrisma();
+
+    (getValidToken as ReturnType<typeof vi.fn>).mockResolvedValue({
+      token: "tok",
+      cloudId: "cloud-1",
+      siteUrl: "https://acme.atlassian.net",
+    });
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "sp-1", key: "ENG", name: "Engineering", type: "global" },
+    ]);
+    (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
+    (prisma.confluenceSpace.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "db-space-1",
+      orgId: "org-1",
+      confluenceSpaceId: "sp-1",
+      key: "ENG",
+      name: "Engineering",
+    });
+    (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "db-page-1",
+      docSourceId: "ds-1",
+      contentHash: "hash-1",
+    });
+    (prisma.docSource.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "ds-1" });
+    (prisma.confluencePage.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
+    (getPageContent as ReturnType<typeof vi.fn>).mockResolvedValue("page body v2");
+  });
+
+  it("skips getPageContent when stored lastUpdatedAt >= upstream version createdAt (no version bump)", async () => {
+    const VERSION_TS = "2026-04-20T00:00:00.000Z";
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "p-1",
+        title: "Onboarding",
+        status: "current",
+        version: { number: 2, createdAt: VERSION_TS },
+        _links: { webui: "/spaces/ENG/pages/p-1/Onboarding" },
+      },
+    ]);
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        confluencePageId: "p-1",
+        contentHash: "hash-1",
+        lastUpdatedAt: new Date(VERSION_TS),
+      },
+    ]);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // The previous always-true versionChanged would have called getPageContent
+    // every run. After the fix, an unchanged version skips the fetch entirely.
+    expect(getPageContent).not.toHaveBeenCalled();
+  });
+
+  it("fetches content when upstream version is strictly newer than stored", async () => {
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "p-1",
+        title: "Onboarding",
+        status: "current",
+        version: { number: 3, createdAt: "2026-04-22T00:00:00.000Z" },
+        _links: { webui: "/spaces/ENG/pages/p-1/Onboarding" },
+      },
+    ]);
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        confluencePageId: "p-1",
+        contentHash: "hash-1",
+        lastUpdatedAt: new Date("2026-04-20T00:00:00.000Z"),
+      },
+    ]);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(getPageContent).toHaveBeenCalledTimes(1);
+  });
+
+  it("fetches content for brand-new pages (no existing row)", async () => {
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "p-new",
+        title: "Onboarding",
+        status: "current",
+        version: { number: 1, createdAt: "2026-04-20T00:00:00.000Z" },
+        _links: { webui: "/spaces/ENG/pages/p-new/Onboarding" },
+      },
+    ]);
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(getPageContent).toHaveBeenCalledTimes(1);
+  });
+
+  it("content-hash short-circuit: same hash after fetch suppresses content/contentHash columns from upsert", async () => {
+    // Version DID change upstream, so we DO fetch — but the body turns out
+    // identical. The fetched contentHash matches stored, so the upsert payload
+    // must NOT include content/contentHash (locks in the dedup behavior).
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "p-1",
+        title: "Onboarding",
+        status: "current",
+        version: { number: 3, createdAt: "2026-04-22T00:00:00.000Z" },
+        _links: { webui: "/spaces/ENG/pages/p-1/Onboarding" },
+      },
+    ]);
+    const sha = (await import("node:crypto")).createHash("sha256").update("page body v2").digest("hex");
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        confluencePageId: "p-1",
+        contentHash: sha,
+        lastUpdatedAt: new Date("2026-04-20T00:00:00.000Z"),
+      },
+    ]);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(getPageContent).toHaveBeenCalledTimes(1);
+    const upsertArg = (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0] as {
+      update: { content?: string; contentHash?: string };
+    };
+    // The previous round wrote these; this round skips since content is unchanged.
+    expect(upsertArg.update.content).toBeUndefined();
+    expect(upsertArg.update.contentHash).toBeUndefined();
+  });
+});

@@ -240,4 +240,82 @@ describe("pilot end-to-end — ingest → link → freshness → proposal → re
     });
     expect(preserved?.state).toBe("stale");
   });
+
+  it("MatchDecisionLog grows by exactly one entry per system re-decide and is suppressed once a human confirms", async () => {
+    // Walks the same path as above but through the *real* persistMatchDecision
+    // helper, so the MatchDecisionLog audit trail is exercised end-to-end
+    // (the inline mirror used in the first test does not touch the log).
+    const { persistMatchDecision } = await import("../matching/persistMatchDecision.js");
+
+    const docSource = await prisma.docSource.create({
+      data: {
+        orgId,
+        provider: "confluence",
+        externalId: `pilot-log-${RUN_ID}`,
+        title: "Payments API (log path)",
+        url: "https://acme.atlassian.net/payments-log",
+        lastModifiedAt: day(1),
+      },
+    });
+
+    const strongSignal: EngineSignal = {
+      type: "repo_url",
+      weight: 1.0,
+      repoId,
+      value: "github.com/acme/payments",
+    };
+
+    // Run #1: first ingest → one auto_linked log entry.
+    const r1 = await persistMatchDecision(prisma, {
+      orgId,
+      docSourceId: docSource.id,
+      signals: [strongSignal],
+      decision: decide([strongSignal]),
+    });
+    expect(r1.skipped).toBe(false);
+
+    let logs = await prisma.matchDecisionLog.findMany({ where: { matchId: r1.matchId } });
+    expect(logs).toHaveLength(1);
+    expect(logs[0]!.previousStatus).toBeNull();
+    expect(logs[0]!.newStatus).toBe("auto_linked");
+    expect(logs[0]!.decidedBy).toBe("system");
+
+    // Run #2: idempotent re-decide with same signals → second log entry,
+    // previousStatus rolls forward to the prior decision.
+    const r2 = await persistMatchDecision(prisma, {
+      orgId,
+      docSourceId: docSource.id,
+      signals: [strongSignal],
+      decision: decide([strongSignal]),
+    });
+    expect(r2.skipped).toBe(false);
+    logs = await prisma.matchDecisionLog.findMany({
+      where: { matchId: r2.matchId },
+      orderBy: { decidedAt: "asc" },
+    });
+    expect(logs).toHaveLength(2);
+    expect(logs[1]!.previousStatus).toBe("auto_linked");
+
+    // Human confirms the link.
+    await prisma.docCodeMatch.update({
+      where: { id: r2.matchId },
+      data: { status: "confirmed", decidedBy: "human", decidedAt: new Date() },
+    });
+
+    // Run #3: system re-decide while human-confirmed → MUST be skipped, no
+    // new log entry, match.status stays confirmed (demotion guard).
+    const r3 = await persistMatchDecision(prisma, {
+      orgId,
+      docSourceId: docSource.id,
+      signals: [strongSignal],
+      decision: decide([strongSignal]),
+    });
+    expect(r3.skipped).toBe(true);
+    expect(r3.decisionLogId).toBeNull();
+
+    logs = await prisma.matchDecisionLog.findMany({ where: { matchId: r3.matchId } });
+    expect(logs).toHaveLength(2); // still 2 — no new system entry was appended
+    const stillConfirmed = await prisma.docCodeMatch.findUnique({ where: { id: r3.matchId } });
+    expect(stillConfirmed!.status).toBe("confirmed");
+  });
 });

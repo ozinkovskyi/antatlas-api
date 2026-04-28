@@ -223,6 +223,48 @@ describe("buildArchitecture (G6)", () => {
     expect(update.data.healthScore).toBe("fresh");
   });
 
+  it("healthScore is scoped per-node, not org-wide: api node sees only api docs, worker node sees only worker docs", async () => {
+    (prisma.repository.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "repo-A",
+        name: "platform",
+        fullName: "acme/platform",
+        language: "TypeScript",
+        files: [
+          file("api1", "packages/api/src/a.ts"),
+          file("worker1", "packages/worker/src/x.ts"),
+        ],
+      },
+    ]);
+    (prisma.serviceNode.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "node-api", name: "platform/api", repoId: "repo-A", basePath: "packages/api" },
+      { id: "node-worker", name: "platform/worker", repoId: "repo-A", basePath: "packages/worker" },
+    ]);
+    (prisma.docCodeRef.findMany as ReturnType<typeof vi.fn>).mockImplementation(
+      async ({ where }: { where: { file: { repoId: string; path?: { startsWith: string } } } }) => {
+        if (where.file.path?.startsWith === "packages/api") {
+          return [{ page: { freshnessScores: [{ score: "fresh" }] } }];
+        }
+        if (where.file.path?.startsWith === "packages/worker") {
+          return [{ page: { freshnessScores: [{ score: "dead" }] } }];
+        }
+        return [];
+      },
+    );
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const updates = (prisma.serviceNode.update as ReturnType<typeof vi.fn>).mock.calls.map(
+      (c) => c[0] as { where: { id: string }; data: { healthScore: string } },
+    );
+    const apiUpdate = updates.find((u) => u.where.id === "node-api");
+    const workerUpdate = updates.find((u) => u.where.id === "node-worker");
+    // Regression guard: previously the query was org-scoped so both nodes saw
+    // the same docs and got the same score. After the fix, scores differ.
+    expect(apiUpdate!.data.healthScore).toBe("fresh");
+    expect(workerUpdate!.data.healthScore).toBe("dead");
+  });
+
   it("multi-repo: each repo produces its own ServiceNode and update", async () => {
     (prisma.repository.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       { id: "repo-A", name: "payments", fullName: "acme/payments", language: "TypeScript", files: [file("f1", "src/a.ts")] },

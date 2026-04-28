@@ -204,20 +204,18 @@ export function collectDeterministicSignals(input: CollectInput): SignalForPersi
   const sk = spaceKey.toLowerCase();
   const seenSpaceRepos = new Set<string>();
   for (const repo of repos) {
-    const lname = repo.name.toLowerCase();
-    if (lname.includes(sk) || sk.includes(lname.substring(0, 4))) {
-      if (seenSpaceRepos.has(repo.id)) continue;
-      seenSpaceRepos.add(repo.id);
-      signals.push({
-        type: "service_name",
-        source: "regex",
-        value: sk,
-        weight: 0.5,
-        repoId: repo.id,
-        evidenceText: `space key=${sk}`,
-        evidenceLocation: "space",
-      });
-    }
+    if (!spaceKeyAlignsWithRepo(sk, repo.name)) continue;
+    if (seenSpaceRepos.has(repo.id)) continue;
+    seenSpaceRepos.add(repo.id);
+    signals.push({
+      type: "service_name",
+      source: "regex",
+      value: sk,
+      weight: 0.5,
+      repoId: repo.id,
+      evidenceText: `space key=${sk}`,
+      evidenceLocation: "space",
+    });
   }
 
   const ownerRegex = new RegExp(CODEOWNERS_RE.source, CODEOWNERS_RE.flags);
@@ -287,6 +285,20 @@ export function llmLinksToSignalsWithDrops(
     });
   }
   return { signals, droppedRepoNames };
+}
+
+// Stricter than the previous 4-char-prefix overlap: normalize both sides to
+// alphanumeric-only lowercase, then require that the shorter string is a prefix
+// of the longer (≥3 chars). This still fires "API"↔"api-gateway" and
+// "PAY"↔"payments" but no longer false-positives on coincidental 4-char
+// overlaps like "API-platform" space ↔ "api-gateway" repo.
+export function spaceKeyAlignsWithRepo(spaceKey: string, repoName: string): boolean {
+  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const a = norm(spaceKey);
+  const b = norm(repoName);
+  if (a.length < 3 || b.length < 3) return false;
+  const [shorter, longer] = a.length <= b.length ? [a, b] : [b, a];
+  return longer.startsWith(shorter);
 }
 
 function snippet(text: string, idx: number, len: number, pad = 30): string {

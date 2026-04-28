@@ -27,8 +27,14 @@ export interface PersistInput {
 
 export interface PersistResult {
   matchId: string;
-  decisionLogId: string;
+  decisionLogId: string | null;
+  skipped: boolean;
 }
+
+// Statuses set by a human reviewer. The system path (this module) must never
+// silently overwrite them — see the demotion-semantics test. Humans transition
+// out of these via routes/matches.ts (matchReview helpers).
+const HUMAN_LOCKED_STATUSES = ["confirmed", "rejected", "deferred"] as const;
 
 // Zod schema for the JSONB snapshot we write to MatchDecisionLog.signalsSnapshot.
 // Keeping this enforced at the persistence boundary (instead of trusting Prisma's
@@ -58,9 +64,19 @@ export async function persistInTx(tx: Tx, input: PersistInput): Promise<PersistR
 
   const existing = await tx.docCodeMatch.findUnique({
     where: { orgId_docSourceId: { orgId, docSourceId } },
-    select: { status: true },
+    select: { id: true, status: true },
   });
   const previousStatus = existing?.status ?? null;
+
+  // Demotion guard: a human-set status (confirmed/rejected/deferred) is sticky.
+  // The system re-decide path (this function) must not silently flip it. The
+  // human can still transition out via the review API. We do not even append a
+  // MatchDecisionLog row here — the original human decision is the audit
+  // record, and noisy "system would have done X" entries on every re-run would
+  // bury the meaningful events.
+  if (existing && (HUMAN_LOCKED_STATUSES as readonly string[]).includes(existing.status)) {
+    return { matchId: existing.id, decisionLogId: null, skipped: true };
+  }
 
   const docType = inferDocType(decision.status);
   const matchData = {
@@ -118,7 +134,7 @@ export async function persistInTx(tx: Tx, input: PersistInput): Promise<PersistR
     },
   });
 
-  return { matchId: match.id, decisionLogId: decisionLog.id };
+  return { matchId: match.id, decisionLogId: decisionLog.id, skipped: false };
 }
 
 function actionFor(status: Decision["status"]): "auto_linked" | "auto_unmapped" {

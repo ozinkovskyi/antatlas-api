@@ -134,11 +134,16 @@ export async function process(job: Job<BuildArchitecturePayload>) {
     }
   }
 
-  // Compute healthScore for each node (average freshness of linked docs)
-  const nodeIds = allNodes.map((n) => n.id);
-  for (const nodeId of nodeIds) {
+  // Compute healthScore per node: average freshness only of docs that link to
+  // files inside this node's basePath. Org-wide aggregation would give every
+  // node the same score regardless of which service the docs actually describe.
+  for (const node of allNodes) {
+    if (!node.repoId) continue;
+    const fileWhere: { repoId: string; path?: { startsWith: string } } = { repoId: node.repoId };
+    if (node.basePath) fileWhere.path = { startsWith: node.basePath };
+
     const docRefs = await prisma.docCodeRef.findMany({
-      where: { file: { repo: { orgId } } },
+      where: { file: fileWhere },
       include: { page: { include: { freshnessScores: { orderBy: { computedAt: "desc" }, take: 1 } } } },
     });
 
@@ -151,7 +156,7 @@ export async function process(job: Job<BuildArchitecturePayload>) {
     const healthScore =
       avgScore < 0.5 ? "fresh" : avgScore < 1.5 ? "drifting" : avgScore < 2.5 ? "stale" : "dead";
 
-    await prisma.serviceNode.update({ where: { id: nodeId }, data: { healthScore } });
+    await prisma.serviceNode.update({ where: { id: node.id }, data: { healthScore } });
   }
 
   logger.info({ orgId, nodeCount: allNodes.length }, "Architecture build complete");

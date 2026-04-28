@@ -104,6 +104,91 @@ describe("collectDeterministicSignals — codeowners regex", () => {
   });
 });
 
+describe("collectDeterministicSignals — service_name (space key alignment)", () => {
+  const repoUserService = {
+    id: "r-us",
+    name: "user-service",
+    fullName: "acme/user-service",
+    files: [{ id: "f", path: "src/x.ts" }],
+  };
+  const repoApiGateway = {
+    id: "r-ag",
+    name: "api-gateway",
+    fullName: "acme/api-gateway",
+    files: [{ id: "f", path: "src/x.ts" }],
+  };
+  const repoRapidoc = {
+    id: "r-rd",
+    name: "rapidoc",
+    fullName: "acme/rapidoc",
+    files: [{ id: "f", path: "src/x.ts" }],
+  };
+
+  it("fires for legitimate prefix space key (PAY → payments)", () => {
+    const repoPayments = { id: "r-p", name: "payments", fullName: "a/payments", files: [{ id: "f", path: "x.ts" }] };
+    const sigs = collectDeterministicSignals({
+      pageTitle: "Doc",
+      pageContent: "no code here",
+      spaceKey: "PAY",
+      repos: [repoPayments],
+    });
+    expect(sigs.find((s) => s.type === "service_name" && s.repoId === "r-p")).toBeDefined();
+  });
+
+  it("fires for compound-name → prefix space (USER → user-service)", () => {
+    const sigs = collectDeterministicSignals({
+      pageTitle: "Doc",
+      pageContent: "",
+      spaceKey: "USER",
+      repos: [repoUserService],
+    });
+    expect(sigs.find((s) => s.type === "service_name" && s.repoId === "r-us")).toBeDefined();
+  });
+
+  it("fires for short space key prefix matching repo (API → api-gateway)", () => {
+    const sigs = collectDeterministicSignals({
+      pageTitle: "Doc",
+      pageContent: "",
+      spaceKey: "API",
+      repos: [repoApiGateway],
+    });
+    expect(sigs.find((s) => s.type === "service_name" && s.repoId === "r-ag")).toBeDefined();
+  });
+
+  it("does NOT fire on coincidental 4-char overlap (API-platform space ↔ api-gateway repo)", () => {
+    // Regression for the audit-flagged 4-char-prefix bug. Both share "api"
+    // but neither is a prefix of the other after normalization.
+    const sigs = collectDeterministicSignals({
+      pageTitle: "Doc",
+      pageContent: "",
+      spaceKey: "API-platform",
+      repos: [repoApiGateway],
+    });
+    expect(sigs.find((s) => s.type === "service_name")).toBeUndefined();
+  });
+
+  it("does NOT fire on mid-word substring (API space ↔ rapidoc repo)", () => {
+    const sigs = collectDeterministicSignals({
+      pageTitle: "Doc",
+      pageContent: "",
+      spaceKey: "API",
+      repos: [repoRapidoc],
+    });
+    expect(sigs.find((s) => s.type === "service_name")).toBeUndefined();
+  });
+
+  it("does NOT fire when normalized lengths are too short (AP → ap-tools)", () => {
+    const repo = { id: "r-x", name: "ap-tools", fullName: "a/ap-tools", files: [{ id: "f", path: "x.ts" }] };
+    const sigs = collectDeterministicSignals({
+      pageTitle: "Doc",
+      pageContent: "",
+      spaceKey: "AP",
+      repos: [repo],
+    });
+    expect(sigs.find((s) => s.type === "service_name")).toBeUndefined();
+  });
+});
+
 describe("llmLinksToSignals", () => {
   it("only ever emits llm_semantic_support — never repo_url or file_path", () => {
     const sigs = llmLinksToSignals(
