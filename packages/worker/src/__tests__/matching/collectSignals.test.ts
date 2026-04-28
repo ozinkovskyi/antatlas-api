@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import { decide } from "@antatlas/shared";
 import {
   collectDeterministicSignals,
+  collectSpecSignals,
   llmLinksToSignals,
   llmLinksToSignalsWithDrops,
 } from "../../matching/collectSignals.js";
@@ -193,5 +194,89 @@ describe("integration: collected signals → decide()", () => {
     });
     const d = decide(sigs);
     expect(d.status).toBe("needs_review");
+  });
+});
+
+// ── N1: spec signal collection ────────────────────────────────────────
+
+const SPEC_PAYMENTS = {
+  id: "spec-1",
+  title: "Payments API",
+  endpoints: ["/payments", "/payments/{id}", "/refunds"],
+  schemas: ["Payment", "Refund", "go"],
+  operationIds: ["listPayments", "getPayment", "createRefund"],
+};
+
+describe("collectSpecSignals — endpoint matches", () => {
+  it("emits a spec_endpoint signal when content mentions a known path", () => {
+    const sigs = collectSpecSignals(
+      "POST `/payments` triggers a charge — see also /payments/{id}",
+      [SPEC_PAYMENTS],
+    );
+    const endpoints = sigs.filter((s) => s.type === "spec_endpoint");
+    expect(endpoints.map((s) => s.value)).toEqual(
+      expect.arrayContaining(["/payments", "/payments/{id}"]),
+    );
+    for (const s of endpoints) {
+      expect(s.specId).toBe(SPEC_PAYMENTS.id);
+      expect(s.weight).toBeGreaterThanOrEqual(0.9);
+    }
+  });
+
+  it("does not double-fire for the same endpoint mentioned twice", () => {
+    const sigs = collectSpecSignals("/payments here, /payments again", [SPEC_PAYMENTS]);
+    const matches = sigs.filter((s) => s.type === "spec_endpoint" && s.value === "/payments");
+    expect(matches).toHaveLength(1);
+  });
+
+  it("respects word boundaries — '/paymentsX' does not match '/payments'", () => {
+    const sigs = collectSpecSignals("see /paymentsExtra for the legacy path", [SPEC_PAYMENTS]);
+    expect(sigs.filter((s) => s.type === "spec_endpoint" && s.value === "/payments")).toHaveLength(0);
+  });
+});
+
+describe("collectSpecSignals — operationId matches", () => {
+  it("emits an operation_id signal for an exact identifier match", () => {
+    const sigs = collectSpecSignals(
+      "Use `listPayments` to enumerate, then call createRefund.",
+      [SPEC_PAYMENTS],
+    );
+    expect(sigs.filter((s) => s.type === "operation_id").map((s) => s.value)).toEqual(
+      expect.arrayContaining(["listPayments", "createRefund"]),
+    );
+  });
+
+  it("does not match operationIds embedded in other identifiers", () => {
+    const sigs = collectSpecSignals("listPaymentsFiltered is custom", [SPEC_PAYMENTS]);
+    expect(sigs.find((s) => s.type === "operation_id" && s.value === "listPayments")).toBeUndefined();
+  });
+});
+
+describe("collectSpecSignals — schema matches", () => {
+  it("emits spec_schema for a PascalCase schema name when mentioned in content", () => {
+    const sigs = collectSpecSignals("A Payment resource has a refund field.", [SPEC_PAYMENTS]);
+    expect(sigs.find((s) => s.type === "spec_schema" && s.value === "Payment")).toBeDefined();
+  });
+
+  it("skips lowercase / generic identifier-like names that would overmatch in prose", () => {
+    // "go" is in the schemas list but lowercase + 2 chars → must be skipped
+    const sigs = collectSpecSignals("we can go now", [SPEC_PAYMENTS]);
+    expect(sigs.find((s) => s.type === "spec_schema" && s.value === "go")).toBeUndefined();
+  });
+});
+
+describe("collectSpecSignals — engine integration", () => {
+  it("a doc that mentions only spec paths still produces a confident match against that spec", () => {
+    const sigs = collectSpecSignals(
+      "GET /payments and POST /payments — operationId listPayments",
+      [SPEC_PAYMENTS],
+    );
+    const decision = decide(sigs);
+    expect(decision.status).toBe("auto_linked");
+    expect(decision.primarySpecId).toBe(SPEC_PAYMENTS.id);
+  });
+
+  it("returns nothing when the spec list is empty (no specs in org)", () => {
+    expect(collectSpecSignals("/payments", [])).toEqual([]);
   });
 });

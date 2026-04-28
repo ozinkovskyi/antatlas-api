@@ -7,7 +7,9 @@ import {
   listRepos,
   getFileTree,
   getFileCommits,
+  getFileContent,
 } from "../integrations/github.client.js";
+import { isLikelySpecPath, parseSpec } from "../parsers/openapi.js";
 
 const prisma = new PrismaClient();
 const logger = pino({ name: "ingestRepos" });
@@ -23,6 +25,12 @@ function getExtension(path: string): string | null {
 
 // Batch file commit fetching — only for key files to stay within rate limits
 const COMMIT_FETCH_LIMIT = 500;
+
+// Cap how many spec files we fetch per repo. OpenAPI/Swagger files are rare,
+// but a misnamed monorepo could otherwise spend the whole rate-limit budget
+// here. If a repo legitimately has more, the cap surfaces as a missed signal
+// rather than a job failure.
+const SPEC_FETCH_LIMIT = 10;
 
 async function updateSyncJob(syncJobId: string | undefined, data: { progress?: number; status?: string; error?: string; completedAt?: Date }) {
   if (!syncJobId) return;
@@ -142,6 +150,63 @@ async function doIngestion(job: Job<IngestReposPayload>) {
       } catch {
         // Non-fatal — continue
       }
+    }
+
+    // ── Spec ingestion (N1) ────────────────────────────────────────────
+    // Detect openapi/swagger files in the tree and persist their extracted
+    // symbols on Spec.summary. Failures are non-fatal — we'd rather skip a
+    // malformed spec than break the whole repo sync.
+    //
+    // lastModifiedAt advances only when the file's contentHash actually
+    // changes; that is the load-bearing signal N2 will plumb through
+    // computeFreshness to detect spec drift.
+    const specFiles = treeFiles
+      .filter((f) => isLikelySpecPath(f.path))
+      .slice(0, SPEC_FETCH_LIMIT);
+    let specCount = 0;
+    for (const sf of specFiles) {
+      try {
+        const externalId = `${ghRepo.full_name}:${sf.path}`;
+        const existing = await prisma.spec.findUnique({
+          where: {
+            orgId_source_externalId: { orgId, source: "openapi", externalId },
+          },
+          select: { id: true, contentHash: true },
+        });
+        const changed = !existing || existing.contentHash !== sf.sha;
+        if (!changed) continue;
+
+        const content = await getFileContent(token, owner!, ghRepo.name, sf.path);
+        const summary = parseSpec(content, sf.path);
+        if (!summary) continue;
+
+        await prisma.spec.upsert({
+          where: {
+            orgId_source_externalId: { orgId, source: "openapi", externalId },
+          },
+          create: {
+            orgId,
+            source: "openapi",
+            externalId,
+            title: summary.title,
+            contentHash: sf.sha,
+            summary: summary as object,
+            lastModifiedAt: new Date(),
+          },
+          update: {
+            title: summary.title,
+            contentHash: sf.sha,
+            summary: summary as object,
+            lastModifiedAt: new Date(),
+          },
+        });
+        specCount += 1;
+      } catch (err) {
+        logger.warn({ err, repoId: repo.id, path: sf.path }, "Failed to ingest spec");
+      }
+    }
+    if (specCount > 0) {
+      logger.info({ repoId: repo.id, specCount }, "Specs ingested");
     }
 
     await prisma.repository.update({

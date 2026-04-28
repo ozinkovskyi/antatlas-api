@@ -33,6 +33,117 @@ export interface LLMLink {
   confidence: number;
 }
 
+// ── Spec signal collection (N1) ────────────────────────────────────────
+//
+// A spec contributes signals when a doc's content mentions one of its
+// extracted symbols (endpoint paths, component schemas, operationIds).
+// Each match emits a signal carrying specId; the engine then attributes it
+// to a spec target via the same target-bucketing logic it uses for repos.
+//
+// Weights are deliberately tiered:
+//   spec_endpoint  → 0.95 (path strings are extremely specific)
+//   operation_id   → 0.95 (identifiers are typed, rarely accidental)
+//   spec_schema    → 0.6  (schema names like "User" are easy to false-match)
+
+export interface SpecForCollect {
+  id: string;
+  title: string | null;
+  endpoints: ReadonlyArray<string>;
+  schemas: ReadonlyArray<string>;
+  operationIds: ReadonlyArray<string>;
+}
+
+const MIN_SCHEMA_NAME_LEN = 3;
+
+export function collectSpecSignals(
+  pageContent: string,
+  specs: ReadonlyArray<SpecForCollect>,
+): SignalForPersistence[] {
+  if (!pageContent || specs.length === 0) return [];
+  const signals: SignalForPersistence[] = [];
+
+  for (const spec of specs) {
+    // Endpoints: literal path match. Boundaries enforced by leading whitespace
+    // / quote / backtick / opening paren / start-of-string and trailing
+    // whitespace / quote / paren / end-of-string. This avoids matching paths
+    // that appear inside longer URLs (`/users` shouldn't fire on `/users-old`).
+    const seenEndpoints = new Set<string>();
+    for (const path of spec.endpoints) {
+      if (path.length < 2) continue;
+      const idx = findBounded(pageContent, path);
+      if (idx === -1 || seenEndpoints.has(path)) continue;
+      seenEndpoints.add(path);
+      signals.push({
+        type: "spec_endpoint",
+        source: "regex",
+        value: path,
+        weight: 0.95,
+        specId: spec.id,
+        evidenceText: snippet(pageContent, idx, path.length),
+        evidenceLocation: `content:offset ${idx}-${idx + path.length}`,
+      });
+    }
+
+    const seenOpIds = new Set<string>();
+    for (const opId of spec.operationIds) {
+      if (opId.length < 3) continue;
+      const idx = findBounded(pageContent, opId);
+      if (idx === -1 || seenOpIds.has(opId)) continue;
+      seenOpIds.add(opId);
+      signals.push({
+        type: "operation_id",
+        source: "regex",
+        value: opId,
+        weight: 0.95,
+        specId: spec.id,
+        evidenceText: snippet(pageContent, idx, opId.length),
+        evidenceLocation: `content:offset ${idx}-${idx + opId.length}`,
+      });
+    }
+
+    const seenSchemas = new Set<string>();
+    for (const schema of spec.schemas) {
+      // Skip short or generic names — "User"/"Order" overmatch in prose. We
+      // require length ≥ 3 and at least one uppercase letter to bias toward
+      // PascalCase schema identifiers.
+      if (schema.length < MIN_SCHEMA_NAME_LEN) continue;
+      if (!/[A-Z]/.test(schema)) continue;
+      const idx = findBounded(pageContent, schema);
+      if (idx === -1 || seenSchemas.has(schema)) continue;
+      seenSchemas.add(schema);
+      signals.push({
+        type: "spec_schema",
+        source: "regex",
+        value: schema,
+        weight: 0.6,
+        specId: spec.id,
+        evidenceText: snippet(pageContent, idx, schema.length),
+        evidenceLocation: `content:offset ${idx}-${idx + schema.length}`,
+      });
+    }
+  }
+
+  return signals;
+}
+
+// Match `needle` in `haystack` only when surrounded by non-identifier chars.
+// Returns the offset of the first hit, or -1.
+function findBounded(haystack: string, needle: string): number {
+  let from = 0;
+  while (from <= haystack.length - needle.length) {
+    const idx = haystack.indexOf(needle, from);
+    if (idx === -1) return -1;
+    const before = idx === 0 ? "" : haystack[idx - 1] ?? "";
+    const after = haystack[idx + needle.length] ?? "";
+    const isWordChar = (c: string) => /[A-Za-z0-9_]/.test(c);
+    const startOk = !isWordChar(before);
+    const endOk = !isWordChar(after);
+    if (startOk && endOk) return idx;
+    from = idx + 1;
+  }
+  return -1;
+}
+
 export function collectDeterministicSignals(input: CollectInput): SignalForPersistence[] {
   const { pageTitle, pageContent, spaceKey, repos } = input;
   const signals: SignalForPersistence[] = [];

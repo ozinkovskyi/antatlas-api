@@ -4,7 +4,7 @@ import pino from "pino";
 import { JOBS, decide, type LinkDocsToCodePayload } from "@antatlas/shared";
 import { callClaude, LINKING_SYSTEM_PROMPT } from "../integrations/claude.client.js";
 import { getValidToken, getPageContent } from "../integrations/confluence.client.js";
-import { collectDeterministicSignals, llmLinksToSignalsWithDrops, type LLMLink, type SignalForPersistence } from "../matching/collectSignals.js";
+import { collectDeterministicSignals, collectSpecSignals, llmLinksToSignalsWithDrops, type LLMLink, type SignalForPersistence, type SpecForCollect } from "../matching/collectSignals.js";
 import { persistMatchDecision } from "../matching/persistMatchDecision.js";
 
 const LINK_CONCURRENCY = 3;
@@ -32,6 +32,24 @@ async function runLink(job: Job<LinkDocsToCodePayload>) {
   const repos = await prisma.repository.findMany({
     where: { orgId },
     include: { files: { select: { id: true, path: true } } },
+  });
+
+  // Specs are loaded once for the org and reused across pages. Failures here
+  // are non-fatal: spec signals are additive — without them deterministic
+  // repo signals still drive matching exactly as before.
+  const specRows = await prisma.spec.findMany({
+    where: { orgId },
+    select: { id: true, title: true, summary: true },
+  });
+  const specs: SpecForCollect[] = specRows.map((row) => {
+    const s = (row.summary as Record<string, unknown> | null) ?? {};
+    return {
+      id: row.id,
+      title: row.title,
+      endpoints: Array.isArray(s.endpoints) ? (s.endpoints as string[]) : [],
+      schemas: Array.isArray(s.schemas) ? (s.schemas as string[]) : [],
+      operationIds: Array.isArray(s.operationIds) ? (s.operationIds as string[]) : [],
+    };
   });
 
   const fileByKey = new Map<string, { id: string; repoId: string }>();
@@ -95,6 +113,8 @@ async function runLink(job: Job<LinkDocsToCodePayload>) {
       repos,
     });
 
+    const specSignals = collectSpecSignals(content, specs);
+
     let llmSignals: SignalForPersistence[] = [];
     const distinctRepoCount = new Set(deterministic.map((s) => s.repoId).filter(Boolean)).size;
     if (distinctRepoCount < 2) {
@@ -126,7 +146,7 @@ ${repoSummary.map((r) => `- ${r.name}: ${r.topLevelDirs.join(", ")}`).join("\n")
       }
     }
 
-    const allSignals = [...deterministic, ...llmSignals];
+    const allSignals = [...deterministic, ...specSignals, ...llmSignals];
 
     // Back-compat: continue writing DocCodeRef rows so existing consumers keep working
     // (computeFreshness, buildArchitecture, freshness route, processWebhook).

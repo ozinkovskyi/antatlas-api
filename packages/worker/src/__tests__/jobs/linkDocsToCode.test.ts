@@ -9,6 +9,7 @@ vi.mock("@prisma/client", () => {
   };
   const mockPrisma = {
     repository: { findMany: vi.fn() },
+    spec: { findMany: vi.fn() },
     confluencePage: { findMany: vi.fn(), update: vi.fn() },
     confluenceConnection: { update: vi.fn().mockResolvedValue({}) },
     docCodeRef: txClient.docCodeRef,
@@ -82,6 +83,7 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
     vi.clearAllMocks();
     prisma = makePrisma();
     (getValidToken as ReturnType<typeof vi.fn>).mockResolvedValue({ token: "cf-token", cloudId: "cloud-123" });
+    (prisma.spec.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
     (prisma.docCodeMatch.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue(null);
     (prisma.docCodeMatch.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "match-1" });
     (prisma.matchSignal.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
@@ -217,6 +219,7 @@ describe("linkDocsToCode job — new pipeline (DocCodeMatch + MatchSignal + Matc
     vi.clearAllMocks();
     prisma = makePrisma();
     (getValidToken as ReturnType<typeof vi.fn>).mockResolvedValue({ token: "cf-token", cloudId: "cloud-123" });
+    (prisma.spec.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
     (prisma.docCodeMatch.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue(null);
     (prisma.docCodeMatch.upsert as ReturnType<typeof vi.fn>).mockImplementation(async ({ create }) => ({ id: "match-id-1", ...create }));
     (prisma.matchSignal.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });

@@ -573,14 +573,19 @@ model MatchDecisionLog {
 // manually via direct DB writes; the FK exists so any such row links cleanly.
 
 model Spec {
-  id           String   @id @default(uuid())
-  orgId        String
-  source       String
-  externalId   String
-  title        String?
-  contentHash  String?
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  id             String    @id @default(uuid())
+  orgId          String
+  source         String
+  externalId     String
+  title          String?
+  contentHash    String?
+  // summary: { endpoints: string[], schemas: string[], operationIds: string[] }
+  // Extracted at ingest time so collectSpecSignals can scan a doc against known
+  // spec symbols without re-fetching/parsing the spec on every linking pass.
+  summary        Json?
+  lastModifiedAt DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
 
   org           Organization       @relation(fields: [orgId], references: [id], onDelete: Cascade)
   matches       DocCodeMatch[]
