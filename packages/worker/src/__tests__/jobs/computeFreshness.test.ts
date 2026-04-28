@@ -414,3 +414,73 @@ describe("computeFreshness — spec drift (N2)", () => {
     expect(prisma.spec.findUnique).not.toHaveBeenCalled();
   });
 });
+
+// B5.1 — syncStage is part of the org-wide sync chain (ingest → link → compute).
+// A targeted compute (pageIds present, dispatched after a single match edit per
+// B4.5) is a side channel. It must not stamp the connection as "done" because
+// an in-flight org sync may still be running ingestion or linking, and a
+// premature "done" would visually close the sync in the dashboard.
+describe("B5.1 — targeted compute does not touch ConfluenceConnection.syncStage", () => {
+  let prisma: ReturnType<typeof makePrisma>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma = makePrisma();
+  });
+
+  it("org-wide compute (no pageIds) writes syncStage='done'", async () => {
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ lastUpdatedAt: new Date("2024-06-01"), codeDate: new Date("2024-05-30") }),
+    ]);
+    setMatchStatus(prisma, "auto_linked");
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { orgId: "org-1" },
+        data: expect.objectContaining({ syncStage: "done" }),
+      }),
+    );
+  });
+
+  it("targeted compute (pageIds present) skips the syncStage write entirely", async () => {
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: "page-7", lastUpdatedAt: new Date("2024-06-01"), codeDate: new Date("2024-05-30") }),
+    ]);
+    setMatchStatus(prisma, "auto_linked");
+
+    await process(makeJob({ orgId: "org-1", pageIds: ["page-7"] }));
+
+    expect(prisma.confluenceConnection.update).not.toHaveBeenCalled();
+  });
+
+  it("targeted compute that throws still skips the syncStage write (error path mirrors success)", async () => {
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockRejectedValue(
+      new Error("simulated DB failure"),
+    );
+
+    await expect(process(makeJob({ orgId: "org-1", pageIds: ["page-7"] }))).rejects.toThrow(
+      "simulated DB failure",
+    );
+
+    expect(prisma.confluenceConnection.update).not.toHaveBeenCalled();
+  });
+
+  it("org-wide compute that throws still records the error on syncStage", async () => {
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockRejectedValue(
+      new Error("simulated DB failure"),
+    );
+
+    await expect(process(makeJob({ orgId: "org-1" }))).rejects.toThrow("simulated DB failure");
+
+    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          syncStage: "done",
+          syncError: "simulated DB failure",
+        }),
+      }),
+    );
+  });
+});

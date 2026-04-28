@@ -22,10 +22,14 @@ export async function process(job: Job<ComputeFreshnessPayload>) {
     return await runCompute(job);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    await prisma.confluenceConnection.update({
-      where: { orgId: job.data.orgId },
-      data: { syncStage: "done", syncFinishedAt: new Date(), syncError: message },
-    }).catch(() => {});
+    // B5.1: mirror the success-path gate — a targeted compute (pageIds present)
+    // must not stamp syncStage on the connection, regardless of outcome.
+    if (!job.data.pageIds) {
+      await prisma.confluenceConnection.update({
+        where: { orgId: job.data.orgId },
+        data: { syncStage: "done", syncFinishedAt: new Date(), syncError: message },
+      }).catch(() => {});
+    }
     throw err;
   }
 }
@@ -228,10 +232,18 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
     await slackQueue.close();
   }
 
-  await prisma.confluenceConnection.update({
-    where: { orgId },
-    data: { syncStage: "done", syncFinishedAt: new Date(), syncError: null },
-  }).catch(() => {});
+  // B5.1: only the org-wide compute is the final stage of the sync chain
+  // (ingestConfluence → linkDocsToCode → computeFreshness). A targeted compute
+  // (pageIds provided — e.g. dispatched after a single match edit) is a side
+  // channel; if the org is mid-sync, writing syncStage="done" here would
+  // prematurely close out the in-flight ingestion/linking job from the
+  // dashboard's perspective.
+  if (!pageIds) {
+    await prisma.confluenceConnection.update({
+      where: { orgId },
+      data: { syncStage: "done", syncFinishedAt: new Date(), syncError: null },
+    }).catch(() => {});
+  }
 
-  logger.info({ orgId, pageCount: pages.length, downgrades: downgrades.length }, "Freshness computation complete");
+  logger.info({ orgId, pageCount: pages.length, downgrades: downgrades.length, targeted: !!pageIds }, "Freshness computation complete");
 }
