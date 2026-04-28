@@ -10,6 +10,7 @@
 
 import { Prisma } from "@prisma/client";
 import type { PrismaClient, DocUpdateProposal, FreshnessState } from "@prisma/client";
+import { isFreshnessEligible } from "./freshnessEligibility.js";
 
 export type DriftState = Extract<FreshnessState, "drifting" | "stale">;
 
@@ -37,31 +38,44 @@ export interface MaybeCreateProposalInput {
 
 export interface MaybeCreateProposalResult {
   created: DocUpdateProposal | null;
-  reason: "no_drift" | "no_transition" | "already_open" | "created";
+  reason: "no_drift" | "no_transition" | "already_open" | "created" | "untrusted";
   existing?: DocUpdateProposal;
 }
 
 /**
  * Create a DocUpdateProposal when a *trusted* match drifts. Rules:
- *   1. newState must be drifting or stale (else: no_drift).
- *   2. If an open proposal exists for this match: no-op (already_open) —
+ *   1. The underlying DocCodeMatch must be in a freshness-eligible status
+ *      (auto_linked | confirmed). If not, return `untrusted`. This is a
+ *      defence-in-depth check — computeFreshness already gates the call,
+ *      but a future caller (or a race where the match was rejected after
+ *      freshness was computed but before this function ran) must not
+ *      surface drift on a non-trusted link.
+ *   2. newState must be drifting or stale (else: no_drift).
+ *   3. If an open proposal exists for this match: no-op (already_open) —
  *      reviewers haven't acted on the previous one yet, don't pile on.
- *   3. If the LATEST closed proposal triggered at the same drift level
+ *   4. If the LATEST closed proposal triggered at the same drift level
  *      we're seeing now: no-op (no_transition) — they already saw and
  *      dismissed this exact state, re-surfacing would be noise.
- *   4. Otherwise (no history, or latest closed was a different drift level —
+ *   5. Otherwise (no history, or latest closed was a different drift level —
  *      e.g. dismissed at "drifting", state has now escalated to "stale"):
  *      open a fresh proposal. The `previousState` field is informational only.
- *
- * Caller is responsible for upstream trust gating — by the time we get here,
- * the match status must already be auto_linked or confirmed (computeFreshness
- * enforces this before persisting freshness in the first place).
  */
 export async function maybeCreateProposal(
   prisma: PrismaClient | Prisma.TransactionClient,
   input: MaybeCreateProposalInput,
 ): Promise<MaybeCreateProposalResult> {
   const { newState } = input;
+
+  // Trust gate: load the current match status and short-circuit if not
+  // eligible. Done first so a race-rejected match never gets a proposal,
+  // even if the computeFreshness caller already passed its own gate.
+  const match = await prisma.docCodeMatch.findUnique({
+    where: { id: input.matchId },
+    select: { status: true },
+  });
+  if (!match || !isFreshnessEligible(match.status)) {
+    return { created: null, reason: "untrusted" };
+  }
 
   if (!isDriftState(newState)) {
     return { created: null, reason: "no_drift" };

@@ -331,4 +331,75 @@ describe("maybeCreateProposal — drift detection", () => {
     expect(result.created?.changeSummary).toBe("API renamed, doc still mentions old name");
     expect(result.created?.relatedCommits).toEqual(commits);
   });
+
+  // B5.2 — defence-in-depth trust gate. Even if a caller bypasses the
+  // computeFreshness guard (or a race rejects the match between freshness
+  // computation and proposal creation), maybeCreateProposal must not surface
+  // drift on a non-trusted match.
+  describe("B5.2 — trust gate at proposal entry", () => {
+    async function setMatchStatus(status: "needs_review" | "rejected" | "deferred" | "unmapped" | "auto_linked") {
+      await prisma.docCodeMatch.update({ where: { id: matchId }, data: { status } });
+    }
+
+    it("returns 'untrusted' when the match is needs_review and creates no row", async () => {
+      await setMatchStatus("needs_review");
+      const result = await maybeCreateProposal(prisma, {
+        orgId, matchId, docSourceId,
+        previousState: "fresh", newState: "drifting",
+      });
+      expect(result.reason).toBe("untrusted");
+      expect(result.created).toBeNull();
+      const rows = await prisma.docUpdateProposal.findMany({ where: { matchId } });
+      expect(rows).toHaveLength(0);
+    });
+
+    it("returns 'untrusted' when the match is rejected", async () => {
+      await setMatchStatus("rejected");
+      const result = await maybeCreateProposal(prisma, {
+        orgId, matchId, docSourceId,
+        previousState: "fresh", newState: "stale",
+      });
+      expect(result.reason).toBe("untrusted");
+    });
+
+    it("returns 'untrusted' when the match is deferred", async () => {
+      await setMatchStatus("deferred");
+      const result = await maybeCreateProposal(prisma, {
+        orgId, matchId, docSourceId,
+        previousState: "fresh", newState: "drifting",
+      });
+      expect(result.reason).toBe("untrusted");
+    });
+
+    it("returns 'untrusted' when the match is unmapped (no target at all)", async () => {
+      await setMatchStatus("unmapped");
+      const result = await maybeCreateProposal(prisma, {
+        orgId, matchId, docSourceId,
+        previousState: "fresh", newState: "drifting",
+      });
+      expect(result.reason).toBe("untrusted");
+    });
+
+    it("trust check fires BEFORE drift check — untrusted + no-drift state still reports untrusted", async () => {
+      // Order matters for diagnostics: a caller passing a non-drift state on
+      // an untrusted match should learn about the trust violation, not be
+      // told 'no_drift'. The trust gate is the more fundamental contract.
+      await setMatchStatus("rejected");
+      const result = await maybeCreateProposal(prisma, {
+        orgId, matchId, docSourceId,
+        previousState: "fresh", newState: "fresh",
+      });
+      expect(result.reason).toBe("untrusted");
+    });
+
+    it("returns 'untrusted' when the match has been deleted (race window)", async () => {
+      await prisma.docUpdateProposal.deleteMany({ where: { matchId } });
+      await prisma.docCodeMatch.delete({ where: { id: matchId } });
+      const result = await maybeCreateProposal(prisma, {
+        orgId, matchId, docSourceId,
+        previousState: "fresh", newState: "drifting",
+      });
+      expect(result.reason).toBe("untrusted");
+    });
+  });
 });

@@ -13,13 +13,22 @@ type MockPrisma = {
     findFirst: ReturnType<typeof vi.fn>;
     create: ReturnType<typeof vi.fn>;
   };
+  docCodeMatch: {
+    findUnique: ReturnType<typeof vi.fn>;
+  };
 };
 
-function makeMockPrisma(): MockPrisma {
+function makeMockPrisma(matchStatus: string = "auto_linked"): MockPrisma {
   return {
     docUpdateProposal: {
       findFirst: vi.fn(),
       create: vi.fn(),
+    },
+    docCodeMatch: {
+      // Default to a trusted match so the existing G7 snapshot tests still
+      // pass through the B5.2 trust gate. Tests that need an untrusted match
+      // pass an explicit status.
+      findUnique: vi.fn().mockResolvedValue({ status: matchStatus }),
     },
   };
 }
