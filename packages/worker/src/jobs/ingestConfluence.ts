@@ -27,10 +27,15 @@ export async function process(job: Job<IngestConfluencePayload>) {
     return await runIngest(job);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    // B5.5: if the connection row was deleted between dispatch and execution
+    // (rare but possible — user disconnects Confluence mid-sync), the update
+    // throws RecordNotFound and masks the original error from BullMQ's retry
+    // log. Mirror the guard already used in linkDocsToCode/computeFreshness
+    // so the original `err` is what surfaces.
     await prisma.confluenceConnection.update({
       where: { orgId },
       data: { syncStage: "done", syncFinishedAt: new Date(), syncError: message },
-    });
+    }).catch(() => {});
     throw err;
   }
 }

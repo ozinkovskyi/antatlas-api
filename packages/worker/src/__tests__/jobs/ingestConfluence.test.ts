@@ -238,6 +238,39 @@ describe("ingestConfluence — version-changed short-circuit (bug #1)", () => {
     expect(getPageContent).toHaveBeenCalledTimes(1);
   });
 
+  it("rethrows the original error even when the catch-block syncStage update fails (B5.5)", async () => {
+    // If the connection row was deleted between job dispatch and execution,
+    // the catch-block update throws RecordNotFound. Without the .catch(()=>{})
+    // guard, that update-error would mask the original ingestion error in
+    // BullMQ's failed-job log — and the operator would lose the actual cause.
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "p-1",
+        title: "Onboarding",
+        status: "current",
+        version: { number: 1, createdAt: "2026-04-20T00:00:00.000Z" },
+        _links: { webui: "/spaces/ENG/pages/p-1/Onboarding" },
+      },
+    ]);
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (getPageContent as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("Confluence 503"));
+    // The first update (syncStage="ingesting" at job start) succeeds; the
+    // catch-block update fails as if the row was deleted mid-sync.
+    let updateCallCount = 0;
+    (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+      updateCallCount++;
+      if (updateCallCount === 1) return {};
+      throw new Error("Record to update not found");
+    });
+    // Force the ingest itself to fail so the catch path runs.
+    (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("ingest failed"));
+
+    await expect(process(makeJob({ orgId: "org-1" }))).rejects.toThrow("ingest failed");
+    // The catch-block update WAS attempted (so we know the guard ran), and the
+    // RecordNotFound did not propagate — the original "ingest failed" did.
+    expect(updateCallCount).toBe(2);
+  });
+
   it("content-hash short-circuit: same hash after fetch suppresses content/contentHash columns from upsert", async () => {
     // Version DID change upstream, so we DO fetch — but the body turns out
     // identical. The fetched contentHash matches stored, so the upsert payload
