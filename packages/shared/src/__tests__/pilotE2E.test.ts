@@ -234,11 +234,14 @@ describe("pilot end-to-end — ingest → link → freshness → proposal → re
     });
     expect(rejectedFreshness).toBeNull();
 
-    // The previous freshness row is preserved as the last-known-trusted state.
-    const preserved = await prisma.docFreshnessState.findUnique({
+    // B5.3 — the prior freshness row is CLEARED on rejection. Keeping it
+    // would leave the dashboard surfacing "stale" for a link the reviewer
+    // disowned. The audit log (MatchDecisionLog + DocUpdateProposal) is the
+    // historical record; DocFreshnessState reflects current trust only.
+    const cleared = await prisma.docFreshnessState.findUnique({
       where: { orgId_docSourceId: { orgId, docSourceId: docSource.id } },
     });
-    expect(preserved?.state).toBe("stale");
+    expect(cleared).toBeNull();
   });
 
   it("MatchDecisionLog grows by exactly one entry per system re-decide and is suppressed once a human confirms", async () => {

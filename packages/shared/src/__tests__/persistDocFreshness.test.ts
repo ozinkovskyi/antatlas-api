@@ -171,7 +171,11 @@ describe("persistDocFreshness — rejected/deferred matches are ignored", () => 
     expect(row).toBeNull();
   });
 
-  it("rejected after a prior fresh write — existing row is NOT overwritten", async () => {
+  // B5.3 — when a reviewer rejects/defers a match, any prior trusted
+  // freshness row is now misleading: the dashboard would keep showing a
+  // stale/drifting indicator for a link the human disowned. The trust gate
+  // must clear the existing row, not just skip writing a new one.
+  it("rejected after a prior fresh write — existing row is CLEARED (B5.3)", async () => {
     const matchId = await makeMatch("auto_linked");
 
     await persistDocFreshness(prisma, {
@@ -193,10 +197,80 @@ describe("persistDocFreshness — rejected/deferred matches are ignored", () => 
     });
     expect(result).toBeNull();
 
-    const stillFresh = await prisma.docFreshnessState.findUniqueOrThrow({
+    const cleared = await prisma.docFreshnessState.findUnique({
       where: { orgId_docSourceId: { orgId, docSourceId } },
     });
-    expect(stillFresh.state).toBe("fresh");
+    expect(cleared).toBeNull();
+  });
+
+  it("deferred after a prior drifting write — existing row is CLEARED (B5.3)", async () => {
+    const matchId = await makeMatch("auto_linked");
+
+    await persistDocFreshness(prisma, {
+      orgId, docSourceId, matchId,
+      matchStatus: "auto_linked",
+      lastDocUpdateAt: day(1),
+      lastRelevantRepoChangeAt: day(15),
+      lastRelevantSpecChangeAt: null,
+    });
+    const before = await prisma.docFreshnessState.findUniqueOrThrow({
+      where: { orgId_docSourceId: { orgId, docSourceId } },
+    });
+    expect(before.state).toBe("drifting");
+
+    await prisma.docCodeMatch.update({ where: { id: matchId }, data: { status: "deferred" } });
+
+    await persistDocFreshness(prisma, {
+      orgId, docSourceId, matchId,
+      matchStatus: "deferred",
+      lastDocUpdateAt: day(1),
+      lastRelevantRepoChangeAt: day(15),
+      lastRelevantSpecChangeAt: null,
+    });
+
+    const cleared = await prisma.docFreshnessState.findUnique({
+      where: { orgId_docSourceId: { orgId, docSourceId } },
+    });
+    expect(cleared).toBeNull();
+  });
+
+  it("needs_review keeps an 'unknown' row (NOT deleted) — distinguishes 'link exists, trust unknown' from 'reviewer disowned'", async () => {
+    // The shouldPersist=true / state='unknown' branch is intentional: we want
+    // the dashboard to surface "this doc has a candidate link awaiting review"
+    // distinctly from "no link at all". B5.3's delete must not regress this.
+    const matchId = await makeMatch("needs_review");
+
+    const row = await persistDocFreshness(prisma, {
+      orgId, docSourceId, matchId,
+      matchStatus: "needs_review",
+      lastDocUpdateAt: day(1),
+      lastRelevantRepoChangeAt: day(15),
+      lastRelevantSpecChangeAt: null,
+    });
+    expect(row?.state).toBe("unknown");
+
+    const persisted = await prisma.docFreshnessState.findUniqueOrThrow({
+      where: { orgId_docSourceId: { orgId, docSourceId } },
+    });
+    expect(persisted.state).toBe("unknown");
+  });
+
+  it("clear-on-rejected is idempotent when no prior row exists", async () => {
+    const matchId = await makeMatch("rejected");
+
+    const result = await persistDocFreshness(prisma, {
+      orgId, docSourceId, matchId,
+      matchStatus: "rejected",
+      lastDocUpdateAt: day(1),
+      lastRelevantRepoChangeAt: day(15),
+      lastRelevantSpecChangeAt: null,
+    });
+    expect(result).toBeNull();
+
+    const after = await prisma.docFreshnessState.findUnique({
+      where: { orgId_docSourceId: { orgId, docSourceId } },
+    });
+    expect(after).toBeNull();
   });
 });
 

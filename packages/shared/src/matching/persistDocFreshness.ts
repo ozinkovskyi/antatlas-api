@@ -18,7 +18,17 @@ export async function persistDocFreshness(
   const { orgId, docSourceId, matchId } = input;
   const computed = computeDocFreshness(input);
 
+  // B5.3: shouldPersist=false fires only for actively-untrusted statuses
+  // (rejected/deferred). A prior trusted compute may have written a
+  // drifting/stale row; without this delete it survives forever and the
+  // dashboard keeps surfacing drift for a match the reviewer disowned.
+  // For other untrusted-but-keepable cases (needs_review/unmapped) the
+  // helper returns shouldPersist=true with state="unknown" — those rows
+  // are kept on purpose so consumers can show "link exists, trust unknown".
   if (!computed.shouldPersist) {
+    await prisma.docFreshnessState.deleteMany({
+      where: { orgId, docSourceId },
+    });
     return null;
   }
 
