@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { PrismaClient } from "@prisma/client";
+import { PrismaClient, Prisma } from "@prisma/client";
 import { z } from "zod";
 import {
   approveMatch,
@@ -24,9 +24,12 @@ const editSchema = z.object({
   reason: z.string().min(1),
 });
 
+// "open" is a virtual status that aggregates needs_review + unmapped — the two
+// action-required buckets reviewers triage as one. The Review Queue UI now
+// presents them as a single "Open" tab; the underlying enum is unchanged.
 const listQuerySchema = z.object({
   status: z
-    .enum(["auto_linked", "confirmed", "needs_review", "rejected", "deferred", "unmapped"])
+    .enum(["auto_linked", "confirmed", "needs_review", "rejected", "deferred", "unmapped", "open"])
     .optional(),
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(50),
@@ -83,10 +86,13 @@ export async function matchesRoutes(fastify: FastifyInstance) {
       "/api/v1/matches",
       async (request, reply) => {
         const query = listQuerySchema.parse(request.query ?? {});
-        const status = query.status ?? "needs_review";
+        const status = query.status ?? "open";
         const skip = (query.page - 1) * query.pageSize;
 
-        const where = { orgId: request.org.id, status };
+        const where: Prisma.DocCodeMatchWhereInput =
+          status === "open"
+            ? { orgId: request.org.id, status: { in: ["needs_review", "unmapped"] } }
+            : { orgId: request.org.id, status };
         const [total, matches] = await Promise.all([
           prisma.docCodeMatch.count({ where }),
           prisma.docCodeMatch.findMany({

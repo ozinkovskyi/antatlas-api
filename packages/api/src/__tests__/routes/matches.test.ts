@@ -452,7 +452,7 @@ describe("GET /api/v1/matches (review queue)", () => {
     await app.close();
   });
 
-  it("defaults to status=needs_review and returns enriched list rows", async () => {
+  it("defaults to status=open (aggregated needs_review + unmapped) and returns enriched list rows", async () => {
     mockPrisma.docCodeMatch.count.mockResolvedValue(1);
     mockPrisma.docCodeMatch.findMany.mockResolvedValue([baseListMatch]);
 
@@ -461,7 +461,7 @@ describe("GET /api/v1/matches (review queue)", () => {
 
     expect(res.statusCode).toBe(200);
     expect(mockPrisma.docCodeMatch.count).toHaveBeenCalledWith({
-      where: { orgId: "org-1", status: "needs_review" },
+      where: { orgId: "org-1", status: { in: ["needs_review", "unmapped"] } },
     });
     const body = JSON.parse(res.body);
     expect(body.total).toBe(1);
@@ -491,8 +491,26 @@ describe("GET /api/v1/matches (review queue)", () => {
     await app.inject({ method: "GET", url: "/api/v1/matches" });
 
     expect(mockPrisma.docCodeMatch.findMany).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { orgId: "org-1", status: "needs_review" } }),
+      expect.objectContaining({
+        where: { orgId: "org-1", status: { in: ["needs_review", "unmapped"] } },
+      }),
     );
+    await app.close();
+  });
+
+  // Backwards-compat: NR-1 deep-links and bookmarks may still hit
+  // ?status=needs_review or ?status=unmapped. The route accepts them as the
+  // raw enum value (single-status query) so old URLs keep working.
+  it("accepts legacy single-status ?status=needs_review (no aggregation)", async () => {
+    mockPrisma.docCodeMatch.count.mockResolvedValue(0);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValue([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({ method: "GET", url: "/api/v1/matches?status=needs_review" });
+
+    expect(mockPrisma.docCodeMatch.count).toHaveBeenCalledWith({
+      where: { orgId: "org-1", status: "needs_review" },
+    });
     await app.close();
   });
 
