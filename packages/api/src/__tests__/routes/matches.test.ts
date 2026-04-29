@@ -527,6 +527,27 @@ describe("GET /api/v1/matches (review queue)", () => {
     await app.close();
   });
 
+  // H3: ?status=archive is the second virtual status — aggregates rejected +
+  // deferred into a single audit-history bucket. Mirrors the open-tab pattern.
+  it("aggregates rejected + deferred when status=archive", async () => {
+    mockPrisma.docCodeMatch.count.mockResolvedValue(0);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValue([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/matches?status=archive" });
+
+    expect(res.statusCode).toBe(200);
+    expect(mockPrisma.docCodeMatch.count).toHaveBeenCalledWith({
+      where: { orgId: "org-1", status: { in: ["rejected", "deferred"] } },
+    });
+    expect(mockPrisma.docCodeMatch.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { orgId: "org-1", status: { in: ["rejected", "deferred"] } },
+      }),
+    );
+    await app.close();
+  });
+
   it("400s when status is not a valid MatchStatus", async () => {
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({ method: "GET", url: "/api/v1/matches?status=bogus" });

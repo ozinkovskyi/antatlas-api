@@ -24,12 +24,23 @@ const editSchema = z.object({
   reason: z.string().min(1),
 });
 
-// "open" is a virtual status that aggregates needs_review + unmapped — the two
-// action-required buckets reviewers triage as one. The Review Queue UI now
-// presents them as a single "Open" tab; the underlying enum is unchanged.
+// Two virtual statuses sit alongside the real enum values:
+//   - "open"    aggregates needs_review + unmapped (action-required)
+//   - "archive" aggregates rejected + deferred (terminal audit history)
+// Both are UI conveniences — the underlying MatchStatus enum is unchanged, and
+// the legacy single-status values still work for deep links and bookmarks.
 const listQuerySchema = z.object({
   status: z
-    .enum(["auto_linked", "confirmed", "needs_review", "rejected", "deferred", "unmapped", "open"])
+    .enum([
+      "auto_linked",
+      "confirmed",
+      "needs_review",
+      "rejected",
+      "deferred",
+      "unmapped",
+      "open",
+      "archive",
+    ])
     .optional(),
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(50),
@@ -92,7 +103,9 @@ export async function matchesRoutes(fastify: FastifyInstance) {
         const where: Prisma.DocCodeMatchWhereInput =
           status === "open"
             ? { orgId: request.org.id, status: { in: ["needs_review", "unmapped"] } }
-            : { orgId: request.org.id, status };
+            : status === "archive"
+              ? { orgId: request.org.id, status: { in: ["rejected", "deferred"] } }
+              : { orgId: request.org.id, status };
         const [total, matches] = await Promise.all([
           prisma.docCodeMatch.count({ where }),
           prisma.docCodeMatch.findMany({
