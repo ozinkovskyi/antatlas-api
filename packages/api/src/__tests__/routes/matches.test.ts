@@ -578,6 +578,59 @@ describe("GET /api/v1/matches (review queue)", () => {
     await app.close();
   });
 
+  // Server-side text search: ?q=foo runs ILIKE across the same columns the
+  // table renders (doc title, repo name/fullName, spec title, service name).
+  // Pushdown ensures the search applies to all paginated rows, not just the
+  // 50 rows currently in the DOM.
+  it("applies q as a case-insensitive OR across doc/target columns and combines with status", async () => {
+    mockPrisma.docCodeMatch.count.mockResolvedValue(0);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValue([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({ method: "GET", url: "/api/v1/matches?q=payments" });
+
+    expect(mockPrisma.docCodeMatch.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          orgId: "org-1",
+          status: { in: ["needs_review", "unmapped"] },
+          OR: [
+            { docSource: { title: { contains: "payments", mode: "insensitive" } } },
+            { repo: { name: { contains: "payments", mode: "insensitive" } } },
+            { repo: { fullName: { contains: "payments", mode: "insensitive" } } },
+            { spec: { title: { contains: "payments", mode: "insensitive" } } },
+            { service: { name: { contains: "payments", mode: "insensitive" } } },
+          ],
+        },
+      }),
+    );
+    await app.close();
+  });
+
+  it("trims whitespace and ignores empty q", async () => {
+    mockPrisma.docCodeMatch.count.mockResolvedValue(0);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValue([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    // %20%20 → "  " trims to empty → schema treats as missing → no OR clause.
+    await app.inject({ method: "GET", url: "/api/v1/matches?q=%20%20" });
+
+    expect(mockPrisma.docCodeMatch.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { orgId: "org-1", status: { in: ["needs_review", "unmapped"] } },
+      }),
+    );
+    await app.close();
+  });
+
+  it("400s when q exceeds the 200-char cap", async () => {
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const long = "a".repeat(201);
+    const res = await app.inject({ method: "GET", url: `/api/v1/matches?q=${long}` });
+    expect(res.statusCode).toBe(400);
+    await app.close();
+  });
+
   it("paginates with skip/take and reports hasMore correctly", async () => {
     mockPrisma.docCodeMatch.count.mockResolvedValue(125);
     mockPrisma.docCodeMatch.findMany.mockResolvedValue(Array.from({ length: 50 }, (_, i) => ({

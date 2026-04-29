@@ -44,6 +44,11 @@ const listQuerySchema = z.object({
       "archive",
     ])
     .optional(),
+  // Free-text search pushed down to the DB so it works across paginated
+  // results. Matches doc title, repo name/fullName, spec title, service name.
+  // Trim + cap length so a runaway URL can't blow out a Postgres ILIKE.
+  // Whitespace-only is treated as no filter (handled in the route via truthiness).
+  q: z.string().trim().max(200).optional(),
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(50),
 });
@@ -95,14 +100,14 @@ export async function matchesRoutes(fastify: FastifyInstance) {
     // Default status=needs_review so the page can be opened with no params.
     // Returns enough per-row context (target, top signal, score) to render the
     // queue without N+1 calls to /evidence.
-    app.get<{ Querystring: { status?: string; page?: string; pageSize?: string } }>(
+    app.get<{ Querystring: { status?: string; q?: string; page?: string; pageSize?: string } }>(
       "/api/v1/matches",
       async (request, reply) => {
         const query = listQuerySchema.parse(request.query ?? {});
         const status = query.status ?? "open";
         const skip = (query.page - 1) * query.pageSize;
 
-        const where: Prisma.DocCodeMatchWhereInput =
+        const statusWhere: Prisma.DocCodeMatchWhereInput =
           status === "open"
             ? { orgId: request.org.id, status: { in: ["needs_review", "unmapped"] } }
             : status === "trusted"
@@ -110,6 +115,22 @@ export async function matchesRoutes(fastify: FastifyInstance) {
               : status === "archive"
                 ? { orgId: request.org.id, status: { in: ["rejected", "deferred"] } }
                 : { orgId: request.org.id, status };
+
+        // q is OR-ed across the same columns we render in the table so reviewers
+        // can search by what they see (doc title, target name). Case-insensitive
+        // ILIKE in Postgres.
+        const where: Prisma.DocCodeMatchWhereInput = query.q
+          ? {
+              ...statusWhere,
+              OR: [
+                { docSource: { title: { contains: query.q, mode: "insensitive" } } },
+                { repo: { name: { contains: query.q, mode: "insensitive" } } },
+                { repo: { fullName: { contains: query.q, mode: "insensitive" } } },
+                { spec: { title: { contains: query.q, mode: "insensitive" } } },
+                { service: { name: { contains: query.q, mode: "insensitive" } } },
+              ],
+            }
+          : statusWhere;
         const [total, matches] = await Promise.all([
           prisma.docCodeMatch.count({ where }),
           prisma.docCodeMatch.findMany({
