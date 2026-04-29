@@ -24,10 +24,11 @@ const editSchema = z.object({
   reason: z.string().min(1),
 });
 
-// Two virtual statuses sit alongside the real enum values:
+// Three virtual statuses sit alongside the real enum values:
 //   - "open"    aggregates needs_review + unmapped (action-required)
+//   - "trusted" aggregates auto_linked + confirmed (read-only audit)
 //   - "archive" aggregates rejected + deferred (terminal audit history)
-// Both are UI conveniences — the underlying MatchStatus enum is unchanged, and
+// All are UI conveniences — the underlying MatchStatus enum is unchanged, and
 // the legacy single-status values still work for deep links and bookmarks.
 const listQuerySchema = z.object({
   status: z
@@ -39,6 +40,7 @@ const listQuerySchema = z.object({
       "deferred",
       "unmapped",
       "open",
+      "trusted",
       "archive",
     ])
     .optional(),
@@ -103,9 +105,11 @@ export async function matchesRoutes(fastify: FastifyInstance) {
         const where: Prisma.DocCodeMatchWhereInput =
           status === "open"
             ? { orgId: request.org.id, status: { in: ["needs_review", "unmapped"] } }
-            : status === "archive"
-              ? { orgId: request.org.id, status: { in: ["rejected", "deferred"] } }
-              : { orgId: request.org.id, status };
+            : status === "trusted"
+              ? { orgId: request.org.id, status: { in: ["auto_linked", "confirmed"] } }
+              : status === "archive"
+                ? { orgId: request.org.id, status: { in: ["rejected", "deferred"] } }
+                : { orgId: request.org.id, status };
         const [total, matches] = await Promise.all([
           prisma.docCodeMatch.count({ where }),
           prisma.docCodeMatch.findMany({

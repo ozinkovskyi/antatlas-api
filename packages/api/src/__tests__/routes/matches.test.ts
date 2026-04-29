@@ -527,7 +527,29 @@ describe("GET /api/v1/matches (review queue)", () => {
     await app.close();
   });
 
-  // H3: ?status=archive is the second virtual status — aggregates rejected +
+  // H1: ?status=trusted aggregates auto_linked + confirmed (engine-trust +
+  // human-trust). Read-only audit; same FRESHNESS_ELIGIBLE_STATUSES set the
+  // freshness page filters by.
+  it("aggregates auto_linked + confirmed when status=trusted", async () => {
+    mockPrisma.docCodeMatch.count.mockResolvedValue(0);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValue([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/matches?status=trusted" });
+
+    expect(res.statusCode).toBe(200);
+    expect(mockPrisma.docCodeMatch.count).toHaveBeenCalledWith({
+      where: { orgId: "org-1", status: { in: ["auto_linked", "confirmed"] } },
+    });
+    expect(mockPrisma.docCodeMatch.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { orgId: "org-1", status: { in: ["auto_linked", "confirmed"] } },
+      }),
+    );
+    await app.close();
+  });
+
+  // H3: ?status=archive is the third virtual status — aggregates rejected +
   // deferred into a single audit-history bucket. Mirrors the open-tab pattern.
   it("aggregates rejected + deferred when status=archive", async () => {
     mockPrisma.docCodeMatch.count.mockResolvedValue(0);
