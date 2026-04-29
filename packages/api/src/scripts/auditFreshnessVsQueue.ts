@@ -13,32 +13,67 @@ async function main() {
   });
 
   for (const org of orgs) {
-    const [scoreCount, scoresByMatchStatus, drafts] = await Promise.all([
-      prisma.freshnessScore.count({ where: { orgId: org.id } }),
-      // For each FreshnessScore row, look up the page's docSource → match → status.
-      prisma.$queryRaw<Array<{ status: string | null; n: bigint }>>`
-        SELECT m.status::text as status, COUNT(*)::bigint as n
-        FROM "FreshnessScore" fs
-        JOIN "ConfluencePage" cp ON cp.id = fs."pageId"
-        LEFT JOIN "DocCodeMatch" m ON m."docSourceId" = cp."docSourceId" AND m."orgId" = ${org.id}
-        WHERE fs."orgId" = ${org.id}
-        GROUP BY m.status
-      `,
-      // Confluence pages in draft state.
-      prisma.confluencePage.count({
-        where: { space: { orgId: org.id }, status: "draft" },
-      }),
-    ]);
+    const scoreCount = await prisma.freshnessScore.count({
+      where: { orgId: org.id },
+    });
+
+    // Pull every FreshnessScore row joined to its page → docSource → match,
+    // then bucket by match.status (or "<no match>" / "<page has no docSource>").
+    const rows = await prisma.freshnessScore.findMany({
+      where: { orgId: org.id },
+      select: {
+        pageId: true,
+        page: {
+          select: {
+            docSourceId: true,
+            docSource: {
+              select: {
+                matches: {
+                  where: { orgId: org.id },
+                  select: { status: true },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const byStatus = new Map<string, number>();
+    for (const r of rows) {
+      let key: string;
+      if (!r.page?.docSourceId) key = "<page has no docSource>";
+      else {
+        const matches = r.page.docSource?.matches ?? [];
+        if (matches.length === 0) key = "<no DocCodeMatch>";
+        else key = matches[0].status;
+      }
+      byStatus.set(key, (byStatus.get(key) ?? 0) + 1);
+    }
+
+    const drafts = await prisma.confluencePage.count({
+      where: { space: { orgId: org.id }, status: "draft" },
+    });
+
+    const totalPages = await prisma.confluencePage.count({
+      where: { space: { orgId: org.id } },
+    });
+
+    const pagesWithoutDocSource = await prisma.confluencePage.count({
+      where: { space: { orgId: org.id }, docSourceId: null },
+    });
 
     console.log(`\n=== ${org.name} (${org.id}) ===`);
-    console.log(`  FreshnessScore rows total:  ${scoreCount}`);
+    console.log(`  Confluence pages total:     ${totalPages}`);
     console.log(`  Confluence pages in draft:  ${drafts}`);
+    console.log(`  Pages with NO docSource:    ${pagesWithoutDocSource}`);
+    console.log(`  FreshnessScore rows total:  ${scoreCount}`);
     console.log(`  FreshnessScore by underlying match status:`);
-    if (scoresByMatchStatus.length === 0) {
+    if (byStatus.size === 0) {
       console.log(`    (none)`);
     } else {
-      for (const row of scoresByMatchStatus) {
-        console.log(`    ${row.status ?? "<null match>"}: ${row.n}`);
+      for (const [status, n] of [...byStatus.entries()].sort()) {
+        console.log(`    ${status}: ${n}`);
       }
     }
   }

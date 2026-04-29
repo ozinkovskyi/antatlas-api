@@ -257,6 +257,44 @@ describe("GET /api/v1/freshness/pages", () => {
     await app.close();
   });
 
+  // Read-time trust gate: legacy FreshnessScore rows whose underlying match
+  // has been re-classified to needs_review/unmapped/rejected/deferred must
+  // never reach the Freshness page. computeFreshness deletes them on its own
+  // pass but does not re-run on match-status edits — so the route filter is
+  // the canonical guard. See auditFreshnessVsQueue.ts for the empirical case.
+  it("filters FreshnessScore rows to trusted matches only at read time", async () => {
+    mockPrisma.freshnessScore.findMany.mockResolvedValue([]);
+    mockPrisma.freshnessScore.count.mockResolvedValue(0);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({ method: "GET", url: "/api/v1/freshness/pages" });
+
+    const findManyCall = mockPrisma.freshnessScore.findMany.mock.calls[0]?.[0];
+    expect(findManyCall.where.page.docSource.matches.some.status.in).toEqual(
+      expect.arrayContaining(["auto_linked", "confirmed"]),
+    );
+    expect(findManyCall.where.page.docSource.matches.some.orgId).toBe("org-1");
+
+    const countCall = mockPrisma.freshnessScore.count.mock.calls[0]?.[0];
+    expect(countCall.where.page.docSource.matches.some.status.in).toEqual(
+      expect.arrayContaining(["auto_linked", "confirmed"]),
+    );
+    await app.close();
+  });
+
+  it("trust gate also applies to /summary so health score isn't diluted by stale rows", async () => {
+    mockPrisma.freshnessScore.groupBy.mockResolvedValue([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({ method: "GET", url: "/api/v1/freshness/summary" });
+
+    const groupByCall = mockPrisma.freshnessScore.groupBy.mock.calls[0]?.[0];
+    expect(groupByCall.where.page.docSource.matches.some.status.in).toEqual(
+      expect.arrayContaining(["auto_linked", "confirmed"]),
+    );
+    await app.close();
+  });
+
   it("T3 — matchId and matchStatus are null when the page has no DocCodeMatch yet", async () => {
     mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
     mockPrisma.freshnessScore.count.mockResolvedValue(1);

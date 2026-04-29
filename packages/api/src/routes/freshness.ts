@@ -1,7 +1,13 @@
 import type { FastifyInstance } from "fastify";
 import { PrismaClient, type MatchStatus } from "@prisma/client";
 import { z } from "zod";
-import { NotFoundError, JOBS, isFreshnessEligible, STUCK_SYNC_AFTER_MS } from "@antatlas/shared";
+import {
+  NotFoundError,
+  JOBS,
+  isFreshnessEligible,
+  FRESHNESS_ELIGIBLE_STATUSES,
+  STUCK_SYNC_AFTER_MS,
+} from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
 import { confluenceQueue } from "../services/queue.service.js";
 
@@ -26,7 +32,23 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
       const [grouped, unknownCount] = await Promise.all([
         prisma.freshnessScore.groupBy({
           by: ["score"],
-          where: { orgId: request.org.id },
+          // Trust gate at read time: only count rows whose underlying DocCodeMatch
+          // is trusted (auto_linked or confirmed). Stale FreshnessScore rows from
+          // before a status change can otherwise persist (computeFreshness only
+          // re-runs on sync, not on match-status edits) and inflate the summary.
+          where: {
+            orgId: request.org.id,
+            page: {
+              docSource: {
+                matches: {
+                  some: {
+                    orgId: request.org.id,
+                    status: { in: [...FRESHNESS_ELIGIBLE_STATUSES] },
+                  },
+                },
+              },
+            },
+          },
           _count: { id: true },
         }),
         prisma.docFreshnessState.count({
@@ -52,12 +74,25 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         const query = pagesQuerySchema.parse(request.query);
         const skip = (query.page - 1) * query.pageSize;
 
+        // Trust gate at read time: only return FreshnessScore rows whose
+        // underlying DocCodeMatch is trusted (auto_linked/confirmed).
+        // computeFreshness deletes untrusted rows on its own pass but does not
+        // re-run when a reviewer changes match status, so legacy rows can leak.
+        // Filtering here is the canonical guard — see auditFreshnessVsQueue.ts.
         const where = {
           orgId: request.org.id,
           ...(query.score ? { score: query.score } : {}),
-          ...(query.spaceKey
-            ? { page: { space: { key: query.spaceKey } } }
-            : {}),
+          page: {
+            ...(query.spaceKey ? { space: { key: query.spaceKey } } : {}),
+            docSource: {
+              matches: {
+                some: {
+                  orgId: request.org.id,
+                  status: { in: [...FRESHNESS_ELIGIBLE_STATUSES] },
+                },
+              },
+            },
+          },
         };
 
         const [items, total, confluenceConn] = await Promise.all([
