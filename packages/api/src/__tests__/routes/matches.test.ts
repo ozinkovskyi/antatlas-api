@@ -21,6 +21,7 @@ const sharedHelpers = vi.hoisted(() => ({
   rejectMatch: vi.fn(),
   deferMatch: vi.fn(),
   editMatch: vi.fn(),
+  reviveMatch: vi.fn(),
 }));
 
 vi.mock("@prisma/client", () => ({
@@ -35,6 +36,7 @@ vi.mock("@antatlas/shared", async () => {
     rejectMatch: sharedHelpers.rejectMatch,
     deferMatch: sharedHelpers.deferMatch,
     editMatch: sharedHelpers.editMatch,
+    reviveMatch: sharedHelpers.reviveMatch,
   };
 });
 
@@ -208,6 +210,7 @@ describe("POST /api/v1/matches/:id/{approve,reject,defer,edit}", () => {
     sharedHelpers.rejectMatch.mockResolvedValue({ ...baseMatch, status: "rejected" });
     sharedHelpers.deferMatch.mockResolvedValue({ ...baseMatch, status: "deferred" });
     sharedHelpers.editMatch.mockResolvedValue({ ...baseMatch, status: "confirmed", repoId: "repo-99" });
+    sharedHelpers.reviveMatch.mockResolvedValue({ ...baseMatch, status: "needs_review" });
   });
 
   it("approve calls approveMatch with the user/org/match ids", async () => {
@@ -270,6 +273,27 @@ describe("POST /api/v1/matches/:id/{approve,reject,defer,edit}", () => {
 
     expect(res.statusCode).toBe(200);
     expect(sharedHelpers.deferMatch).toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("revive calls reviveMatch with the user/org/match ids (RA-2 — Defer toast Undo)", async () => {
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/matches/match-1/revive",
+      payload: { reason: "undo defer" },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(sharedHelpers.reviveMatch).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        matchId: "match-1",
+        orgId: "org-1",
+        userId: MOCK_USER_ID,
+        reason: "undo defer",
+      }),
+    );
     await app.close();
   });
 

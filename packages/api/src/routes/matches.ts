@@ -6,6 +6,7 @@ import {
   rejectMatch,
   deferMatch,
   editMatch,
+  reviveMatch,
   NotFoundError,
   JOBS,
 } from "@antatlas/shared";
@@ -227,6 +228,24 @@ export async function matchesRoutes(fastify: FastifyInstance) {
       async (request, reply) => {
         const body = reasonSchema.parse(request.body ?? {});
         await deferMatch(prisma, {
+          matchId: request.params.id,
+          orgId: request.org.id,
+          userId: request.userId,
+          reason: body.reason,
+        });
+        const evidence = await loadEvidence(request.org.id, request.params.id);
+        return reply.send(evidence);
+      },
+    );
+
+    // POST /api/v1/matches/:id/revive — flip deferred → needs_review.
+    // Powers the Defer toast Undo on the frontend. Status-gated to deferred
+    // only; reviving anything else is a ConflictError.
+    app.post<{ Params: { id: string }; Body: { reason?: string } }>(
+      "/api/v1/matches/:id/revive",
+      async (request, reply) => {
+        const body = reasonSchema.parse(request.body ?? {});
+        await reviveMatch(prisma, {
           matchId: request.params.id,
           orgId: request.org.id,
           userId: request.userId,

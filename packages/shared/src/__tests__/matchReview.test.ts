@@ -5,6 +5,7 @@ import {
   rejectMatch,
   deferMatch,
   editMatch,
+  reviveMatch,
   isFreshnessEligible,
   freshnessEligibleStatusFilter,
   FRESHNESS_ELIGIBLE_STATUSES,
@@ -186,6 +187,68 @@ describe("deferMatch", () => {
     const log = await prisma.matchDecisionLog.findFirstOrThrow({ where: { matchId: m.id } });
     expect(log.decision).toBe("deferred");
     expect(log.newStatus).toBe("deferred");
+  });
+});
+
+describe("reviveMatch", () => {
+  it("transitions deferred → needs_review with human attribution", async () => {
+    const m = await makeMatch("needs_review");
+    await deferMatch(prisma, { matchId: m.id, orgId, userId: "user-3" });
+    const revived = await reviveMatch(prisma, { matchId: m.id, orgId, userId: "user-5" });
+    expect(revived.status).toBe("needs_review");
+    expect(revived.decidedBy).toBe("human");
+    expect(revived.decidedByUserId).toBe("user-5");
+  });
+
+  it("logs decision=revived with previousStatus=deferred", async () => {
+    const m = await makeMatch("needs_review");
+    await deferMatch(prisma, { matchId: m.id, orgId, userId: "user-3" });
+    await reviveMatch(prisma, { matchId: m.id, orgId, userId: "user-5", reason: "undo" });
+    const log = await prisma.matchDecisionLog.findFirstOrThrow({
+      where: { matchId: m.id, decision: "revived" },
+    });
+    expect(log.previousStatus).toBe("deferred");
+    expect(log.newStatus).toBe("needs_review");
+    expect(log.decidedBy).toBe("human");
+    expect(log.reason).toBe("undo");
+  });
+
+  it("rejects revive of a needs_review match", async () => {
+    const m = await makeMatch("needs_review");
+    await expect(
+      reviveMatch(prisma, { matchId: m.id, orgId, userId: "user-5" }),
+    ).rejects.toBeInstanceOf(ConflictError);
+  });
+
+  it("rejects revive of a confirmed match", async () => {
+    const m = await makeMatch("needs_review");
+    await approveMatch(prisma, { matchId: m.id, orgId, userId: "user-1" });
+    await expect(
+      reviveMatch(prisma, { matchId: m.id, orgId, userId: "user-5" }),
+    ).rejects.toBeInstanceOf(ConflictError);
+  });
+
+  it("rejects revive of a rejected match", async () => {
+    const m = await makeMatch("needs_review");
+    await rejectMatch(prisma, { matchId: m.id, orgId, userId: "user-2", reason: "no" });
+    await expect(
+      reviveMatch(prisma, { matchId: m.id, orgId, userId: "user-5" }),
+    ).rejects.toBeInstanceOf(ConflictError);
+  });
+
+  it("rejects revive of an auto_linked match", async () => {
+    const m = await makeMatch("auto_linked");
+    await expect(
+      reviveMatch(prisma, { matchId: m.id, orgId, userId: "user-5" }),
+    ).rejects.toBeInstanceOf(ConflictError);
+  });
+
+  it("enforces org isolation", async () => {
+    const m = await makeMatch("needs_review");
+    await deferMatch(prisma, { matchId: m.id, orgId, userId: "user-3" });
+    await expect(
+      reviveMatch(prisma, { matchId: m.id, orgId: otherOrgId, userId: "user-5" }),
+    ).rejects.toBeInstanceOf(NotFoundError);
   });
 });
 
