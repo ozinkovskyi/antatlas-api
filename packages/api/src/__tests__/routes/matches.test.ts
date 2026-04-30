@@ -22,6 +22,7 @@ const sharedHelpers = vi.hoisted(() => ({
   deferMatch: vi.fn(),
   editMatch: vi.fn(),
   reviveMatch: vi.fn(),
+  unconfirmMatch: vi.fn(),
 }));
 
 vi.mock("@prisma/client", () => ({
@@ -37,6 +38,7 @@ vi.mock("@antatlas/shared", async () => {
     deferMatch: sharedHelpers.deferMatch,
     editMatch: sharedHelpers.editMatch,
     reviveMatch: sharedHelpers.reviveMatch,
+    unconfirmMatch: sharedHelpers.unconfirmMatch,
   };
 });
 
@@ -211,6 +213,7 @@ describe("POST /api/v1/matches/:id/{approve,reject,defer,edit}", () => {
     sharedHelpers.deferMatch.mockResolvedValue({ ...baseMatch, status: "deferred" });
     sharedHelpers.editMatch.mockResolvedValue({ ...baseMatch, status: "confirmed", repoId: "repo-99" });
     sharedHelpers.reviveMatch.mockResolvedValue({ ...baseMatch, status: "needs_review" });
+    sharedHelpers.unconfirmMatch.mockResolvedValue({ ...baseMatch, status: "needs_review" });
   });
 
   it("approve calls approveMatch with the user/org/match ids", async () => {
@@ -281,7 +284,7 @@ describe("POST /api/v1/matches/:id/{approve,reject,defer,edit}", () => {
     const res = await app.inject({
       method: "POST",
       url: "/api/v1/matches/match-1/revive",
-      payload: { reason: "undo defer" },
+      payload: { reason: "undo" },
     });
 
     expect(res.statusCode).toBe(200);
@@ -291,9 +294,46 @@ describe("POST /api/v1/matches/:id/{approve,reject,defer,edit}", () => {
         matchId: "match-1",
         orgId: "org-1",
         userId: MOCK_USER_ID,
-        reason: "undo defer",
+        reason: "undo",
       }),
     );
+    await app.close();
+  });
+
+  // P2.2 — drawer-only "Re-open for review" affordance. confirmed is otherwise
+  // HUMAN_LOCKED; unconfirmMatch is the single deliberate path back to
+  // needs_review. Status gating lives in the shared helper (verified there);
+  // the route is a thin wrapper that forwards the user/org/match context.
+  it("unconfirm calls unconfirmMatch with the user/org/match ids", async () => {
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/matches/match-1/unconfirm",
+      payload: { reason: "re-open: target is wrong" },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(sharedHelpers.unconfirmMatch).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        matchId: "match-1",
+        orgId: "org-1",
+        userId: MOCK_USER_ID,
+        reason: "re-open: target is wrong",
+      }),
+    );
+    await app.close();
+  });
+
+  it("unconfirm forwards an empty body (reason is optional)", async () => {
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/matches/match-1/unconfirm",
+      payload: {},
+    });
+    expect(res.statusCode).toBe(200);
+    expect(sharedHelpers.unconfirmMatch).toHaveBeenCalled();
     await app.close();
   });
 
@@ -461,6 +501,7 @@ describe("GET /api/v1/matches (review queue)", () => {
     serviceId: null,
     service: null,
     signals: [{ type: "repo_url" }],
+    decisionLogs: [] as Array<{ reason: string | null }>,
     _count: { signals: 3 },
   };
 
@@ -476,7 +517,7 @@ describe("GET /api/v1/matches (review queue)", () => {
     await app.close();
   });
 
-  it("defaults to status=open (aggregated needs_review + unmapped) and returns enriched list rows", async () => {
+  it("defaults to status=open (aggregated needs_review + auto_linked + unmapped) and returns enriched list rows", async () => {
     mockPrisma.docCodeMatch.count.mockResolvedValue(1);
     mockPrisma.docCodeMatch.findMany.mockResolvedValue([baseListMatch]);
 
@@ -485,7 +526,7 @@ describe("GET /api/v1/matches (review queue)", () => {
 
     expect(res.statusCode).toBe(200);
     expect(mockPrisma.docCodeMatch.count).toHaveBeenCalledWith({
-      where: { orgId: "org-1", status: { in: ["needs_review", "unmapped"] } },
+      where: { orgId: "org-1", status: { in: ["needs_review", "auto_linked", "unmapped"] } },
     });
     const body = JSON.parse(res.body);
     expect(body.total).toBe(1);
@@ -516,7 +557,7 @@ describe("GET /api/v1/matches (review queue)", () => {
 
     expect(mockPrisma.docCodeMatch.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { orgId: "org-1", status: { in: ["needs_review", "unmapped"] } },
+        where: { orgId: "org-1", status: { in: ["needs_review", "auto_linked", "unmapped"] } },
       }),
     );
     await app.close();
@@ -551,10 +592,10 @@ describe("GET /api/v1/matches (review queue)", () => {
     await app.close();
   });
 
-  // H1: ?status=trusted aggregates auto_linked + confirmed (engine-trust +
-  // human-trust). Read-only audit; same FRESHNESS_ELIGIBLE_STATUSES set the
-  // freshness page filters by.
-  it("aggregates auto_linked + confirmed when status=trusted", async () => {
+  // H1: ?status=trusted is now confirmed-only — auto_linked moved to Open
+  // because the engine's guess still requires human ratification. Trusted is
+  // a read-only human-locked audit pile.
+  it("filters to confirmed only when status=trusted", async () => {
     mockPrisma.docCodeMatch.count.mockResolvedValue(0);
     mockPrisma.docCodeMatch.findMany.mockResolvedValue([]);
 
@@ -563,11 +604,11 @@ describe("GET /api/v1/matches (review queue)", () => {
 
     expect(res.statusCode).toBe(200);
     expect(mockPrisma.docCodeMatch.count).toHaveBeenCalledWith({
-      where: { orgId: "org-1", status: { in: ["auto_linked", "confirmed"] } },
+      where: { orgId: "org-1", status: "confirmed" },
     });
     expect(mockPrisma.docCodeMatch.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { orgId: "org-1", status: { in: ["auto_linked", "confirmed"] } },
+        where: { orgId: "org-1", status: "confirmed" },
       }),
     );
     await app.close();
@@ -617,7 +658,7 @@ describe("GET /api/v1/matches (review queue)", () => {
       expect.objectContaining({
         where: {
           orgId: "org-1",
-          status: { in: ["needs_review", "unmapped"] },
+          status: { in: ["needs_review", "auto_linked", "unmapped"] },
           OR: [
             { docSource: { title: { contains: "payments", mode: "insensitive" } } },
             { repo: { name: { contains: "payments", mode: "insensitive" } } },
@@ -641,7 +682,7 @@ describe("GET /api/v1/matches (review queue)", () => {
 
     expect(mockPrisma.docCodeMatch.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { orgId: "org-1", status: { in: ["needs_review", "unmapped"] } },
+        where: { orgId: "org-1", status: { in: ["needs_review", "auto_linked", "unmapped"] } },
       }),
     );
     await app.close();
@@ -702,6 +743,51 @@ describe("GET /api/v1/matches (review queue)", () => {
     expect(body.items[0].signalCount).toBe(0);
     await app.close();
   });
+
+  // P3 — Archive rows surface the most recent decision reason inline so the
+  // reviewer can scan "why was this rejected/deferred" without opening the
+  // drawer. The route always populates the field; FE conditions on tab.
+  it("includes lastDecisionReason from the most recent decision log", async () => {
+    mockPrisma.docCodeMatch.count.mockResolvedValue(1);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValue([
+      {
+        ...baseListMatch,
+        status: "rejected",
+        decisionLogs: [{ reason: "Duplicate of acme/api#42" }],
+      },
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/matches?status=archive" });
+
+    expect(res.statusCode).toBe(200);
+    expect(mockPrisma.docCodeMatch.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        include: expect.objectContaining({
+          decisionLogs: {
+            orderBy: { decidedAt: "desc" },
+            take: 1,
+            select: { reason: true },
+          },
+        }),
+      }),
+    );
+    const body = JSON.parse(res.body);
+    expect(body.items[0].lastDecisionReason).toBe("Duplicate of acme/api#42");
+    await app.close();
+  });
+
+  it("returns null lastDecisionReason when the match has no decision log yet", async () => {
+    mockPrisma.docCodeMatch.count.mockResolvedValue(1);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValue([baseListMatch]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/matches" });
+
+    const body = JSON.parse(res.body);
+    expect(body.items[0].lastDecisionReason).toBeNull();
+    await app.close();
+  });
 });
 
 // ── Queue reconciliation: /api/v1/matches/queue/summary ────────────────────
@@ -711,7 +797,10 @@ describe("GET /api/v1/matches (review queue)", () => {
 // unmapped; Freshness conflated both into "14" while Review Queue filtered
 // strictly to needs_review) is what motivated this contract.
 //
-// Invariant: actionRequired === buckets.needs_review + buckets.unmapped.
+// Invariant: tabs.open === buckets.needs_review + buckets.auto_linked +
+// buckets.unmapped. auto_linked joined the gate because the engine's high-
+// confidence guess still requires human ratification before it counts as
+// trusted; only `confirmed` (human-locked) is read-only audit.
 
 describe("GET /api/v1/matches/queue/summary (canonical bucket reconciliation)", () => {
   beforeEach(() => {
@@ -742,15 +831,21 @@ describe("GET /api/v1/matches/queue/summary (canonical bucket reconciliation)", 
     const res = await app.inject({ method: "GET", url: "/api/v1/matches/queue/summary" });
     expect(res.statusCode).toBe(200);
     expect(JSON.parse(res.body)).toEqual({
-      actionRequired: 0,
-      buckets: { needs_review: 0, unmapped: 0, rejected: 0, deferred: 0 },
-      trusted: { auto_linked: 0, confirmed: 0 },
+      buckets: {
+        needs_review: 0,
+        auto_linked: 0,
+        unmapped: 0,
+        confirmed: 0,
+        rejected: 0,
+        deferred: 0,
+      },
+      tabs: { open: 0, trusted: 0, archive: 0 },
     });
     await app.close();
   });
 
   // Pins the fix to the original incident.
-  it("collapses needs_review + unmapped into actionRequired (14-vs-0 regression net)", async () => {
+  it("collapses needs_review + auto_linked + unmapped into tabs.open (14-vs-0 regression net)", async () => {
     mockPrisma.docCodeMatch.groupBy.mockResolvedValue([
       { status: "needs_review", _count: { _all: 0 } },
       { status: "unmapped", _count: { _all: 14 } },
@@ -761,14 +856,25 @@ describe("GET /api/v1/matches/queue/summary (canonical bucket reconciliation)", 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({ method: "GET", url: "/api/v1/matches/queue/summary" });
     const body = JSON.parse(res.body);
-    expect(body.actionRequired).toBe(14);
-    expect(body.buckets).toEqual({ needs_review: 0, unmapped: 14, rejected: 0, deferred: 1 });
-    expect(body.trusted).toEqual({ auto_linked: 3, confirmed: 1 });
-    expect(body.actionRequired).toBe(body.buckets.needs_review + body.buckets.unmapped);
+    // 0 needs_review + 3 auto_linked + 14 unmapped = 17 awaiting human action.
+    expect(body.tabs.open).toBe(17);
+    expect(body.buckets).toEqual({
+      needs_review: 0,
+      auto_linked: 3,
+      unmapped: 14,
+      confirmed: 1,
+      rejected: 0,
+      deferred: 1,
+    });
+    expect(body.tabs.trusted).toBe(1);
+    expect(body.tabs.archive).toBe(1);
+    expect(body.tabs.open).toBe(
+      body.buckets.needs_review + body.buckets.auto_linked + body.buckets.unmapped,
+    );
     await app.close();
   });
 
-  it("surfaces auto_linked + confirmed as trusted (read-only audit tabs, NOT in actionRequired)", async () => {
+  it("surfaces only confirmed as tabs.trusted (read-only audit; auto_linked counts toward tabs.open)", async () => {
     mockPrisma.docCodeMatch.groupBy.mockResolvedValue([
       { status: "auto_linked", _count: { _all: 99 } },
       { status: "confirmed", _count: { _all: 7 } },
@@ -777,13 +883,21 @@ describe("GET /api/v1/matches/queue/summary (canonical bucket reconciliation)", 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({ method: "GET", url: "/api/v1/matches/queue/summary" });
     const body = JSON.parse(res.body);
-    expect(body.actionRequired).toBe(2);
-    expect(body.buckets).toEqual({ needs_review: 2, unmapped: 0, rejected: 0, deferred: 0 });
-    expect(body.trusted).toEqual({ auto_linked: 99, confirmed: 7 });
-    // Trusted counts must NOT pollute actionRequired or the queue-visible buckets.
-    expect(body.actionRequired).toBe(body.buckets.needs_review + body.buckets.unmapped);
-    expect(Object.keys(body.buckets)).not.toContain("auto_linked");
-    expect(Object.keys(body.buckets)).not.toContain("confirmed");
+    // 2 needs_review + 99 auto_linked = 101 awaiting human action.
+    expect(body.tabs.open).toBe(101);
+    expect(body.buckets).toEqual({
+      needs_review: 2,
+      auto_linked: 99,
+      unmapped: 0,
+      confirmed: 7,
+      rejected: 0,
+      deferred: 0,
+    });
+    expect(body.tabs.trusted).toBe(7);
+    // Trusted (confirmed only) must NOT pollute tabs.open.
+    expect(body.tabs.open).toBe(
+      body.buckets.needs_review + body.buckets.auto_linked + body.buckets.unmapped,
+    );
     await app.close();
   });
 });

@@ -6,6 +6,7 @@ import {
   deferMatch,
   editMatch,
   reviveMatch,
+  unconfirmMatch,
   isFreshnessEligible,
   freshnessEligibleStatusFilter,
   FRESHNESS_ELIGIBLE_STATUSES,
@@ -228,12 +229,28 @@ describe("reviveMatch", () => {
     ).rejects.toBeInstanceOf(ConflictError);
   });
 
-  it("rejects revive of a rejected match", async () => {
+  // Restore from Archive: rejected joined deferred as a restorable status so
+  // reviewers can pull a "I changed my mind" row back into the queue without
+  // having to rebuild it from scratch. Previously rejected was a one-way trip.
+  it("transitions rejected → needs_review with previousStatus=rejected on the audit log", async () => {
     const m = await makeMatch("needs_review");
     await rejectMatch(prisma, { matchId: m.id, orgId, userId: "user-2", reason: "no" });
-    await expect(
-      reviveMatch(prisma, { matchId: m.id, orgId, userId: "user-5" }),
-    ).rejects.toBeInstanceOf(ConflictError);
+    const revived = await reviveMatch(prisma, {
+      matchId: m.id,
+      orgId,
+      userId: "user-5",
+      reason: "restored — was wrong to reject",
+    });
+    expect(revived.status).toBe("needs_review");
+    expect(revived.decidedBy).toBe("human");
+    expect(revived.decidedByUserId).toBe("user-5");
+
+    const log = await prisma.matchDecisionLog.findFirstOrThrow({
+      where: { matchId: m.id, decision: "revived" },
+    });
+    expect(log.previousStatus).toBe("rejected");
+    expect(log.newStatus).toBe("needs_review");
+    expect(log.reason).toBe("restored — was wrong to reject");
   });
 
   it("rejects revive of an auto_linked match", async () => {
@@ -249,6 +266,150 @@ describe("reviveMatch", () => {
     await expect(
       reviveMatch(prisma, { matchId: m.id, orgId: otherOrgId, userId: "user-5" }),
     ).rejects.toBeInstanceOf(NotFoundError);
+  });
+});
+
+// Drawer-only "Re-open for review" path: confirmed → needs_review. confirmed
+// is otherwise HUMAN_LOCKED, so this is the single deliberate way to revoke an
+// approval. Audit log records previousStatus=confirmed (versus deferred /
+// rejected for an archive Restore) so the two revive paths are distinguishable.
+describe("unconfirmMatch", () => {
+  it("transitions confirmed → needs_review with human attribution", async () => {
+    const m = await makeMatch("needs_review");
+    await approveMatch(prisma, { matchId: m.id, orgId, userId: "user-1" });
+    const reopened = await unconfirmMatch(prisma, {
+      matchId: m.id,
+      orgId,
+      userId: "user-7",
+      reason: "discovered the doc actually covers a different service",
+    });
+    expect(reopened.status).toBe("needs_review");
+    expect(reopened.decidedBy).toBe("human");
+    expect(reopened.decidedByUserId).toBe("user-7");
+  });
+
+  it("logs decision=revived with previousStatus=confirmed (disambiguates from archive restore)", async () => {
+    const m = await makeMatch("needs_review");
+    await approveMatch(prisma, { matchId: m.id, orgId, userId: "user-1" });
+    await unconfirmMatch(prisma, {
+      matchId: m.id,
+      orgId,
+      userId: "user-7",
+      reason: "wrong target",
+    });
+    const log = await prisma.matchDecisionLog.findFirstOrThrow({
+      where: { matchId: m.id, decision: "revived", previousStatus: "confirmed" },
+    });
+    expect(log.newStatus).toBe("needs_review");
+    expect(log.decidedBy).toBe("human");
+    expect(log.reason).toBe("wrong target");
+  });
+
+  it("rejects unconfirm of a needs_review match", async () => {
+    const m = await makeMatch("needs_review");
+    await expect(
+      unconfirmMatch(prisma, { matchId: m.id, orgId, userId: "user-7" }),
+    ).rejects.toBeInstanceOf(ConflictError);
+  });
+
+  it("rejects unconfirm of an auto_linked match", async () => {
+    const m = await makeMatch("auto_linked");
+    await expect(
+      unconfirmMatch(prisma, { matchId: m.id, orgId, userId: "user-7" }),
+    ).rejects.toBeInstanceOf(ConflictError);
+  });
+
+  it("rejects unconfirm of a rejected match", async () => {
+    const m = await makeMatch("needs_review");
+    await rejectMatch(prisma, { matchId: m.id, orgId, userId: "u", reason: "no" });
+    await expect(
+      unconfirmMatch(prisma, { matchId: m.id, orgId, userId: "user-7" }),
+    ).rejects.toBeInstanceOf(ConflictError);
+  });
+
+  it("rejects unconfirm of a deferred match", async () => {
+    const m = await makeMatch("needs_review");
+    await deferMatch(prisma, { matchId: m.id, orgId, userId: "u" });
+    await expect(
+      unconfirmMatch(prisma, { matchId: m.id, orgId, userId: "user-7" }),
+    ).rejects.toBeInstanceOf(ConflictError);
+  });
+
+  it("enforces org isolation", async () => {
+    const m = await makeMatch("needs_review");
+    await approveMatch(prisma, { matchId: m.id, orgId, userId: "user-1" });
+    await expect(
+      unconfirmMatch(prisma, { matchId: m.id, orgId: otherOrgId, userId: "intruder" }),
+    ).rejects.toBeInstanceOf(NotFoundError);
+  });
+});
+
+// Unmapped is the engine's "no target found" verdict. Before this policy widening
+// the only path forward was forcing a retarget via editMatch — reviewers couldn't
+// dismiss an unmapped row as out-of-scope without first inventing a fake target.
+// The product flow now treats unmapped as fully reviewable: Reject (out of scope),
+// Defer (revisit later), or Edit (assign a target). REVIEWABLE_STATUSES gates all
+// three; this group is the regression net.
+describe("unmapped is reviewable (P2 — policy widen)", () => {
+  it("rejectMatch transitions unmapped → rejected and records previousStatus=unmapped", async () => {
+    const m = await makeMatch("unmapped");
+    const updated = await rejectMatch(prisma, {
+      matchId: m.id,
+      orgId,
+      userId: "user-um",
+      reason: "doc is out of scope",
+    });
+    expect(updated.status).toBe("rejected");
+    expect(updated.decidedBy).toBe("human");
+    const log = await prisma.matchDecisionLog.findFirstOrThrow({ where: { matchId: m.id } });
+    expect(log.previousStatus).toBe("unmapped");
+    expect(log.newStatus).toBe("rejected");
+    expect(log.decision).toBe("rejected");
+  });
+
+  it("deferMatch transitions unmapped → deferred", async () => {
+    const m = await makeMatch("unmapped");
+    const updated = await deferMatch(prisma, {
+      matchId: m.id,
+      orgId,
+      userId: "user-um",
+      reason: "revisit after Q3",
+    });
+    expect(updated.status).toBe("deferred");
+    expect(updated.decidedBy).toBe("human");
+    const log = await prisma.matchDecisionLog.findFirstOrThrow({ where: { matchId: m.id } });
+    expect(log.previousStatus).toBe("unmapped");
+    expect(log.newStatus).toBe("deferred");
+  });
+
+  it("editMatch retargets an unmapped match and switches to confirmed", async () => {
+    const m = await makeMatch("unmapped", { repoId: null });
+    const updated = await editMatch(prisma, {
+      matchId: m.id,
+      orgId,
+      userId: "user-um",
+      repoId: altRepoId,
+      reason: "Found the right repo manually",
+    });
+    expect(updated.status).toBe("confirmed");
+    expect(updated.repoId).toBe(altRepoId);
+  });
+
+  it("rejectMatch on unmapped dismisses any open proposal", async () => {
+    const m = await makeMatch("unmapped");
+    const p = await prisma.docUpdateProposal.create({
+      data: {
+        orgId,
+        matchId: m.id,
+        docSourceId: m.docSourceId,
+        triggeringState: "drifting",
+        status: "open",
+      },
+    });
+    await rejectMatch(prisma, { matchId: m.id, orgId, userId: "u", reason: "out of scope" });
+    const after = await prisma.docUpdateProposal.findUniqueOrThrow({ where: { id: p.id } });
+    expect(after.status).toBe("dismissed");
+    expect(after.dismissedReason).toBe("match_rejected");
   });
 });
 
@@ -296,17 +457,32 @@ describe("editMatch", () => {
     expect(log.newStatus).toBe("confirmed");
   });
 
-  it("rejects edit of an already-confirmed match", async () => {
+  // P2.2 — Edit is allowed on confirmed so a reviewer who confirmed the wrong
+  // target can fix it without round-tripping through Re-open. Status stays
+  // confirmed; only the target ids and the audit log change.
+  it("retargets a confirmed match and keeps it confirmed", async () => {
     const m = await makeMatch("needs_review");
     await approveMatch(prisma, { matchId: m.id, orgId, userId: "user-4" });
-    await expect(
-      editMatch(prisma, { matchId: m.id, orgId, userId: "user-4", repoId: altRepoId, reason: "x" }),
-    ).rejects.toBeInstanceOf(ConflictError);
+    const updated = await editMatch(prisma, {
+      matchId: m.id,
+      orgId,
+      userId: "user-4",
+      repoId: altRepoId,
+      reason: "wrong target",
+    });
+    expect(updated.status).toBe("confirmed");
+    expect(updated.repoId).toBe(altRepoId);
+    const log = await prisma.matchDecisionLog.findFirst({
+      where: { matchId: m.id, decision: "edited" },
+      orderBy: { decidedAt: "desc" },
+    });
+    expect(log?.previousStatus).toBe("confirmed");
+    expect(log?.newStatus).toBe("confirmed");
   });
 
   // B3.5 — editMatch accepts auto_linked so reviewers can correct a
   // high-confidence-but-wrong match without the reject-then-relink dance.
-  // Human-terminal statuses (confirmed/rejected/deferred) remain locked.
+  // Confirmed is now editable too (P2.2). rejected/deferred remain locked.
   describe("editable-status policy (B3.5)", () => {
     it("accepts an edit on an auto_linked match and switches to confirmed", async () => {
       const m = await makeMatch("auto_linked", { repoId });

@@ -7,6 +7,7 @@ import {
   deferMatch,
   editMatch,
   reviveMatch,
+  unconfirmMatch,
   NotFoundError,
   JOBS,
 } from "@antatlas/shared";
@@ -26,9 +27,11 @@ const editSchema = z.object({
 });
 
 // Three virtual statuses sit alongside the real enum values:
-//   - "open"    aggregates needs_review + unmapped (action-required)
-//   - "trusted" aggregates auto_linked + confirmed (read-only audit)
-//   - "archive" aggregates rejected + deferred (terminal audit history)
+//   - "open"    aggregates needs_review + auto_linked + unmapped (action-required)
+//   - "trusted" is confirmed only (read-only audit; human-locked)
+//   - "archive" aggregates rejected + deferred (terminal but restorable)
+// auto_linked moved into "open" because the engine's high-confidence guess
+// still needs a human to confirm/reject before it counts as truly trusted.
 // All are UI conveniences — the underlying MatchStatus enum is unchanged, and
 // the legacy single-status values still work for deep links and bookmarks.
 const listQuerySchema = z.object({
@@ -79,20 +82,26 @@ export async function matchesRoutes(fastify: FastifyInstance) {
       const confirmed = byStatus["confirmed"] ?? 0;
 
       return reply.send({
-        // What the Freshness page should equal.
-        actionRequired: needs_review + unmapped,
+        // Raw per-status counts. Used by sub-chips and the FE optimistic
+        // patcher when it predicts a row transition.
         buckets: {
           needs_review,
+          auto_linked,
           unmapped,
+          confirmed,
           rejected,
           deferred,
         },
-        // Trusted statuses surfaced as read-only tabs in Review Queue so
-        // reviewers can verify what the engine auto-linked. Kept separate
-        // from `buckets` so they don't pollute the action-required total.
-        trusted: {
-          auto_linked,
-          confirmed,
+        // Pre-aggregated virtual-tab totals. The FE reads these directly so
+        // every tab counter has the same shape (no per-tab indirection, no
+        // FE math). `open` is also the value the Freshness "needs review"
+        // badge should equal — auto_linked joined the gate because reviewers
+        // are expected to confirm the engine's guess before it counts as
+        // trusted.
+        tabs: {
+          open: needs_review + auto_linked + unmapped,
+          trusted: confirmed,
+          archive: rejected + deferred,
         },
       });
     });
@@ -110,9 +119,9 @@ export async function matchesRoutes(fastify: FastifyInstance) {
 
         const statusWhere: Prisma.DocCodeMatchWhereInput =
           status === "open"
-            ? { orgId: request.org.id, status: { in: ["needs_review", "unmapped"] } }
+            ? { orgId: request.org.id, status: { in: ["needs_review", "auto_linked", "unmapped"] } }
             : status === "trusted"
-              ? { orgId: request.org.id, status: { in: ["auto_linked", "confirmed"] } }
+              ? { orgId: request.org.id, status: "confirmed" }
               : status === "archive"
                 ? { orgId: request.org.id, status: { in: ["rejected", "deferred"] } }
                 : { orgId: request.org.id, status };
@@ -151,6 +160,15 @@ export async function matchesRoutes(fastify: FastifyInstance) {
                 take: 1,
                 select: { type: true },
               },
+              // Most recent decision log row — Archive rows use this to preview
+              // the reject/defer reason inline so reviewers don't have to open
+              // the drawer just to see "duplicate of X". Null on rows that have
+              // never been touched (e.g. a freshly inserted needs_review).
+              decisionLogs: {
+                orderBy: { decidedAt: "desc" },
+                take: 1,
+                select: { reason: true },
+              },
               _count: { select: { signals: true } },
             },
           }),
@@ -172,6 +190,7 @@ export async function matchesRoutes(fastify: FastifyInstance) {
             target: resolveTarget(m),
             signalCount: m._count.signals,
             topSignalType: m.signals[0]?.type ?? null,
+            lastDecisionReason: m.decisionLogs[0]?.reason ?? null,
           })),
           total,
           page: query.page,
@@ -238,14 +257,36 @@ export async function matchesRoutes(fastify: FastifyInstance) {
       },
     );
 
-    // POST /api/v1/matches/:id/revive — flip deferred → needs_review.
-    // Powers the Defer toast Undo on the frontend. Status-gated to deferred
-    // only; reviving anything else is a ConflictError.
+    // POST /api/v1/matches/:id/revive — flip deferred|rejected → needs_review.
+    // Powers the Defer toast Undo *and* the Archive tab Restore button.
+    // Status-gated to deferred or rejected; reviving anything else is a
+    // ConflictError. See RESTORABLE_STATUSES in matchReview.ts.
     app.post<{ Params: { id: string }; Body: { reason?: string } }>(
       "/api/v1/matches/:id/revive",
       async (request, reply) => {
         const body = reasonSchema.parse(request.body ?? {});
         await reviveMatch(prisma, {
+          matchId: request.params.id,
+          orgId: request.org.id,
+          userId: request.userId,
+          reason: body.reason,
+        });
+        const evidence = await loadEvidence(request.org.id, request.params.id);
+        return reply.send(evidence);
+      },
+    );
+
+    // POST /api/v1/matches/:id/unconfirm — flip confirmed → needs_review.
+    // Drawer-only "Re-open for review" affordance — there's no row button.
+    // Status-gated to confirmed; unconfirming anything else is a ConflictError.
+    // Audit log records the transition with previousStatus=confirmed so an
+    // unconfirm is distinguishable from an archive restore (revive) that also
+    // ends at needs_review.
+    app.post<{ Params: { id: string }; Body: { reason?: string } }>(
+      "/api/v1/matches/:id/unconfirm",
+      async (request, reply) => {
+        const body = reasonSchema.parse(request.body ?? {});
+        await unconfirmMatch(prisma, {
           matchId: request.params.id,
           orgId: request.org.id,
           userId: request.userId,
