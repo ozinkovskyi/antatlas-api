@@ -420,7 +420,6 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
           docLastUpdatedAt: freshnessRow.docLastUpdatedAt?.toISOString() ?? null,
           codeLastChangedAt: freshnessRow.codeLastChangedAt?.toISOString() ?? null,
           changeSummary: freshnessRow.changeSummary,
-          relatedCommits: freshnessRow.relatedCommits,
           computedAt: freshnessRow.computedAt.toISOString(),
           // P1.4d — per-decision evidence: which RepoChangeEvent / SpecChangeSignal
           // rows backed the freshness state. The UI renders a "this is stale because"

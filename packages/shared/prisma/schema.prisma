@@ -323,7 +323,10 @@ model FreshnessScore {
   staleDays         Int
   codeLastChangedAt DateTime?
   docLastUpdatedAt  DateTime?
-  relatedCommits    Json?
+  // P3.B.3 — relatedCommits dropped 2026-05-02. Live source of truth is
+  // DocFreshnessState.evidenceEventIds + .evidenceSignalIds, which point
+  // at deterministic RepoChangeEvent / SpecChangeSignal rows instead of
+  // embedding commit metadata into the freshness snapshot.
   changeSummary     String?
   computedAt        DateTime  @default(now())
 

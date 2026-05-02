@@ -101,11 +101,13 @@ export interface GitHubCommitDetail {
 }
 
 // P1.2b — GitHub push webhook payload (subset we consume).
-// We deliberately do NOT type or use commit.message body; only sha + author
-// metadata + the three path lists feed our event log.
+// We type `message` only because P2.8 needs the HEADLINE for parseCommitKind
+// at the route boundary; the route reads it, parses the kind, and discards
+// the rest before constructing the BullMQ payload.
 export interface GitHubPushCommit {
   id: string;                     // commit SHA
   timestamp: string;              // ISO 8601
+  message?: string;               // P2.8 — headline read for kind parse, then dropped
   author: {
     name?: string;
     email?: string;

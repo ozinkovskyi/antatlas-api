@@ -297,15 +297,11 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
         staleDays,
         codeLastChangedAt,
         docLastUpdatedAt,
-        // P1.4f — `relatedCommits` is deprecated on FreshnessScore.
-        // The richer source of truth is now DocFreshnessState.evidenceEventIds,
-        // which references RepoChangeEvent rows (full sha + author + path).
-        // The local `relatedCommits` array is still computed because it feeds
-        // the Claude change-summary prompt below and the DocUpdateProposal
-        // snapshot column (different table, different cleanup ticket).
-        // The FreshnessScore.relatedCommits column will be dropped in a
-        // follow-up migration once the read paths recompute from evidence.
-        relatedCommits: undefined,
+        // P3.B.3 — relatedCommits column dropped. Evidence is now sourced
+        // from DocFreshnessState.evidenceEventIds / .evidenceSignalIds.
+        // The local `relatedCommits` array is still computed below for the
+        // Claude change-summary prompt and the DocUpdateProposal snapshot
+        // (separate table, different cleanup decision).
         changeSummary,
       },
     });

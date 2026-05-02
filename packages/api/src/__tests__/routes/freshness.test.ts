@@ -339,7 +339,6 @@ describe("GET /api/v1/freshness/pages/:id", () => {
       docLastUpdatedAt: new Date("2024-05-30T00:00:00Z"),
       codeLastChangedAt: new Date("2024-06-01T00:00:00Z"),
       changeSummary: null,
-      relatedCommits: [],
       page: {
         title: "API Docs",
         confluencePageId: "cf-2",
@@ -368,7 +367,6 @@ describe("GET /api/v1/freshness/pages/:id", () => {
       docLastUpdatedAt: new Date("2024-04-01T00:00:00Z"),
       codeLastChangedAt: new Date("2024-05-30T00:00:00Z"),
       changeSummary: null,
-      relatedCommits: [],
       page: {
         title: "Stale Page",
         confluencePageId: "cf-3",
@@ -405,7 +403,6 @@ describe("GET /api/v1/freshness/pages/:id", () => {
       docLastUpdatedAt: new Date("2026-04-01T00:00:00Z"),
       codeLastChangedAt: new Date("2026-04-08T00:00:00Z"),
       changeSummary: null,
-      relatedCommits: [],
       page: {
         title: "Orders API",
         confluencePageId: "cf-orders",
@@ -492,7 +489,6 @@ describe("GET /api/v1/freshness/pages/:id", () => {
       docLastUpdatedAt: new Date(),
       codeLastChangedAt: null,
       changeSummary: null,
-      relatedCommits: [],
       page: {
         title: "Doc",
         confluencePageId: "cf-1",
