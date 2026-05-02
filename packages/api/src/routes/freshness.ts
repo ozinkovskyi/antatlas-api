@@ -350,9 +350,61 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
                   docSourceId: freshnessRow.page.docSourceId,
                 },
               },
-              select: { state: true, reason: true },
+              select: {
+                state: true,
+                reason: true,
+                evidenceEventIds: true,
+                evidenceSignalIds: true,
+              },
             })
           : null;
+
+        // P1.4d — resolve evidence pointer arrays into readable rows. Cap each
+        // list at 20 to keep the payload bounded; the UI can paginate or link
+        // out to a dedicated audit view if a doc has more.
+        const EVIDENCE_CAP = 20;
+        const eventIds = (dfs?.evidenceEventIds ?? []).slice(0, EVIDENCE_CAP);
+        const signalIds = (dfs?.evidenceSignalIds ?? []).slice(0, EVIDENCE_CAP);
+
+        const [evidenceEvents, evidenceSignals] = await Promise.all([
+          eventIds.length > 0
+            ? prisma.repoChangeEvent.findMany({
+                where: { id: { in: eventIds }, orgId: request.org.id },
+                select: {
+                  id: true,
+                  commitSha: true,
+                  ref: true,
+                  authorLogin: true,
+                  authoredAt: true,
+                  prNumber: true,
+                  source: true,
+                  repo: { select: { fullName: true } },
+                },
+                orderBy: { authoredAt: "desc" },
+              })
+            : Promise.resolve([]),
+          signalIds.length > 0
+            ? prisma.specChangeSignal.findMany({
+                where: { id: { in: signalIds }, orgId: request.org.id },
+                select: {
+                  id: true,
+                  changeType: true,
+                  pointer: true,
+                  eventId: true,
+                  event: {
+                    select: {
+                      commitSha: true,
+                      authoredAt: true,
+                      authorLogin: true,
+                      prNumber: true,
+                      repo: { select: { fullName: true } },
+                    },
+                  },
+                },
+                orderBy: { createdAt: "desc" },
+              })
+            : Promise.resolve([]),
+        ]);
 
         return reply.send({
           id: freshnessRow.id,
@@ -370,6 +422,36 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
           changeSummary: freshnessRow.changeSummary,
           relatedCommits: freshnessRow.relatedCommits,
           computedAt: freshnessRow.computedAt.toISOString(),
+          // P1.4d — per-decision evidence: which RepoChangeEvent / SpecChangeSignal
+          // rows backed the freshness state. The UI renders a "this is stale because"
+          // bullet list from these.
+          evidence: {
+            events: evidenceEvents.map((e) => ({
+              id: e.id,
+              commitSha: e.commitSha,
+              ref: e.ref,
+              authorLogin: e.authorLogin,
+              authoredAt: e.authoredAt.toISOString(),
+              prNumber: e.prNumber,
+              source: e.source,
+              repoFullName: e.repo.fullName,
+            })),
+            signals: evidenceSignals.map((s) => ({
+              id: s.id,
+              changeType: s.changeType,
+              pointer: s.pointer,
+              eventId: s.eventId,
+              commitSha: s.event.commitSha,
+              authoredAt: s.event.authoredAt.toISOString(),
+              authorLogin: s.event.authorLogin,
+              prNumber: s.event.prNumber,
+              repoFullName: s.event.repo.fullName,
+            })),
+            truncated: {
+              events: (dfs?.evidenceEventIds?.length ?? 0) > EVIDENCE_CAP,
+              signals: (dfs?.evidenceSignalIds?.length ?? 0) > EVIDENCE_CAP,
+            },
+          },
         });
       },
     );

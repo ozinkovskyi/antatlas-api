@@ -17,6 +17,9 @@ const mockPrisma = vi.hoisted(() => ({
   champion: { create: vi.fn(), delete: vi.fn(), findMany: vi.fn() },
   gitHubConnection: { findFirst: vi.fn(), upsert: vi.fn() },
   confluenceConnection: { findFirst: vi.fn(), findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
+  // P1.4d — evidence-resolution reads on the freshness detail endpoint.
+  repoChangeEvent: { findMany: vi.fn().mockResolvedValue([]) },
+  specChangeSignal: { findMany: vi.fn().mockResolvedValue([]) },
 }));
 
 vi.mock("@prisma/client", () => ({
@@ -389,6 +392,132 @@ describe("GET /api/v1/freshness/pages/:id", () => {
         where: { orgId_docSourceId: { orgId: "org-1", docSourceId: "ds-3" } },
       })
     );
+    await app.close();
+  });
+
+  it("P1.4d — surfaces evidence (events + signals) joined to readable rows", async () => {
+    mockPrisma.freshnessScore.findFirst.mockResolvedValue({
+      id: "fs-evidence",
+      pageId: "page-1",
+      score: "stale",
+      staleDays: 10,
+      computedAt: new Date("2026-04-12T00:00:00Z"),
+      docLastUpdatedAt: new Date("2026-04-01T00:00:00Z"),
+      codeLastChangedAt: new Date("2026-04-08T00:00:00Z"),
+      changeSummary: null,
+      relatedCommits: [],
+      page: {
+        title: "Orders API",
+        confluencePageId: "cf-orders",
+        docSourceId: "ds-orders",
+        space: { key: "API", name: "API Reference" },
+      },
+    });
+    mockPrisma.docFreshnessState.findUnique.mockResolvedValue({
+      state: "stale",
+      reason: "endpoint_removed",
+      evidenceEventIds: ["evt-1", "evt-2"],
+      evidenceSignalIds: ["sig-1"],
+    });
+    mockPrisma.repoChangeEvent.findMany.mockResolvedValue([
+      {
+        id: "evt-1",
+        commitSha: "a1b2c3d",
+        ref: "refs/heads/main",
+        authorLogin: "alice",
+        authoredAt: new Date("2026-04-08T00:00:00Z"),
+        prNumber: 842,
+        source: "pr_merge",
+        repo: { fullName: "acme/api-service" },
+      },
+      {
+        id: "evt-2",
+        commitSha: "e4f5g6h",
+        ref: "refs/heads/main",
+        authorLogin: "bob",
+        authoredAt: new Date("2026-04-09T00:00:00Z"),
+        prNumber: null,
+        source: "push",
+        repo: { fullName: "acme/api-service" },
+      },
+    ]);
+    mockPrisma.specChangeSignal.findMany.mockResolvedValue([
+      {
+        id: "sig-1",
+        changeType: "endpoint_removed",
+        pointer: "POST /orders",
+        eventId: "evt-1",
+        event: {
+          commitSha: "a1b2c3d",
+          authoredAt: new Date("2026-04-08T00:00:00Z"),
+          authorLogin: "alice",
+          prNumber: 842,
+          repo: { fullName: "acme/api-service" },
+        },
+      },
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/freshness/pages/page-1" });
+
+    const body = JSON.parse(res.body);
+    expect(body.evidence).toBeDefined();
+    expect(body.evidence.events).toHaveLength(2);
+    expect(body.evidence.events[0]).toMatchObject({
+      id: "evt-1",
+      commitSha: "a1b2c3d",
+      authorLogin: "alice",
+      prNumber: 842,
+      source: "pr_merge",
+      repoFullName: "acme/api-service",
+    });
+    expect(body.evidence.signals).toHaveLength(1);
+    expect(body.evidence.signals[0]).toMatchObject({
+      id: "sig-1",
+      changeType: "endpoint_removed",
+      pointer: "POST /orders",
+      commitSha: "a1b2c3d",
+    });
+    expect(body.evidence.truncated).toEqual({ events: false, signals: false });
+    await app.close();
+  });
+
+  it("P1.4d — empty evidence arrays render cleanly when no event/signal IDs", async () => {
+    mockPrisma.freshnessScore.findFirst.mockResolvedValue({
+      id: "fs-empty",
+      pageId: "page-1",
+      score: "fresh",
+      staleDays: 0,
+      computedAt: new Date(),
+      docLastUpdatedAt: new Date(),
+      codeLastChangedAt: null,
+      changeSummary: null,
+      relatedCommits: [],
+      page: {
+        title: "Doc",
+        confluencePageId: "cf-1",
+        docSourceId: "ds-1",
+        space: { key: "ENG", name: "Engineering" },
+      },
+    });
+    mockPrisma.docFreshnessState.findUnique.mockResolvedValue({
+      state: "fresh",
+      reason: "no relevant changes",
+      evidenceEventIds: [],
+      evidenceSignalIds: [],
+    });
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/freshness/pages/page-1" });
+
+    const body = JSON.parse(res.body);
+    expect(body.evidence).toEqual({
+      events: [],
+      signals: [],
+      truncated: { events: false, signals: false },
+    });
+    expect(mockPrisma.repoChangeEvent.findMany).not.toHaveBeenCalled();
+    expect(mockPrisma.specChangeSignal.findMany).not.toHaveBeenCalled();
     await app.close();
   });
 });
