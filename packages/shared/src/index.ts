@@ -8,6 +8,7 @@ export * from "./errors.js";
 export * from "./utils/crypto.js";
 export * from "./utils/dates.js";
 export * from "./utils/matchSignals.js";
+export * from "./utils/classifyPath.js";
 
 // Matching
 export * from "./matching/match_decision_engine.js";
@@ -18,6 +19,7 @@ export * from "./matching/docFreshness.js";
 export * from "./matching/persistDocFreshness.js";
 export * from "./matching/persistMatchDecision.js";
 export * from "./matching/docUpdateProposal.js";
+export * from "./matching/decideFreshnessFromEvents.js";
 
 // Sync
 export * from "./sync/reapStuckSyncs.js";

@@ -78,7 +78,7 @@ describe("maybeCreateProposal — drift detection", () => {
     expect(result.created?.triggeringState).toBe("stale");
   });
 
-  it("does not create when newState is fresh (no drift)", async () => {
+  it("auto-closes (P1.4b) when newState is fresh — no proposals to close, count=0", async () => {
     const result = await maybeCreateProposal(prisma, {
       orgId,
       matchId,
@@ -86,7 +86,8 @@ describe("maybeCreateProposal — drift detection", () => {
       previousState: "drifting",
       newState: "fresh",
     });
-    expect(result.reason).toBe("no_drift");
+    expect(result.reason).toBe("auto_closed");
+    expect(result.autoClosedCount).toBe(0);
     expect(result.created).toBeNull();
   });
 
@@ -261,27 +262,39 @@ describe("maybeCreateProposal — drift detection", () => {
     expect(p2.reason).toBe("created");
     expect(p2.created?.triggeringState).toBe("stale");
 
-    const freshNoOp = await maybeCreateProposal(prisma, {
+    // P1.4b — fresh transition auto-closes the open proposal (was "no_drift" pre-P1.4b).
+    const freshAutoClose = await maybeCreateProposal(prisma, {
       orgId, matchId, docSourceId,
       previousState: "stale", newState: "fresh",
     });
-    expect(freshNoOp.reason).toBe("no_drift");
+    expect(freshAutoClose.reason).toBe("auto_closed");
+    expect(freshAutoClose.autoClosedCount).toBe(1);
 
+    // After auto-close p2 is dismissed; a fresh drift opens a new proposal
+    // (latest closed was at "stale", new state is "drifting" → no_transition
+    //  guard does NOT match, so we open a new "drifting" proposal).
     const reDrift = await maybeCreateProposal(prisma, {
       orgId, matchId, docSourceId,
       previousState: "fresh", newState: "drifting",
     });
-    expect(reDrift.reason).toBe("already_open");
-    expect(reDrift.existing?.id).toBe(p2.created?.id);
+    expect(reDrift.reason).toBe("created");
+    expect(reDrift.created?.triggeringState).toBe("drifting");
 
     const all = await prisma.docUpdateProposal.findMany({
       where: { matchId },
       orderBy: { createdAt: "asc" },
     });
-    expect(all).toHaveLength(2);
+    // P1.4b lifecycle:
+    //   1. drifting proposal → dismissed by reviewer
+    //   2. stale proposal → opened, then auto-closed on fresh transition
+    //   3. drifting proposal → newly opened on re-drift
+    expect(all).toHaveLength(3);
     expect(all[0]!.status).toBe("dismissed");
-    expect(all[1]!.status).toBe("open");
+    expect(all[0]!.triggeringState).toBe("drifting");
+    expect(all[1]!.status).toBe("dismissed");
     expect(all[1]!.triggeringState).toBe("stale");
+    expect(all[2]!.status).toBe("open");
+    expect(all[2]!.triggeringState).toBe("drifting");
   });
 
   it("dismissed at drifting + brief fresh dip + drifts again → no_transition (don't re-surface what was already dismissed at this level)", async () => {

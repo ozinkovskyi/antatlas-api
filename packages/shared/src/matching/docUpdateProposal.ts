@@ -38,9 +38,23 @@ export interface MaybeCreateProposalInput {
 
 export interface MaybeCreateProposalResult {
   created: DocUpdateProposal | null;
-  reason: "no_drift" | "no_transition" | "already_open" | "created" | "untrusted";
+  reason:
+    | "no_drift"
+    | "no_transition"
+    | "already_open"
+    | "created"
+    | "untrusted"
+    | "auto_closed";
   existing?: DocUpdateProposal;
+  /** Count of open proposals auto-closed by a fresh-state transition (P1.4b). */
+  autoClosedCount?: number;
 }
+
+// P1.4b — sentinel `dismissedReason` written when a proposal is auto-closed
+// by computeFreshness because the doc returned to fresh. Distinguishes from
+// human-driven dismissals so future UI can render "resolved by upstream
+// activity" vs. "dismissed by reviewer".
+export const AUTO_CLOSE_REASON = "auto: doc returned to fresh state";
 
 /**
  * Create a DocUpdateProposal when a *trusted* match drifts. Rules:
@@ -75,6 +89,19 @@ export async function maybeCreateProposal(
   });
   if (!match || !isFreshnessEligible(match.status)) {
     return { created: null, reason: "untrusted" };
+  }
+
+  // P1.4b — when the doc returns to fresh, auto-close any open proposals
+  // for this match. Reviewers shouldn't see a stale "this drifted" surface
+  // after upstream activity has resolved the drift; we mark the rows
+  // dismissed with a sentinel reason so future UI can distinguish auto-
+  // close from human dismissal.
+  if (newState === "fresh") {
+    const updated = await prisma.docUpdateProposal.updateMany({
+      where: { matchId: input.matchId, status: "open" },
+      data: { status: "dismissed", dismissedReason: AUTO_CLOSE_REASON },
+    });
+    return { created: null, reason: "auto_closed", autoClosedCount: updated.count };
   }
 
   if (!isDriftState(newState)) {

@@ -26,6 +26,9 @@ export const JOBS = {
   LINK_DOCS_TO_CODE: "link-docs-to-code",
   COMPUTE_FRESHNESS: "compute-freshness",
   PROCESS_PR_WEBHOOK: "process-pr-webhook",
+  PROCESS_PUSH_EVENT: "process-push-event",
+  CLASSIFY_CHANGE: "classify-change",
+  EXTRACT_SPEC_DIFF: "extract-spec-diff",
   BUILD_ARCHITECTURE: "build-architecture",
   SEND_SLACK_ALERT: "send-slack-alert",
   NIGHTLY_FULL_SYNC: "nightly-full-sync",
@@ -45,3 +48,44 @@ export type QueueName = (typeof QUEUES)[keyof typeof QUEUES];
 export type JobName = (typeof JOBS)[keyof typeof JOBS];
 export type SyncStatus = (typeof SYNC_STATUS)[keyof typeof SYNC_STATUS];
 export type FreshnessScore = "fresh" | "drifting" | "stale" | "dead";
+
+// P1.2c — category weights drive freshness Filter 2 (relevance).
+// See memory project_freshness_decision_logic.md §3 / §9.
+// Any change to these values must update the freshness-decision-logic memory
+// and re-run the worked-example regression suite (P1.4c).
+export const CATEGORY_WEIGHTS = {
+  api: 1.0,
+  schema: 0.9,
+  doc: 0.6,
+  other: 0.5,
+  config: 0.4,
+  infra: 0.3,
+  test: 0.1,
+} as const;
+
+// Events with category weight ≥ this threshold contribute to freshness drift.
+// Below it (e.g. test-only commits at 0.1), the event is recorded but ignored.
+export const RELEVANCE_THRESHOLD = 0.4;
+
+// P1.3a — set of SpecChangeType values that demote freshness directly to
+// stale (Filter 3 of the freshness algorithm). Anything outside this set is
+// non-breaking and contributes only to drifting via the temporal filter.
+// Reference: memory project_freshness_decision_logic.md §4.
+//
+// Stored as an array of string literals so the shared package doesn't have
+// to import @prisma/client value-side (only type-side); consumers can either
+// `import type { SpecChangeType } from "@prisma/client"` and check by string,
+// or treat the constant as a `Set<string>`.
+export const BREAKING_SPEC_CHANGES = [
+  "endpoint_removed",
+  "param_required_added",
+  "response_shape_changed",
+  "auth_requirement_changed",
+  "schema_field_type_changed",
+] as const;
+
+export type BreakingSpecChange = (typeof BREAKING_SPEC_CHANGES)[number];
+
+export function isBreakingSpecChange(changeType: string): boolean {
+  return (BREAKING_SPEC_CHANGES as readonly string[]).includes(changeType);
+}

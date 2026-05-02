@@ -32,6 +32,53 @@ export interface ProcessPRWebhookPayload {
   }>;
 }
 
+// P1.2b — push-webhook payload after the API trims it to the minimum
+// the worker needs. NO content, NO diff, NO full commit message body —
+// only metadata + path lists, which feed RepoChangeEvent + (in P1.2c)
+// ChangedFileSignal classification.
+export interface PushCommit {
+  sha: string;
+  parentSha: string | null;
+  authorLogin: string | null;
+  authoredAt: string;            // ISO 8601 from GitHub
+  addedPaths: string[];
+  removedPaths: string[];
+  modifiedPaths: string[];
+}
+
+export interface ProcessPushEventPayload {
+  orgId: string;
+  repoId: string;
+  ref: string;                   // e.g. "refs/heads/main"
+  beforeSha: string | null;      // null on branch creation
+  afterSha: string;              // head commit sha
+  commits: PushCommit[];
+}
+
+// P1.2c — classifyChange consumes a flat list of (path, kind) for one
+// RepoChangeEvent and writes one ChangedFileSignal per path. Pure I/O-free
+// classification; no GitHub API calls.
+export type ChangePathKind = "added" | "removed" | "modified" | "renamed";
+
+export interface ClassifyChangePayload {
+  orgId: string;
+  eventId: string;
+  paths: Array<{ path: string; changeKind: ChangePathKind }>;
+}
+
+// P1.3a — extractSpecDiff (P1.3b) consumes this to fetch a spec at two
+// commits, diff them, and persist normalized SpecChangeSignal rows.
+// `specPath` is repo-relative (e.g. "openapi.yaml"). The job runs through
+// withEphemeralFetch — raw spec content lives only inside the job frame.
+export interface ExtractSpecDiffPayload {
+  orgId: string;
+  repoId: string;
+  eventId: string;
+  specPath: string;
+  beforeSha: string | null;     // null = first time we see this spec; treat as all-additions
+  afterSha: string;
+}
+
 export interface LinkDocsToCodePayload {
   orgId: string;
   pageIds?: string[];

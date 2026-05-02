@@ -119,7 +119,9 @@ describe("pilot end-to-end — ingest → link → freshness → proposal → re
     });
     expect(freshState?.state).toBe("fresh");
 
-    // No drift → no proposal.
+    // No drift → no proposal opened. P1.4b: a fresh-state call now also
+    // auto-closes any open proposals; with none to close it returns
+    // auto_closed/0 instead of the legacy "no_drift".
     const noDrift = await maybeCreateProposal(prisma, {
       orgId,
       matchId: match.id,
@@ -127,7 +129,9 @@ describe("pilot end-to-end — ingest → link → freshness → proposal → re
       previousState: null,
       newState: "fresh",
     });
-    expect(noDrift.reason).toBe("no_drift");
+    expect(noDrift.reason).toBe("auto_closed");
+    expect(noDrift.autoClosedCount).toBe(0);
+    expect(noDrift.created).toBeNull();
 
     // ── 3b. Code moves 5 days ahead → drifting ───────────────────────
     const driftingState = await persistDocFreshness(prisma, {
