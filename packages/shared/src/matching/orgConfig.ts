@@ -22,6 +22,13 @@ export interface FreshnessConfig {
   relevanceThreshold: number;
   driftingMaxDays: number;
   noLLMMode: boolean;
+  // P2.7 — retention TTLs in days. `null` for retainMatchDecisionLogDays
+  // means "indefinite" (compliance default); positive integers cap the
+  // age in days.
+  retainRepoChangeEventDays: number;
+  retainTrailEventDays: number;
+  retainSourceFetchAuditDays: number;
+  retainMatchDecisionLogDays: number | null;
 }
 
 export const DEFAULT_FRESHNESS_CONFIG: FreshnessConfig = {
@@ -29,6 +36,10 @@ export const DEFAULT_FRESHNESS_CONFIG: FreshnessConfig = {
   relevanceThreshold: RELEVANCE_THRESHOLD,
   driftingMaxDays: FRESHNESS.DRIFTING_MAX_DAYS,
   noLLMMode: false,
+  retainRepoChangeEventDays: 365,
+  retainTrailEventDays: 365,
+  retainSourceFetchAuditDays: 90,
+  retainMatchDecisionLogDays: null,    // indefinite by default
 };
 
 // Shape of the OrganizationSettings row a caller passes in. Keep this
@@ -38,6 +49,10 @@ export interface OrgSettingsLike {
   relevanceThreshold?: number | null;
   driftingMaxDays?: number | null;
   noLLMMode?: boolean | null;
+  retainRepoChangeEventDays?: number | null;
+  retainTrailEventDays?: number | null;
+  retainSourceFetchAuditDays?: number | null;
+  retainMatchDecisionLogDays?: number | null;
 }
 
 /** Merge a settings row with defaults. NULL/undefined fields fall through. */
@@ -54,7 +69,31 @@ export function resolveFreshnessConfig(settings: OrgSettingsLike | null | undefi
         ? settings.driftingMaxDays
         : DEFAULT_FRESHNESS_CONFIG.driftingMaxDays,
     noLLMMode: settings.noLLMMode === true,
+    retainRepoChangeEventDays: positiveIntOrDefault(
+      settings.retainRepoChangeEventDays,
+      DEFAULT_FRESHNESS_CONFIG.retainRepoChangeEventDays,
+    ),
+    retainTrailEventDays: positiveIntOrDefault(
+      settings.retainTrailEventDays,
+      DEFAULT_FRESHNESS_CONFIG.retainTrailEventDays,
+    ),
+    retainSourceFetchAuditDays: positiveIntOrDefault(
+      settings.retainSourceFetchAuditDays,
+      DEFAULT_FRESHNESS_CONFIG.retainSourceFetchAuditDays,
+    ),
+    // MatchDecisionLog default is "indefinite" (null). Only positive ints
+    // override it; everything else (null, undefined, 0, negative) keeps null.
+    retainMatchDecisionLogDays:
+      typeof settings.retainMatchDecisionLogDays === "number" &&
+      Number.isInteger(settings.retainMatchDecisionLogDays) &&
+      settings.retainMatchDecisionLogDays > 0
+        ? settings.retainMatchDecisionLogDays
+        : DEFAULT_FRESHNESS_CONFIG.retainMatchDecisionLogDays,
   };
+}
+
+function positiveIntOrDefault(v: unknown, def: number): number {
+  return typeof v === "number" && Number.isInteger(v) && v > 0 ? v : def;
 }
 
 function mergeCategoryWeights(override: unknown): Record<string, number> {

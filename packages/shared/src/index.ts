@@ -26,6 +26,7 @@ export * from "./matching/orgConfig.js";
 
 // Sync
 export * from "./sync/reapStuckSyncs.js";
+export * from "./sync/reapRetention.js";
 
 // Types
 export type * from "./types/api.js";

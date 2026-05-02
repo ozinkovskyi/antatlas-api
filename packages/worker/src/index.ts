@@ -24,6 +24,7 @@ import { processConfluencePageEvent } from "./jobs/processConfluencePageEvent.js
 import { classifyChange } from "./jobs/classifyChange.js";
 import { extractSpecDiff } from "./jobs/extractSpecDiff.js";
 import { extractDocInRepoDiff } from "./jobs/extractDocInRepoDiff.js";
+import { processReapRetention } from "./jobs/reapRetentionJob.js";
 import { process as processArchitectureBuild } from "./jobs/buildArchitecture.js";
 import { process as processSlackAlert } from "./jobs/sendSlackAlert.js";
 import { process as processDocGeneration } from "./jobs/generateDocs.js";
@@ -84,6 +85,11 @@ new Worker(
     }
     if (job.name === JOBS.EXTRACT_DOC_IN_REPO_DIFF) {
       return runWithOrgLock("github-doc-diff", job, () => extractDocInRepoDiff(job as Job<never>));
+    }
+    if (job.name === JOBS.REAP_RETENTION) {
+      // P2.7 — retention reaper: cross-org, no per-org lock (sweeps all
+      // orgs internally). Runs nightly at 03:00 UTC via the scheduler.
+      return processReapRetention(job);
     }
   },
   { connection, concurrency: 1 },

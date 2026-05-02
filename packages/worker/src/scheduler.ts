@@ -14,5 +14,17 @@ export async function setupScheduler(connection: { host: string; port: number })
     },
   );
 
-  console.log("Nightly sync scheduler registered (0 2 * * *)");
+  // P2.7 — nightly retention sweep at 3 AM UTC. One-hour offset from the
+  // sync gives the sync a clear window before the reaper opens delete
+  // transactions on tables it might still be writing to.
+  await syncQueue.upsertJobScheduler(
+    "nightly-retention-reap",
+    { pattern: "0 3 * * *" },
+    {
+      name: JOBS.REAP_RETENTION,
+      data: {},
+    },
+  );
+
+  console.log("Schedulers registered: nightly-sync (0 2 * * *), nightly-retention-reap (0 3 * * *)");
 }

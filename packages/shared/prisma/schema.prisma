@@ -75,6 +75,15 @@ model OrganizationSettings {
   // deterministic-only paths. The matcher still works (deterministic
   // signals are unchanged); doc-generation refuses the request.
   noLLMMode       Boolean @default(false)
+  // P2.7 — per-org retention TTLs in days. NULL on any field falls back
+  // to the shared default (RepoChangeEvent=365, TrailEvent=365,
+  // SourceFetchAudit=90, MatchDecisionLog=indefinite — represented as
+  // null with a special sentinel "0 = keep forever" enforced by the
+  // reaper). Reaper runs nightly and deletes rows older than the limit.
+  retainRepoChangeEventDays  Int?
+  retainTrailEventDays       Int?
+  retainSourceFetchAuditDays Int?
+  retainMatchDecisionLogDays Int?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

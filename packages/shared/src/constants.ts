@@ -35,6 +35,7 @@ export const JOBS = {
   SEND_SLACK_ALERT: "send-slack-alert",
   NIGHTLY_FULL_SYNC: "nightly-full-sync",
   GENERATE_DOCS: "generate-docs",
+  REAP_RETENTION: "reap-retention",
 } as const;
 
 // Sync job statuses
