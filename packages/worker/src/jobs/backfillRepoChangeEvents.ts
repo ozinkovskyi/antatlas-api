@@ -62,9 +62,16 @@ export interface BackfillResult {
   walked: number;
 }
 
+export interface BackfillOptions {
+  /** Called periodically with completion fraction in [0, 1]. Throttled
+   *  internally so a 50-commit walk doesn't trigger 50 DB writes. */
+  onProgress?: (fraction: number) => Promise<void>;
+}
+
 export async function backfillRepoChangeEvents(
   token: string,
   repo: RepoSlim,
+  options: BackfillOptions = {},
 ): Promise<BackfillResult> {
   const [owner] = repo.fullName.split("/");
   if (!owner) {
@@ -104,71 +111,97 @@ export async function backfillRepoChangeEvents(
   let alreadyPresent = 0;
   let classifyEnqueued = 0;
 
-  for (const commit of commits) {
-    const authoredRaw = commit.commit.author?.date;
-    if (!authoredRaw) continue;
-    const authoredAt = new Date(authoredRaw);
-    if (Number.isNaN(authoredAt.getTime())) continue;
+  // Throttle progress callbacks: only fire when the fraction has advanced
+  // by at least PROGRESS_STEP (or on first/last commit). 50 commits * 5%
+  // step → ~10 callbacks per backfill instead of 50 DB writes.
+  const PROGRESS_STEP = 0.05;
+  let lastReported = 0;
+  async function reportProgress(idx: number) {
+    if (!options.onProgress || commits.length === 0) return;
+    const fraction = (idx + 1) / commits.length;
+    if (idx === commits.length - 1 || fraction - lastReported >= PROGRESS_STEP) {
+      lastReported = fraction;
+      try {
+        await options.onProgress(fraction);
+      } catch {
+        // progress is best-effort — never let it fail backfill
+      }
+    }
+  }
 
-    // Detect whether this commit is already in the event log; we want to
-    // skip the per-commit detail fetch if so, to save GitHub API budget.
-    const existing = await prisma.repoChangeEvent.findUnique({
-      where: {
-        orgId_repoId_commitSha: {
+  for (let i = 0; i < commits.length; i++) {
+    const commit = commits[i]!;
+    try {
+      const authoredRaw = commit.commit.author?.date;
+      if (!authoredRaw) continue;
+      const authoredAt = new Date(authoredRaw);
+      if (Number.isNaN(authoredAt.getTime())) continue;
+
+      // Detect whether this commit is already in the event log; we want to
+      // skip the per-commit detail fetch if so, to save GitHub API budget.
+      const existing = await prisma.repoChangeEvent.findUnique({
+        where: {
+          orgId_repoId_commitSha: {
+            orgId: repo.orgId,
+            repoId: repo.id,
+            commitSha: commit.sha,
+          },
+        },
+        select: { id: true },
+      });
+      if (existing) {
+        alreadyPresent++;
+        continue;
+      }
+
+      let detail;
+      try {
+        detail = await getCommitDetail(token, owner, repo.name, commit.sha);
+      } catch (err) {
+        logger.warn(
+          { err: err instanceof Error ? err.message : String(err), sha: commit.sha },
+          "getCommitDetail failed — skipping commit",
+        );
+        continue;
+      }
+
+      const event = await prisma.repoChangeEvent.create({
+        data: {
           orgId: repo.orgId,
           repoId: repo.id,
           commitSha: commit.sha,
+          ref: `refs/heads/${repo.defaultBranch}`,
+          parentSha: commit.parents[0]?.sha ?? null,
+          authorLogin: commit.author?.login ?? null,
+          authoredAt,
+          source: "backfill",
+          prNumber: null,
         },
-      },
-      select: { id: true },
-    });
-    if (existing) {
-      alreadyPresent++;
-      continue;
-    }
+        select: { id: true },
+      });
+      inserted++;
 
-    let detail;
-    try {
-      detail = await getCommitDetail(token, owner, repo.name, commit.sha);
-    } catch (err) {
-      logger.warn(
-        { err: err instanceof Error ? err.message : String(err), sha: commit.sha },
-        "getCommitDetail failed — skipping commit",
-      );
-      continue;
-    }
+      const paths: Array<{ path: string; changeKind: ChangePathKind }> = [];
+      for (const f of detail.files ?? []) {
+        const kind = statusToChangeKind(f.status);
+        if (!kind) continue;
+        paths.push({ path: f.filename, changeKind: kind });
+      }
 
-    const event = await prisma.repoChangeEvent.create({
-      data: {
-        orgId: repo.orgId,
-        repoId: repo.id,
-        commitSha: commit.sha,
-        ref: `refs/heads/${repo.defaultBranch}`,
-        parentSha: commit.parents[0]?.sha ?? null,
-        authorLogin: commit.author?.login ?? null,
-        authoredAt,
-        source: "backfill",
-        prNumber: null,
-      },
-      select: { id: true },
-    });
-    inserted++;
-
-    const paths: Array<{ path: string; changeKind: ChangePathKind }> = [];
-    for (const f of detail.files ?? []) {
-      const kind = statusToChangeKind(f.status);
-      if (!kind) continue;
-      paths.push({ path: f.filename, changeKind: kind });
-    }
-
-    if (paths.length > 0) {
-      const classifyPayload: ClassifyChangePayload = {
-        orgId: repo.orgId,
-        eventId: event.id,
-        paths,
-      };
-      await webhookQueue.add(JOBS.CLASSIFY_CHANGE, classifyPayload);
-      classifyEnqueued++;
+      if (paths.length > 0) {
+        const classifyPayload: ClassifyChangePayload = {
+          orgId: repo.orgId,
+          eventId: event.id,
+          paths,
+        };
+        await webhookQueue.add(JOBS.CLASSIFY_CHANGE, classifyPayload);
+        classifyEnqueued++;
+      }
+    } finally {
+      // Tick progress for every iteration, including skipped/error ones —
+      // the user-facing spinner should reflect commits walked, not commits
+      // successfully inserted.
+      await reportProgress(i);
     }
   }
 

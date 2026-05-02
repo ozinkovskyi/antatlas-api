@@ -81,6 +81,22 @@ async function doIngestion(job: Job<IngestReposPayload>) {
   logger.info({ orgId, repoCount: repos.length }, "Fetched repo list");
   await updateSyncJob(syncJobId, { progress: 10 });
 
+  // Per-repo progress carving: each repo gets an equal slice of the 10..80%
+  // band, sub-divided into stages so the dashboard spinner ticks during
+  // long phases (file commits, specs, backfill) instead of jumping 10→80
+  // at the end. Sub-stage fractions sum to 1.0:
+  //   tree+files upsert: 0.20   (cheap, lots of small DB writes)
+  //   per-file commits : 0.40   (up to 500 GitHub calls per repo)
+  //   specs            : 0.05   (rare, capped)
+  //   backfill         : 0.30   (up to 50 GitHub calls per repo)
+  //   final            : 0.05
+  const REPO_BAND = 70;
+  function repoStageProgress(ri: number, fractionWithinRepo: number): number {
+    const repoFloor = 10 + (ri / repos.length) * REPO_BAND;
+    const repoCeil = 10 + ((ri + 1) / repos.length) * REPO_BAND;
+    return Math.round(repoFloor + Math.min(1, Math.max(0, fractionWithinRepo)) * (repoCeil - repoFloor));
+  }
+
   for (let ri = 0; ri < repos.length; ri++) {
     const ghRepo = repos[ri];
     const [owner] = ghRepo.full_name.split("/");
@@ -156,6 +172,9 @@ async function doIngestion(job: Job<IngestReposPayload>) {
       logger.info({ repoId: repo.id, prunedCount: pruned.count }, "Pruned files removed from repo tree");
     }
 
+    // Stage 1 done: tree + files upserted (0.20 of repo's band)
+    await updateSyncJob(syncJobId, { progress: repoStageProgress(ri, 0.20) });
+
     // Fetch commit dates for code files (limited to avoid rate limits)
     const codeFiles = treeFiles
       .filter((f) => {
@@ -164,7 +183,12 @@ async function doIngestion(job: Job<IngestReposPayload>) {
       })
       .slice(0, COMMIT_FETCH_LIMIT);
 
-    for (const f of codeFiles) {
+    // Throttle progress writes during the commit-fetch loop: ~10 ticks per
+    // repo (or every 50 files, whichever fewer). The loop is the slowest
+    // part of single-repo sync — without ticks the spinner sat at 20%.
+    const commitProgressEvery = Math.max(1, Math.floor(codeFiles.length / 10));
+    for (let fi = 0; fi < codeFiles.length; fi++) {
+      const f = codeFiles[fi]!;
       try {
         const commits = await getFileCommits(token, owner!, ghRepo.name, f.path);
         const latest = commits[0];
@@ -181,7 +205,17 @@ async function doIngestion(job: Job<IngestReposPayload>) {
       } catch {
         // Non-fatal — continue
       }
+
+      if (fi > 0 && fi % commitProgressEvery === 0) {
+        const fileFraction = (fi + 1) / codeFiles.length;
+        await updateSyncJob(syncJobId, {
+          progress: repoStageProgress(ri, 0.20 + fileFraction * 0.40),
+        });
+      }
     }
+
+    // Stage 2 done: per-file commits fetched (cumulative 0.60 of repo)
+    await updateSyncJob(syncJobId, { progress: repoStageProgress(ri, 0.60) });
 
     // ── Spec ingestion (N1) ────────────────────────────────────────────
     // Detect openapi/swagger files in the tree and persist their extracted
@@ -249,17 +283,33 @@ async function doIngestion(job: Job<IngestReposPayload>) {
       logger.info({ repoId: repo.id, specCount }, "Specs ingested");
     }
 
+    // Stage 3 done: specs ingested (cumulative 0.65 of repo)
+    await updateSyncJob(syncJobId, { progress: repoStageProgress(ri, 0.65) });
+
     // P1.2d — backfill RepoChangeEvent rows from recent commit history so
     // freshness has something to read for repos that haven't received push
     // webhooks yet. Failure is non-fatal — push webhooks will catch up.
+    // Backfill walks up to 50 commits and may take ~30s; we thread an
+    // onProgress callback so the dashboard spinner ticks during the walk
+    // (otherwise progress sits at ~65% the whole time).
     try {
-      const result = await backfillRepoChangeEvents(token, {
-        id: repo.id,
-        name: repo.name,
-        fullName: repo.fullName,
-        defaultBranch: repo.defaultBranch,
-        orgId: repo.orgId,
-      });
+      const result = await backfillRepoChangeEvents(
+        token,
+        {
+          id: repo.id,
+          name: repo.name,
+          fullName: repo.fullName,
+          defaultBranch: repo.defaultBranch,
+          orgId: repo.orgId,
+        },
+        {
+          onProgress: async (fraction) => {
+            await updateSyncJob(syncJobId, {
+              progress: repoStageProgress(ri, 0.65 + fraction * 0.30),
+            });
+          },
+        },
+      );
       if (result.inserted > 0 || result.alreadyPresent > 0) {
         logger.info({ repoId: repo.id, ...result }, "Backfilled RepoChangeEvent rows");
       }
@@ -269,6 +319,9 @@ async function doIngestion(job: Job<IngestReposPayload>) {
         "Backfill failed — push webhooks will catch up",
       );
     }
+
+    // Stage 4 done: backfill complete (cumulative 0.95 of repo)
+    await updateSyncJob(syncJobId, { progress: repoStageProgress(ri, 0.95) });
 
     await prisma.repository.update({
       where: { id: repo.id },

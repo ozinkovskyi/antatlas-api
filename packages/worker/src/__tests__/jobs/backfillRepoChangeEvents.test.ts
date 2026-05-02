@@ -264,4 +264,65 @@ describe("backfillRepoChangeEvents (P1.2d)", () => {
     const data = mockPrisma.repoChangeEvent.create.mock.calls[0]![0].data;
     expect(data.authorLogin).toBeNull();
   });
+
+  it("onProgress: called with monotonically increasing fractions, last call = 1.0", async () => {
+    // 20 commits → throttled every 5% step → expect ~5-6 onProgress calls.
+    const dates = Array.from({ length: 20 }, (_, i) =>
+      new Date(2026, 3, 10 + i, 0, 0, 0).toISOString(),
+    );
+    mockListCommits.mockResolvedValue(dates.map((d, i) => commit(`c${i}`, d)));
+    mockGetCommitDetail.mockImplementation((_t, _o, _r, sha: string) =>
+      Promise.resolve(detail(sha, [{ filename: "f", status: "modified" }])),
+    );
+
+    const seen: number[] = [];
+    await backfillRepoChangeEvents("ghs_token", REPO, {
+      onProgress: async (f) => { seen.push(f); },
+    });
+
+    expect(seen.length).toBeGreaterThan(0);
+    // Monotonically non-decreasing
+    for (let i = 1; i < seen.length; i++) {
+      expect(seen[i]).toBeGreaterThanOrEqual(seen[i - 1]!);
+    }
+    // Last value must be 1.0 (final commit always reported)
+    expect(seen[seen.length - 1]).toBe(1);
+    // Throttling: should be < 20 calls (one per commit would be wasteful)
+    expect(seen.length).toBeLessThan(20);
+  });
+
+  it("onProgress: ticks even for skipped commits (so spinner doesn't stall)", async () => {
+    mockListCommits.mockResolvedValue([
+      commit("c0", "2026-04-29T00:00:00Z"),       // ok
+      commit("c1", "not-a-date"),                  // skipped (bad ts)
+      commit("c2", "2026-04-30T00:00:00Z"),       // ok — but we'll mark already-present
+    ]);
+    // c0 fresh, c2 already present
+    mockPrisma.repoChangeEvent.findUnique
+      .mockImplementationOnce(() => Promise.resolve(null))           // c0
+      .mockImplementationOnce(() => Promise.resolve({ id: "old" })); // c2 (c1 skipped before this)
+    mockGetCommitDetail.mockResolvedValue(detail("c0", []));
+
+    const seen: number[] = [];
+    await backfillRepoChangeEvents("ghs_token", REPO, {
+      onProgress: async (f) => { seen.push(f); },
+    });
+
+    // The throttle still fires for the LAST iteration regardless of why
+    // it was skipped; we want the spinner to reach 100% on completion.
+    expect(seen[seen.length - 1]).toBe(1);
+  });
+
+  it("onProgress: failure inside callback doesn't break backfill", async () => {
+    mockListCommits.mockResolvedValue([commit("c1", "2026-04-29T00:00:00Z")]);
+    mockGetCommitDetail.mockResolvedValue(detail("c1", [{ filename: "f", status: "added" }]));
+
+    const result = await backfillRepoChangeEvents("ghs_token", REPO, {
+      onProgress: async () => { throw new Error("DB unavailable"); },
+    });
+
+    // Backfill still completed cleanly
+    expect(result.inserted).toBe(1);
+    expect(result.classifyEnqueued).toBe(1);
+  });
 });
