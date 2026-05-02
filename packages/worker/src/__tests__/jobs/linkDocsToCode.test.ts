@@ -12,6 +12,7 @@ vi.mock("@prisma/client", () => {
     spec: { findMany: vi.fn() },
     confluencePage: { findMany: vi.fn() },
     confluenceConnection: { update: vi.fn().mockResolvedValue({}) },
+    organizationSettings: { findUnique: vi.fn().mockResolvedValue(null) },
     docCodeRef: txClient.docCodeRef,
     docCodeMatch: txClient.docCodeMatch,
     matchSignal: txClient.matchSignal,
@@ -673,5 +674,59 @@ describe("linkDocsToCode job — B5.10 orphan DocCodeRef reaping", () => {
 
     const orphanCall = findOrphanReapCall(prisma);
     expect(orphanCall).toBeDefined();
+  });
+});
+
+describe("linkDocsToCode job — P2.10 no-LLM mode", () => {
+  let prisma: ReturnType<typeof makePrisma>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma = makePrisma();
+    (getValidToken as ReturnType<typeof vi.fn>).mockResolvedValue({ token: "cf-token", cloudId: "cloud-123" });
+    (prisma.spec.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.docCodeMatch.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    (prisma.docCodeMatch.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "match-1" });
+    (prisma.matchSignal.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.matchSignal.createMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.matchDecisionLog.create as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "log-1" });
+    (prisma.docCodeRef.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.docCodeRef.createMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    bodyByConfluencePageId.clear();
+    (getPageContent as ReturnType<typeof vi.fn>).mockImplementation(
+      async (_cloudId: string, pageId: string) => bodyByConfluencePageId.get(pageId) ?? "",
+    );
+  });
+
+  it("does NOT call Claude when noLLMMode=true, even on a page that would otherwise trigger LLM linking", async () => {
+    (prisma.organizationSettings.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      orgId: "org-1",
+      categoryWeights: null,
+      relevanceThreshold: null,
+      driftingMaxDays: null,
+      noLLMMode: true,
+    });
+    (prisma.repository.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([baseRepo]);
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      pageRow({ id: "page-1", title: "Quarterly Review", content: "irrelevant" }),
+    ]);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(callClaude).not.toHaveBeenCalled();
+  });
+
+  it("still calls Claude on a low-coverage page when noLLMMode is unset (default)", async () => {
+    // Sanity check: without the flag, the existing fall-through fires.
+    (prisma.organizationSettings.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    (prisma.repository.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([baseRepo]);
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      pageRow({ id: "page-1", title: "Quarterly Review", content: "irrelevant" }),
+    ]);
+    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(JSON.stringify({ links: [] }));
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(callClaude).toHaveBeenCalledTimes(1);
   });
 });

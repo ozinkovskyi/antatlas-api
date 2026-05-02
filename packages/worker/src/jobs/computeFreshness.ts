@@ -247,7 +247,10 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
     }
 
     let changeSummary: string | undefined;
-    if ((score === "stale" || score === "dead") && relatedCommits.length > 0) {
+    // P2.10 — skip the LLM-generated summary when the org has opted out of
+    // LLM features. Freshness state itself is unaffected (state is computed
+    // deterministically); only the human-readable summary text is missing.
+    if ((score === "stale" || score === "dead") && relatedCommits.length > 0 && !cfg.noLLMMode) {
       try {
         const commitLines = relatedCommits
           .slice(0, 10)

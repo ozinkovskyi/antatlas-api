@@ -1,7 +1,12 @@
 import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
 import pino from "pino";
-import { JOBS, decide, type LinkDocsToCodePayload } from "@antatlas/shared";
+import {
+  JOBS,
+  decide,
+  resolveFreshnessConfig,
+  type LinkDocsToCodePayload,
+} from "@antatlas/shared";
 import { callClaude, LINKING_SYSTEM_PROMPT } from "../integrations/claude.client.js";
 import { getValidToken, getPageContent } from "../integrations/confluence.client.js";
 import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
@@ -37,6 +42,12 @@ export async function process(job: Job<LinkDocsToCodePayload>) {
 async function runLink(job: Job<LinkDocsToCodePayload>) {
   const { orgId, pageIds } = job.data;
   logger.info({ orgId }, "Starting doc-code linking");
+
+  // P2.10 — read org settings up front to gate the LLM fall-through.
+  // noLLMMode keeps deterministic linking unchanged; only the LLM
+  // assistance for low-coverage pages is suppressed.
+  const orgSettings = await prisma.organizationSettings.findUnique({ where: { orgId } });
+  const cfg = resolveFreshnessConfig(orgSettings);
 
   const repos = await prisma.repository.findMany({
     where: { orgId },
@@ -136,7 +147,7 @@ async function runLink(job: Job<LinkDocsToCodePayload>) {
 
     let llmSignals: SignalForPersistence[] = [];
     const distinctRepoCount = new Set(deterministic.map((s) => s.repoId).filter(Boolean)).size;
-    if (distinctRepoCount < 2) {
+    if (distinctRepoCount < 2 && !cfg.noLLMMode) {
       try {
         const repoSummary = repos.map((r) => ({
           name: r.name,

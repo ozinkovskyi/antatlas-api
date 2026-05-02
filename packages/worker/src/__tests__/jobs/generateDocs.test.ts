@@ -25,6 +25,7 @@ vi.mock("@prisma/client", () => {
     docCodeRef: { upsert: vi.fn() },
     docSource: { upsert: vi.fn() },
     freshnessScore: { create: vi.fn() },
+    organizationSettings: { findUnique: vi.fn().mockResolvedValue(null) },
   };
   return { PrismaClient: vi.fn(() => mockPrisma) };
 });
@@ -283,5 +284,38 @@ describe("generateDocs — M3/N6 routes system_generated signal through persistM
 
     expect(createPage).not.toHaveBeenCalled();
     expect(persistMatchDecision).not.toHaveBeenCalled();
+  });
+
+  it("P2.10 — refuses doc generation when noLLMMode=true: marks DocGeneration failed, calls neither LLM nor Confluence", async () => {
+    (prisma.organizationSettings.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      orgId: "org-1",
+      categoryWeights: null,
+      relevanceThreshold: null,
+      driftingMaxDays: null,
+      noLLMMode: true,
+    });
+
+    await runGenerateDocs(
+      makeJob({
+        orgId: "org-1",
+        spaceId: "space-1",
+        parentPageId: null,
+        serviceNodeIds: ["svc-1"],
+        dryRun: false,
+      }),
+    );
+
+    expect(callClaudeExtended).not.toHaveBeenCalled();
+    expect(createPage).not.toHaveBeenCalled();
+    expect(persistMatchDecision).not.toHaveBeenCalled();
+    // The dashboard surface (DocGeneration) is updated to failed with a
+    // human-readable reason, so the requesting user can see what happened
+    // instead of the job appearing to complete silently.
+    expect(prisma.docGeneration.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { orgId_title: { orgId: "org-1", title: expect.stringContaining("payments") } },
+        create: expect.objectContaining({ status: "failed" }),
+      }),
+    );
   });
 });

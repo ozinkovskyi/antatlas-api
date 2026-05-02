@@ -12,13 +12,12 @@ import {
   getFileContent,
 } from "../integrations/github.client.js";
 import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
-import { JOBS } from "@antatlas/shared";
+import { JOBS, decide, resolveFreshnessConfig } from "@antatlas/shared";
 import {
   callClaudeExtended,
   DOC_GENERATION_SYSTEM_PROMPT,
   DOC_SECTION_PROMPTS,
 } from "../integrations/claude.client.js";
-import { decide } from "@antatlas/shared";
 import { persistMatchDecision } from "../matching/persistMatchDecision.js";
 
 const prisma = new PrismaClient();
@@ -97,6 +96,31 @@ export async function process(job: Job<GenerateDocsPayload>) {
   // Callers must opt in with dryRun=false to actually write a page.
   const dryRun = job.data.dryRun !== false;
   logger.info({ orgId, spaceId, dryRun }, "Starting doc generation");
+
+  // P2.10 — refuse the entire job when the org has opted out of LLM
+  // features. Generation IS the LLM; there is no deterministic fallback.
+  // Mark every requested DocGeneration record as failed so the dashboard
+  // shows the reason instead of leaving them in "pending" forever.
+  const orgSettings = await prisma.organizationSettings.findUnique({ where: { orgId } });
+  const cfg = resolveFreshnessConfig(orgSettings);
+  if (cfg.noLLMMode) {
+    logger.info({ orgId }, "noLLMMode enabled — refusing doc generation");
+    if (serviceNodeIds && serviceNodeIds.length > 0) {
+      const nodes = await prisma.serviceNode.findMany({
+        where: { orgId, id: { in: serviceNodeIds } },
+        select: { name: true },
+      });
+      for (const node of nodes) {
+        const title = `${node.name} — Technical Documentation`;
+        await prisma.docGeneration.upsert({
+          where: { orgId_title: { orgId, title } },
+          create: { orgId, title, status: "failed", error: "LLM disabled (Settings → No-LLM mode)" },
+          update: { status: "failed", error: "LLM disabled (Settings → No-LLM mode)" },
+        });
+      }
+    }
+    return;
+  }
 
   // Load target Confluence space
   const space = await prisma.confluenceSpace.findUnique({ where: { id: spaceId } });
