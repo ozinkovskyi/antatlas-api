@@ -271,10 +271,11 @@ describe("ingestConfluence — version-changed short-circuit (bug #1)", () => {
     expect(updateCallCount).toBe(2);
   });
 
-  it("content-hash short-circuit: same hash after fetch suppresses content/contentHash columns from upsert", async () => {
+  it("content-hash short-circuit: same hash after fetch suppresses contentHash + structuralFingerprint columns from upsert", async () => {
     // Version DID change upstream, so we DO fetch — but the body turns out
     // identical. The fetched contentHash matches stored, so the upsert payload
-    // must NOT include content/contentHash (locks in the dedup behavior).
+    // must NOT include contentHash or structuralFingerprint (locks in the
+    // dedup behavior across the P2.1 column rename).
     (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
       {
         id: "p-1",
@@ -297,10 +298,99 @@ describe("ingestConfluence — version-changed short-circuit (bug #1)", () => {
 
     expect(getPageContent).toHaveBeenCalledTimes(1);
     const upsertArg = (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0] as {
-      update: { content?: string; contentHash?: string };
+      update: { contentHash?: string; structuralFingerprint?: unknown; content?: string };
     };
-    // The previous round wrote these; this round skips since content is unchanged.
-    expect(upsertArg.update.content).toBeUndefined();
     expect(upsertArg.update.contentHash).toBeUndefined();
+    expect(upsertArg.update.structuralFingerprint).toBeUndefined();
+    expect(upsertArg.update.content).toBeUndefined();
+  });
+});
+
+describe("ingestConfluence — P2.1 structural fingerprint, no raw body persistence", () => {
+  let prisma: ReturnType<typeof makePrisma>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma = makePrisma();
+
+    (getValidToken as ReturnType<typeof vi.fn>).mockResolvedValue({
+      token: "tok",
+      cloudId: "cloud-1",
+      siteUrl: "https://acme.atlassian.net",
+    });
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "sp-1", key: "ENG", name: "Engineering", type: "global" },
+    ]);
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "p-1",
+        title: "Onboarding",
+        status: "current",
+        version: { number: 1, createdAt: "2026-04-20T00:00:00.000Z" },
+        _links: { webui: "/spaces/ENG/pages/p-1/Onboarding" },
+      },
+    ]);
+    (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
+    (prisma.confluenceSpace.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "db-space-1",
+      orgId: "org-1",
+      confluenceSpaceId: "sp-1",
+      key: "ENG",
+      name: "Engineering",
+    });
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "db-page-1",
+      docSourceId: null,
+      contentHash: "hash-1",
+    });
+    (prisma.docSource.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "ds-1" });
+    (prisma.confluencePage.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
+  });
+
+  it("persists structuralFingerprint with headings, linkUrls, codeBlockHashes — and never persists raw content", async () => {
+    const body = `
+      <h1>Onboarding</h1>
+      <h2>Step 1 — install</h2>
+      <p>Visit <a href="https://docs.example.com/setup">docs</a> to start.</p>
+      <pre><code>npm install --global @acme/cli</code></pre>
+    `;
+    (getPageContent as ReturnType<typeof vi.fn>).mockResolvedValue(body);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const upsertArg = (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0] as {
+      create: Record<string, unknown> & {
+        structuralFingerprint?: {
+          version: number;
+          headings: string[];
+          linkUrls: string[];
+          codeBlockHashes: string[];
+          contentLength: number;
+        };
+      };
+    };
+    expect(upsertArg.create.structuralFingerprint).toBeDefined();
+    expect(upsertArg.create.structuralFingerprint!.version).toBe(1);
+    expect(upsertArg.create.structuralFingerprint!.headings).toEqual(["Onboarding", "Step 1 — install"]);
+    expect(upsertArg.create.structuralFingerprint!.linkUrls).toEqual(["https://docs.example.com/setup"]);
+    expect(upsertArg.create.structuralFingerprint!.codeBlockHashes).toHaveLength(1);
+    expect(upsertArg.create.structuralFingerprint!.contentLength).toBeGreaterThan(0);
+
+    // Trust gate: no raw body field on create OR update payload, ever.
+    expect((upsertArg.create as Record<string, unknown>).content).toBeUndefined();
+    expect((upsertArg as { update: Record<string, unknown> }).update.content).toBeUndefined();
+  });
+
+  it("does not write structuralFingerprint when fetch fails", async () => {
+    (getPageContent as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("Confluence 503"));
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const upsertArg = (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0] as {
+      create: Record<string, unknown>;
+    };
+    expect(upsertArg.create.structuralFingerprint).toBeUndefined();
+    expect(upsertArg.create.contentHash).toBeUndefined();
   });
 });

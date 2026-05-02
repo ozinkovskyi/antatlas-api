@@ -10,7 +10,7 @@ vi.mock("@prisma/client", () => {
   const mockPrisma = {
     repository: { findMany: vi.fn() },
     spec: { findMany: vi.fn() },
-    confluencePage: { findMany: vi.fn(), update: vi.fn() },
+    confluencePage: { findMany: vi.fn() },
     confluenceConnection: { update: vi.fn().mockResolvedValue({}) },
     docCodeRef: txClient.docCodeRef,
     docCodeMatch: txClient.docCodeMatch,
@@ -65,12 +65,22 @@ const baseRepo = {
 
 const baseSpace = { id: "space-1", key: "SVC", orgId: "org-1" };
 
+// P2.1 — page bodies are no longer cached on ConfluencePage; the link job
+// fetches them ephemerally for every run. Tests stash the synthetic body in
+// this map keyed by confluencePageId, and the beforeEach primes getPageContent
+// to read from it. Test bodies still pass `content: "…"` to pageRow so the
+// fixtures read identically to the pre-P2.1 shape.
+const bodyByConfluencePageId = new Map<string, string>();
+
 function pageRow(over: { id?: string; title?: string; content?: string | null; docSourceId?: string | null } = {}) {
+  const id = over.id ?? "page-1";
+  const confluencePageId = `cf-${id}`;
+  const body = over.content === undefined ? "page content" : (over.content ?? "");
+  bodyByConfluencePageId.set(confluencePageId, body);
   return {
-    id: over.id ?? "page-1",
+    id,
     title: over.title ?? "Page",
-    confluencePageId: "cf-p",
-    content: over.content === undefined ? "page content" : over.content,
+    confluencePageId,
     docSourceId: "docSourceId" in over ? over.docSourceId : "ds-1",
     space: baseSpace,
   };
@@ -91,7 +101,10 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
     (prisma.matchDecisionLog.create as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "log-1" });
     (prisma.docCodeRef.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
     (prisma.docCodeRef.createMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
-    (prisma.confluencePage.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
+    bodyByConfluencePageId.clear();
+    (getPageContent as ReturnType<typeof vi.fn>).mockImplementation(
+      async (_cloudId: string, pageId: string) => bodyByConfluencePageId.get(pageId) ?? "",
+    );
   });
 
   it("writes a DocCodeRef when content has an explicit file_path that exists in a repo", async () => {
@@ -334,7 +347,10 @@ describe("linkDocsToCode job — new pipeline (DocCodeMatch + MatchSignal + Matc
     (prisma.matchSignal.createMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
     (prisma.matchDecisionLog.create as ReturnType<typeof vi.fn>).mockImplementation(async ({ data }) => ({ id: "log-id-1", ...data }));
     (prisma.docCodeRef.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
-    (prisma.confluencePage.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
+    bodyByConfluencePageId.clear();
+    (getPageContent as ReturnType<typeof vi.fn>).mockImplementation(
+      async (_cloudId: string, pageId: string) => bodyByConfluencePageId.get(pageId) ?? "",
+    );
   });
 
   it("repo-name match: creates a DocCodeMatch with status from engine + a decision log", async () => {
@@ -525,7 +541,10 @@ describe("linkDocsToCode job — syncStage gate (B5.4)", () => {
     (prisma.matchDecisionLog.create as ReturnType<typeof vi.fn>).mockImplementation(async ({ data }) => ({ id: "log-1", ...data }));
     (prisma.docCodeRef.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
     (prisma.docCodeRef.createMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
-    (prisma.confluencePage.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
+    bodyByConfluencePageId.clear();
+    (getPageContent as ReturnType<typeof vi.fn>).mockImplementation(
+      async (_cloudId: string, pageId: string) => bodyByConfluencePageId.get(pageId) ?? "",
+    );
     (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(JSON.stringify({ links: [] }));
   });
 
@@ -612,6 +631,10 @@ describe("linkDocsToCode job — B5.10 orphan DocCodeRef reaping", () => {
     (prisma.matchDecisionLog.create as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "log-1" });
     (prisma.docCodeRef.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
     (prisma.docCodeRef.createMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    bodyByConfluencePageId.clear();
+    (getPageContent as ReturnType<typeof vi.fn>).mockImplementation(
+      async (_cloudId: string, pageId: string) => bodyByConfluencePageId.get(pageId) ?? "",
+    );
   });
 
   it("org-wide run: deletes orphan refs older than 7 days, scoped to (org, fileId IS NULL, file_path|github_url)", async () => {

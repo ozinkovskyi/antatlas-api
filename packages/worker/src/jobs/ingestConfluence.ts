@@ -1,7 +1,11 @@
 import type { Job } from "bullmq";
-import { PrismaClient } from "@prisma/client";
+import { PrismaClient, Prisma } from "@prisma/client";
 import pino from "pino";
-import { JOBS, type IngestConfluencePayload } from "@antatlas/shared";
+import {
+  JOBS,
+  extractStructuralFingerprint,
+  type IngestConfluencePayload,
+} from "@antatlas/shared";
 import { getValidToken, listSpaces, listPages, getPageContent } from "../integrations/confluence.client.js";
 import { mapConfluencePageToDocSource } from "../integrations/docSource.mapper.js";
 import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
@@ -12,6 +16,14 @@ const logger = pino({ name: "ingestConfluence" });
 
 function hashContent(content: string): string {
   return createHash("sha256").update(content).digest("hex");
+}
+
+// P2.1 — what we keep about a page after the body has been dropped.
+// Computed inside the withEphemeralFetch processor so the raw string never
+// escapes the stack frame.
+interface PageDigest {
+  contentHash: string;
+  fingerprint: ReturnType<typeof extractStructuralFingerprint>;
 }
 
 export async function process(job: Job<IngestConfluencePayload>) {
@@ -92,11 +104,13 @@ async function runIngest(job: Job<IngestConfluencePayload>) {
             !!lastUpdatedAt && (!existing?.lastUpdatedAt || lastUpdatedAt > existing.lastUpdatedAt);
           const existingHash = existing?.contentHash;
 
-          let content: string | undefined;
-          let contentHash: string | undefined;
+          // P2.1 — fetch raw body ephemerally, compute fingerprint+hash inside
+          // the processor, drop the raw string at stack-frame exit. We keep
+          // the fingerprint and hash; the body itself is never persisted.
+          let digest: PageDigest | null = null;
           if (isNew || versionChanged) {
             try {
-              content = await withEphemeralFetch(
+              digest = await withEphemeralFetch(
                 {
                   orgId,
                   jobId: String(job.id ?? ""),
@@ -105,27 +119,34 @@ async function runIngest(job: Job<IngestConfluencePayload>) {
                   resource: page.id,
                 },
                 () => getPageContent(cloudId, page.id, token),
-                (raw) => raw,
+                (raw): PageDigest | null => {
+                  if (!raw) return null;
+                  return {
+                    contentHash: hashContent(raw),
+                    fingerprint: extractStructuralFingerprint(raw),
+                  };
+                },
               );
-              contentHash = content ? hashContent(content) : undefined;
               // Skip DB write if content identical (same hash)
-              if (!isNew && contentHash === existingHash) {
-                content = undefined;
-                contentHash = undefined;
+              if (digest && !isNew && digest.contentHash === existingHash) {
+                digest = null;
               }
             } catch (err) {
               logger.warn({ err, pageId: page.id }, "Failed to fetch page content, skipping");
             }
           }
 
+          const fingerprintInput = digest
+            ? (digest.fingerprint as unknown as Prisma.InputJsonValue)
+            : undefined;
           const dbPage = await prisma.confluencePage.upsert({
             where: { spaceId_confluencePageId: { spaceId: dbSpace.id, confluencePageId: page.id } },
             create: {
               spaceId: dbSpace.id,
               confluencePageId: page.id,
               title: page.title,
-              contentHash,
-              content,
+              contentHash: digest?.contentHash,
+              structuralFingerprint: fingerprintInput,
               lastUpdatedAt,
               parentPageId: page.parentId,
               status: page.status,
@@ -135,7 +156,9 @@ async function runIngest(job: Job<IngestConfluencePayload>) {
               lastUpdatedAt,
               parentPageId: page.parentId,
               status: page.status,
-              ...(contentHash !== undefined ? { contentHash, content } : {}),
+              ...(digest
+                ? { contentHash: digest.contentHash, structuralFingerprint: fingerprintInput! }
+                : {}),
             },
           });
 

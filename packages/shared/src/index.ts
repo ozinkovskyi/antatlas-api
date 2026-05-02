@@ -9,6 +9,7 @@ export * from "./utils/crypto.js";
 export * from "./utils/dates.js";
 export * from "./utils/matchSignals.js";
 export * from "./utils/classifyPath.js";
+export * from "./utils/structuralFingerprint.js";
 
 // Matching
 export * from "./matching/match_decision_engine.js";

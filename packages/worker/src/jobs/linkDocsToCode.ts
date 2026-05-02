@@ -77,7 +77,6 @@ async function runLink(job: Job<LinkDocsToCodePayload>) {
       id: true,
       confluencePageId: true,
       title: true,
-      content: true,
       docSourceId: true,
       space: { select: { key: true } },
     },
@@ -90,19 +89,24 @@ async function runLink(job: Job<LinkDocsToCodePayload>) {
   // concurrent computeFreshness reader would otherwise observe an empty-refs
   // window and emit a false "fresh" snapshot before re-link finishes (audit C7).
 
-  const missingContent = pages.filter((p) => !p.content);
+  // P2.1 — page bodies are never cached. Every linking pass fetches the body
+  // ephemerally through withEphemeralFetch, runs the matcher, then drops the
+  // string. One token is acquired up front for the whole batch.
   let confluenceToken: string | null = null;
   let cloudId: string | null = null;
-  if (missingContent.length > 0) {
-    const conn = await getValidToken(orgId);
-    confluenceToken = conn.token;
-    cloudId = conn.cloudId;
-    logger.info({ count: missingContent.length }, "Fetching content for pages not yet cached");
+  if (pages.length > 0) {
+    try {
+      const conn = await getValidToken(orgId);
+      confluenceToken = conn.token;
+      cloudId = conn.cloudId;
+    } catch (err) {
+      logger.warn({ err }, "Failed to acquire Confluence token; falling back to title-only matching");
+    }
   }
 
   async function processPage(page: (typeof pages)[0]): Promise<void> {
-    let content = page.content ?? "";
-    if (!content && confluenceToken && cloudId) {
+    let content = "";
+    if (confluenceToken && cloudId) {
       try {
         content = await withEphemeralFetch(
           {
@@ -113,14 +117,10 @@ async function runLink(job: Job<LinkDocsToCodePayload>) {
             resource: page.confluencePageId,
           },
           () => getPageContent(cloudId!, page.confluencePageId, confluenceToken!),
-          (raw) => raw,
+          (raw) => raw ?? "",
         );
-        await prisma.confluencePage.update({
-          where: { id: page.id },
-          data: { content },
-        });
       } catch {
-        content = page.title;
+        content = "";
       }
     }
     if (!content) content = page.title;

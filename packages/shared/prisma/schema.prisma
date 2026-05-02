@@ -212,12 +212,16 @@ model ConfluenceSpace {
 }
 
 model ConfluencePage {
-  id               String    @id @default(uuid())
-  spaceId          String
-  confluencePageId String
-  title            String
-  contentHash      String?
-  content          String?
+  id                    String    @id @default(uuid())
+  spaceId               String
+  confluencePageId      String
+  title                 String
+  contentHash           String?
+  // P2.1 — structural summary of the page (headings, link URLs, code-block
+  // hashes). Replaces the full storage-format body that used to live in
+  // `content`. The body itself is fetched ephemerally via withEphemeralFetch
+  // whenever the matcher needs it; we never retain it.
+  structuralFingerprint Json?
   lastUpdatedAt    DateTime?
   lastUpdatedBy    String?
   parentPageId     String?
