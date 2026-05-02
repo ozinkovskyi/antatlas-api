@@ -94,7 +94,9 @@ describe("extractSpecDiff (P1.3b)", () => {
     expect(data).toHaveLength(1);
     expect(data[0]).toMatchObject({
       changeType: "endpoint_removed",
-      pointer: "/orders/{id}",
+      // P3.B.5 — pointer format is "METHOD /path" (the redesign-doc convention)
+      // since parseSpecDetail keys endpoints by method+path.
+      pointer: "GET /orders/{id}",
       specId: "spec-1",
       eventId: "evt-1",
     });
