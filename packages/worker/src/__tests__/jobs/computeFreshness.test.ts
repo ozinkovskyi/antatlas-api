@@ -1,16 +1,27 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-vi.mock("@prisma/client", () => {
+vi.mock("@prisma/client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@prisma/client")>();
   const mockPrisma = {
     confluencePage: { findMany: vi.fn() },
     freshnessScore: { deleteMany: vi.fn(), create: vi.fn() },
     docCodeMatch: { findFirst: vi.fn(), findUnique: vi.fn() },
     docFreshnessState: { upsert: vi.fn(), findUnique: vi.fn().mockResolvedValue(null), deleteMany: vi.fn() },
-    docUpdateProposal: { findFirst: vi.fn().mockResolvedValue(null), create: vi.fn() },
+    // P1.4b — auto-close path adds updateMany to the mock surface.
+    docUpdateProposal: {
+      findFirst: vi.fn().mockResolvedValue(null),
+      create: vi.fn(),
+      updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+    },
     spec: { findUnique: vi.fn().mockResolvedValue(null) },
     confluenceConnection: { update: vi.fn().mockResolvedValue({}) },
+    // P1.4a — event-driven freshness reads
+    repoChangeEvent: { findMany: vi.fn().mockResolvedValue([]) },
+    specChangeSignal: { findMany: vi.fn().mockResolvedValue([]) },
   };
-  return { PrismaClient: vi.fn(() => mockPrisma) };
+  // Preserve the real Prisma namespace export so code that uses
+  // Prisma.JsonNull / Prisma.InputJsonValue (e.g. docUpdateProposal) works.
+  return { ...actual, PrismaClient: vi.fn(() => mockPrisma) };
 });
 
 vi.mock("../../integrations/claude.client.js", () => ({
@@ -385,20 +396,35 @@ describe("computeFreshness — spec drift (N2)", () => {
     expect(call.data.staleDays).toBeGreaterThanOrEqual(90);
   });
 
-  it("passes lastRelevantSpecChangeAt to the DocFreshnessState helper so the new pipeline sees spec drift", async () => {
+  it("breaking SpecChangeSignal demotes the doc to stale immediately (P1.4a Filter 3)", async () => {
     const docDate = new Date("2024-01-01T00:00:00Z");
     const specChangedAt = new Date("2024-02-01T00:00:00Z");
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       makePage({ id: "page-spec-state", lastUpdatedAt: docDate, codeDate: null }),
     ]);
     setMatchStatus(prisma, "auto_linked", { repoId: null, specId: "spec-1" });
-    (prisma.spec.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({ lastModifiedAt: specChangedAt });
+    // The legacy Spec.lastModifiedAt is no longer load-bearing for the new
+    // freshness path — what matters is whether a breaking SpecChangeSignal
+    // has been recorded.
+    (prisma.specChangeSignal.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "sig-break-1",
+        eventId: "evt-1",
+        changeType: "endpoint_removed",
+        pointer: "POST /orders",
+        event: { id: "evt-1", authoredAt: specChangedAt },
+      },
+    ]);
 
     await process(makeJob({ orgId: "org-1" }));
 
     expect(prisma.docFreshnessState.upsert).toHaveBeenCalledWith(
       expect.objectContaining({
-        create: expect.objectContaining({ lastRelevantSpecChangeAt: specChangedAt }),
+        create: expect.objectContaining({
+          state: "stale",
+          evidenceSignalIds: ["sig-break-1"],
+          lastRelevantSpecChangeAt: specChangedAt,
+        }),
       }),
     );
   });
@@ -527,5 +553,171 @@ describe("B5.6 — mid-compute rejection race suppresses the proposal", () => {
     expect(prisma.docCodeMatch.findUnique).toHaveBeenCalledWith(
       expect.objectContaining({ where: { id: "match-1" } }),
     );
+  });
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// P1.4c — Worked-example regression suite.
+//
+// Stable fixtures from §7 of the freshness decision-logic memory. Each case
+// pins one of the 4-filter chain branches end-to-end via mocked Prisma. If
+// any of these flip, freshness has drifted and the algorithm change needs
+// explicit reviewer sign-off.
+//
+//   A. spec endpoint removed   → state=stale (Filter 3, breaking)
+//   B. spec endpoint added     → state=drifting (Filter 4, non-breaking)
+//   C. code-only refactor      → state=drifting (Filter 4, weight ≥ 0.4)
+//   D. test-only change        → state=fresh   (Filter 2 drops sub-threshold)
+// ───────────────────────────────────────────────────────────────────────────
+
+describe("computeFreshness — P1.4c worked examples", () => {
+  let prisma: ReturnType<typeof makePrisma>;
+
+  const DOC_UPDATED = new Date("2026-04-01T00:00:00Z");
+  const RECENT_EVENT_AT = new Date("2026-04-05T00:00:00Z");      // 4 days after doc
+  const OLD_EVENT_AT = new Date("2026-02-15T00:00:00Z");          // 45 days before doc
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma = makePrisma();
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({
+        id: "page-fixture",
+        docSourceId: "ds-fixture",
+        lastUpdatedAt: DOC_UPDATED,
+        codeDate: null,
+      }),
+    ]);
+    // Make upsert echo back a row so the proposal-creation guard
+    // (`if (newFreshnessState && match?.id ...)`) passes through.
+    (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mockImplementation(
+      ({ create }: { create: { state: string } }) =>
+        Promise.resolve({ id: "dfs-1", state: create.state }),
+    );
+    // Trust gate (used in maybeCreateProposal): the match is auto_linked.
+    (prisma.docCodeMatch.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      status: "auto_linked",
+    });
+    // No prior proposal (clean slate).
+    (prisma.docUpdateProposal.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+  });
+
+  it("A — endpoint removed → state=stale immediately, evidenceSignalIds populated", async () => {
+    setMatchStatus(prisma, "auto_linked", { repoId: "repo-1", specId: "spec-1" });
+
+    // Filter 2: a relevant API event exists (spec file touched at high weight)
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "evt-A", authoredAt: RECENT_EVENT_AT, fileSignals: [{ weight: 1.0 }] },
+    ]);
+    // Filter 3: ENDPOINT_REMOVED is in BREAKING_SPEC_CHANGES
+    (prisma.specChangeSignal.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "sig-A",
+        eventId: "evt-A",
+        changeType: "endpoint_removed",
+        pointer: "POST /orders",
+        event: { id: "evt-A", authoredAt: RECENT_EVENT_AT },
+      },
+    ]);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const upsertCall = (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(upsertCall.create).toMatchObject({
+      state: "stale",
+      evidenceSignalIds: ["sig-A"],
+      evidenceEventIds: ["evt-A"],
+    });
+    expect(upsertCall.create.reason).toContain("endpoint_removed");
+    // Stale state with a trusted match → proposal opens
+    expect(prisma.docUpdateProposal.create).toHaveBeenCalled();
+  });
+
+  it("B — endpoint added (non-breaking) + recent event → state=drifting", async () => {
+    setMatchStatus(prisma, "auto_linked", { repoId: "repo-1", specId: "spec-1" });
+
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "evt-B", authoredAt: RECENT_EVENT_AT, fileSignals: [{ weight: 1.0 }] },
+    ]);
+    // No breaking signals — endpoint_added isn't in BREAKING_SPEC_CHANGES
+    (prisma.specChangeSignal.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const upsertCall = (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(upsertCall.create).toMatchObject({
+      state: "drifting",
+      evidenceEventIds: ["evt-B"],
+      evidenceSignalIds: [],
+    });
+    // Drifting with a trusted match → proposal opens
+    expect(prisma.docUpdateProposal.create).toHaveBeenCalled();
+  });
+
+  it("C — code-only refactor (no spec touched) → state=drifting (weight ≥ threshold)", async () => {
+    setMatchStatus(prisma, "auto_linked", { repoId: "repo-1", specId: null });
+
+    // A handler.ts edit: API category, weight 1.0 — passes Filter 2
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "evt-C", authoredAt: RECENT_EVENT_AT, fileSignals: [{ weight: 1.0 }] },
+    ]);
+    // No spec attached on this match
+    (prisma.specChangeSignal.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const upsertCall = (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(upsertCall.create).toMatchObject({
+      state: "drifting",
+      evidenceEventIds: ["evt-C"],
+    });
+  });
+
+  it("D — test-only change → state=fresh (Filter 2 query removes sub-threshold events)", async () => {
+    setMatchStatus(prisma, "auto_linked", { repoId: "repo-1", specId: null });
+
+    // The actual prisma query in computeFreshness has
+    //   fileSignals: { some: { weight: { gte: RELEVANCE_THRESHOLD } } }
+    // so events with only test-weight (0.1) signals are excluded by the DB.
+    // Mock therefore returns empty — that's exactly what Filter 2 produces.
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.specChangeSignal.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const upsertCall = (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(upsertCall.create).toMatchObject({
+      state: "fresh",
+      evidenceEventIds: [],
+      evidenceSignalIds: [],
+    });
+    // Fresh state opens no proposal; on the auto-close path it returns
+    // count=0 since none were open to begin with — either way: no create.
+    expect(prisma.docUpdateProposal.create).not.toHaveBeenCalled();
+  });
+
+  it("D-cousin — old (>30d) code-only event → state=stale (Filter 4 escalation)", async () => {
+    // Same mechanics as C but the relevant event is far past the drifting window.
+    setMatchStatus(prisma, "auto_linked", { repoId: "repo-1", specId: null });
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: "page-fixture", docSourceId: "ds-fixture", lastUpdatedAt: DOC_UPDATED, codeDate: null }),
+    ]);
+
+    // Event authored 60 days AFTER the doc — i.e. doc is 60 days behind, > 30d threshold
+    const farFuture = new Date(DOC_UPDATED.getTime() + 60 * 86400_000);
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "evt-old", authoredAt: farFuture, fileSignals: [{ weight: 1.0 }] },
+    ]);
+    (prisma.specChangeSignal.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    // suppress unused
+    void OLD_EVENT_AT;
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const upsertCall = (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(upsertCall.create).toMatchObject({
+      state: "stale",
+      evidenceEventIds: ["evt-old"],
+    });
   });
 });

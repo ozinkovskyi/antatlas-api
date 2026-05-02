@@ -2,15 +2,20 @@ import type { Job } from "bullmq";
 import { PrismaClient, type MatchStatus } from "@prisma/client";
 import pino from "pino";
 import {
+  BREAKING_SPEC_CHANGES,
   JOBS,
+  RELEVANCE_THRESHOLD,
   computeStaleDays,
+  decideFreshnessFromEvents,
   scoreFromStaleDays,
   isScoreDowngrade,
-  persistDocFreshness,
   isFreshnessEligible,
   maybeCreateProposal,
+  persistDocFreshnessFromDecision,
+  type BreakingSpecSignalInput,
   type ComputeFreshnessPayload,
   type FreshnessScore,
+  type RelevantEventInput,
 } from "@antatlas/shared";
 import { callClaude, SUMMARY_SYSTEM_PROMPT } from "../integrations/claude.client.js";
 
@@ -104,20 +109,81 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
       specLastChangedAt = spec?.lastModifiedAt ?? null;
     }
 
-    let previousFreshnessState: Awaited<ReturnType<typeof persistDocFreshness>> = null;
-    let newFreshnessState: Awaited<ReturnType<typeof persistDocFreshness>> = null;
+    // P1.4a — event-driven freshness path. Pull RepoChangeEvent rows for the
+    // matched repo where at least one ChangedFileSignal carries weight ≥
+    // RELEVANCE_THRESHOLD (Filter 2). Pull SpecChangeSignal rows for the
+    // matched spec where the changeType is in BREAKING_SPEC_CHANGES (Filter 3).
+    let relevantEvents: RelevantEventInput[] = [];
+    let breakingSpecSignals: BreakingSpecSignalInput[] = [];
+
+    if (match?.repoId && docLastUpdatedAt) {
+      const events = await prisma.repoChangeEvent.findMany({
+        where: {
+          repoId: match.repoId,
+          authoredAt: { gt: docLastUpdatedAt },
+          fileSignals: {
+            some: { weight: { gte: RELEVANCE_THRESHOLD } },
+          },
+        },
+        select: {
+          id: true,
+          authoredAt: true,
+          fileSignals: {
+            where: { weight: { gte: RELEVANCE_THRESHOLD } },
+            select: { weight: true },
+            orderBy: { weight: "desc" },
+            take: 1,
+          },
+        },
+        orderBy: { authoredAt: "desc" },
+        take: 100,
+      });
+      relevantEvents = events.map((e) => ({
+        eventId: e.id,
+        authoredAt: e.authoredAt,
+        weight: e.fileSignals[0]?.weight ?? 0,
+      }));
+    }
+
+    if (match?.specId && docLastUpdatedAt) {
+      const breakingTypes = [...BREAKING_SPEC_CHANGES] as readonly string[];
+      const signals = await prisma.specChangeSignal.findMany({
+        where: {
+          specId: match.specId,
+          changeType: { in: breakingTypes as never },
+          event: { authoredAt: { gt: docLastUpdatedAt } },
+        },
+        include: { event: { select: { id: true, authoredAt: true } } },
+        take: 50,
+      });
+      breakingSpecSignals = signals.map((s) => ({
+        signalId: s.id,
+        eventId: s.eventId,
+        authoredAt: s.event.authoredAt,
+        changeType: String(s.changeType),
+        pointer: s.pointer,
+      }));
+    }
+
+    const decision = decideFreshnessFromEvents({
+      matchStatus: matchStatusForFreshness,
+      hasTarget,
+      lastDocUpdateAt: docLastUpdatedAt,
+      relevantEvents,
+      breakingSpecSignals,
+    });
+
+    let previousFreshnessState: Awaited<ReturnType<typeof persistDocFreshnessFromDecision>> = null;
+    let newFreshnessState: Awaited<ReturnType<typeof persistDocFreshnessFromDecision>> = null;
     if (page.docSourceId) {
       previousFreshnessState = await prisma.docFreshnessState.findUnique({
         where: { orgId_docSourceId: { orgId, docSourceId: page.docSourceId } },
       });
-      newFreshnessState = await persistDocFreshness(prisma, {
+      newFreshnessState = await persistDocFreshnessFromDecision(prisma, {
         orgId,
         docSourceId: page.docSourceId,
         matchId: match?.id ?? null,
-        matchStatus: matchStatusForFreshness,
-        lastDocUpdateAt: docLastUpdatedAt,
-        lastRelevantRepoChangeAt: codeLastChangedAt,
-        lastRelevantSpecChangeAt: specLastChangedAt,
+        decision,
       });
     }
 
@@ -187,7 +253,15 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
         staleDays,
         codeLastChangedAt,
         docLastUpdatedAt,
-        relatedCommits: relatedCommits.length > 0 ? relatedCommits : undefined,
+        // P1.4f — `relatedCommits` is deprecated on FreshnessScore.
+        // The richer source of truth is now DocFreshnessState.evidenceEventIds,
+        // which references RepoChangeEvent rows (full sha + author + path).
+        // The local `relatedCommits` array is still computed because it feeds
+        // the Claude change-summary prompt below and the DocUpdateProposal
+        // snapshot column (different table, different cleanup ticket).
+        // The FreshnessScore.relatedCommits column will be dropped in a
+        // follow-up migration once the read paths recompute from evidence.
+        relatedCommits: undefined,
         changeSummary,
       },
     });
