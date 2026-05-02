@@ -46,6 +46,10 @@ export interface DecideFreshnessInput {
   relevantEvents: RelevantEventInput[];    // already weight-filtered + post-doc-update
   breakingSpecSignals: BreakingSpecSignalInput[]; // already post-doc-update
   driftingMaxDays?: number;
+  // P2.9 — when true, code-only changes never demote the doc. A doc flagged
+  // evergreen is always "fresh" UNLESS a breaking spec change is observed
+  // (a removed endpoint genuinely breaks the doc and the override defers).
+  evergreen?: boolean;
 }
 
 export interface DecideFreshnessResult {
@@ -70,6 +74,7 @@ export function decideFreshnessFromEvents(
     relevantEvents,
     breakingSpecSignals,
     driftingMaxDays = DRIFTING_MAX_DAYS,
+    evergreen = false,
   } = input;
 
   const lastRelevantRepoChangeAt = latestEventDate(relevantEvents);
@@ -129,6 +134,24 @@ export function decideFreshnessFromEvents(
       // The UI distinguishes by source via the id namespace.
       evidenceSignalIds: breakingSpecSignals.map((s) => s.signalId),
       evidenceEventIds: relevantEvents.map((e) => e.eventId),
+      shouldPersist: true,
+    };
+  }
+
+  // ── P2.9 — evergreen short-circuit ────────────────────────────────────
+  // Doc is flagged evergreen and there's no breaking spec change. Code-side
+  // events are ignored regardless of count or recency. The reason text
+  // names the override so reviewers understand why it didn't go drifting.
+  if (evergreen) {
+    return {
+      lastRelevantRepoChangeAt,
+      lastRelevantSpecChangeAt,
+      lastDocUpdateAt,
+      state: "fresh",
+      reason: "Doc is marked evergreen — code changes do not affect freshness",
+      daysBehind: 0,
+      evidenceEventIds: [],
+      evidenceSignalIds: [],
       shouldPersist: true,
     };
   }

@@ -109,6 +109,10 @@ model DocSource {
   contentHash    String?
   lastModifiedAt DateTime?
   lastSyncedAt   DateTime?
+  // P2.9 — when true, the doc is treated as evergreen / aspirational and
+  // never demoted from `fresh` by code-side change events. Breaking spec
+  // signals still demote it (a removed endpoint really did break the doc).
+  evergreen      Boolean     @default(false)
   createdAt      DateTime    @default(now())
   updatedAt      DateTime    @updatedAt
 

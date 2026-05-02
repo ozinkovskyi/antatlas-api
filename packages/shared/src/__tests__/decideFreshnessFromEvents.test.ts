@@ -214,3 +214,58 @@ describe("decideFreshnessFromEvents — evidence pointer carry-through", () => {
     );
   });
 });
+
+describe("decideFreshnessFromEvents — P2.9 evergreen flag", () => {
+  it("returns fresh when evergreen=true even with relevant code changes within drift window", () => {
+    const r = decideFreshnessFromEvents({
+      matchStatus: "auto_linked",
+      hasTarget: true,
+      lastDocUpdateAt: DOC_UPDATED,
+      relevantEvents: [tEvent("e1", 10), tEvent("e2", 14)],
+      breakingSpecSignals: [],
+      evergreen: true,
+    });
+    expect(r.state).toBe("fresh");
+    expect(r.reason).toContain("evergreen");
+    expect(r.evidenceEventIds).toEqual([]); // no evidence on a fresh evergreen
+  });
+
+  it("returns fresh when evergreen=true even with relevant code changes BEYOND drift window", () => {
+    const r = decideFreshnessFromEvents({
+      matchStatus: "auto_linked",
+      hasTarget: true,
+      lastDocUpdateAt: DOC_UPDATED,
+      relevantEvents: [tEvent("e1", 100)],
+      breakingSpecSignals: [],
+      evergreen: true,
+    });
+    expect(r.state).toBe("fresh");
+  });
+
+  it("STILL returns stale when evergreen=true AND a breaking spec change exists", () => {
+    // Breaking spec wins over evergreen — a removed endpoint genuinely
+    // breaks the doc and the override should not mask it.
+    const r = decideFreshnessFromEvents({
+      matchStatus: "auto_linked",
+      hasTarget: true,
+      lastDocUpdateAt: DOC_UPDATED,
+      relevantEvents: [tEvent("e1", 5)],
+      breakingSpecSignals: [tBreaking("s1", 3)],
+      evergreen: true,
+    });
+    expect(r.state).toBe("stale");
+    expect(r.evidenceSignalIds).toEqual(["s1"]);
+  });
+
+  it("evergreen=false (default) leaves the temporal/relevance filters unchanged", () => {
+    const r = decideFreshnessFromEvents({
+      matchStatus: "auto_linked",
+      hasTarget: true,
+      lastDocUpdateAt: DOC_UPDATED,
+      relevantEvents: [tEvent("e1", 10)],
+      breakingSpecSignals: [],
+      // evergreen omitted — default false
+    });
+    expect(r.state).toBe("drifting");
+  });
+});

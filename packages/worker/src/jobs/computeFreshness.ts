@@ -182,6 +182,18 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
       }));
     }
 
+    // P2.9 — evergreen flag lives on the DocSource; lookup is cheap (one
+     // additional indexed read per page during a job that already does
+     // many). Default to false when the page has no docSource.
+    let evergreen = false;
+    if (page.docSourceId) {
+      const docSource = await prisma.docSource.findUnique({
+        where: { id: page.docSourceId },
+        select: { evergreen: true },
+      });
+      evergreen = docSource?.evergreen ?? false;
+    }
+
     const decision = decideFreshnessFromEvents({
       matchStatus: matchStatusForFreshness,
       hasTarget,
@@ -189,6 +201,7 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
       relevantEvents,
       breakingSpecSignals,
       driftingMaxDays: cfg.driftingMaxDays,
+      evergreen,
     });
 
     let previousFreshnessState: Awaited<ReturnType<typeof persistDocFreshnessFromDecision>> = null;

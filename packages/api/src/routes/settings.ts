@@ -184,6 +184,26 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       return reply.send({ resolved: resolveFreshnessConfig(settings) });
     });
 
+    // PUT /api/v1/settings/doc-sources/:id/evergreen — P2.9. Toggle the
+    // per-doc evergreen flag. Org-scoped: a request can only flip its own
+    // org's docs.
+    app.put<{ Params: { id: string }; Body: { evergreen: boolean } }>(
+      "/api/v1/settings/doc-sources/:id/evergreen",
+      async (request, reply) => {
+        const evergreen = z.boolean().parse(request.body?.evergreen);
+        const ds = await prisma.docSource.findFirst({
+          where: { id: request.params.id, orgId: request.org.id },
+          select: { id: true },
+        });
+        if (!ds) throw new NotFoundError("DocSource not found");
+        await prisma.docSource.update({
+          where: { id: ds.id },
+          data: { evergreen },
+        });
+        return reply.send({ id: ds.id, evergreen });
+      },
+    );
+
     // POST /api/v1/sync — trigger manual full re-sync
     app.post("/api/v1/sync", async (request, reply) => {
       // Duplicate guard — reject if an org-wide sync is already active

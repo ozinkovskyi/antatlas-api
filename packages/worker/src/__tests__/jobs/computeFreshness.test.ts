@@ -14,6 +14,8 @@ vi.mock("@prisma/client", async (importOriginal) => {
       updateMany: vi.fn().mockResolvedValue({ count: 0 }),
     },
     spec: { findUnique: vi.fn().mockResolvedValue(null) },
+    // P2.9 — evergreen lookup. Tests that don't care default to false.
+    docSource: { findUnique: vi.fn().mockResolvedValue({ evergreen: false }) },
     confluenceConnection: { update: vi.fn().mockResolvedValue({}) },
     // P1.4a — event-driven freshness reads
     repoChangeEvent: { findMany: vi.fn().mockResolvedValue([]) },
