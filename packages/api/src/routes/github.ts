@@ -9,9 +9,63 @@ import type {
   GitHubInstallationPayload,
   GitHubInstallationRepositoriesPayload,
   GitHubPullRequestPayload,
+  GitHubPushPayload,
+  ProcessPushEventPayload,
+  PushCommit,
 } from "@antatlas/shared";
 
 const prisma = new PrismaClient();
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+interface CredsPageInput {
+  appId: string;
+  appName: string;
+  clientId: string;
+  clientSecret: string;
+  webhookSecret: string;
+  pem: string;
+}
+
+function renderCredsPage(creds: CredsPageInput): string {
+  const fields: Array<{ label: string; envVar: string; value: string; multiline?: boolean }> = [
+    { label: "App ID", envVar: "GITHUB_APP_ID", value: creds.appId },
+    { label: "App Name", envVar: "GITHUB_APP_NAME", value: creds.appName },
+    { label: "Client ID", envVar: "GITHUB_CLIENT_ID", value: creds.clientId },
+    { label: "Client Secret", envVar: "GITHUB_CLIENT_SECRET", value: creds.clientSecret },
+    { label: "Webhook Secret", envVar: "GITHUB_WEBHOOK_SECRET", value: creds.webhookSecret },
+    { label: "Private Key", envVar: "GITHUB_APP_PRIVATE_KEY", value: creds.pem, multiline: true },
+  ];
+  const rows = fields
+    .map((f) => {
+      const safeVal = escapeHtml(f.value);
+      const safeEnv = escapeHtml(f.envVar);
+      const safeLabel = escapeHtml(f.label);
+      const control = f.multiline
+        ? `<textarea readonly rows="10" style="width:100%;font-family:monospace;font-size:12px;">${safeVal}</textarea>`
+        : `<input readonly value="${safeVal}" style="width:100%;font-family:monospace;font-size:13px;padding:6px;" />`;
+      return `<div style="margin:16px 0;"><label style="display:block;font-weight:600;margin-bottom:4px;">${safeLabel} <span style="font-weight:400;color:#666;font-family:monospace;font-size:12px;">(${safeEnv})</span></label>${control}</div>`;
+    })
+    .join("");
+  return `<!doctype html>
+<html><head><meta charset="utf-8"><title>GitHub App Created</title><meta name="robots" content="noindex,nofollow"></head>
+<body style="font-family:system-ui,sans-serif;max-width:760px;margin:32px auto;padding:0 16px;">
+<h1 style="margin:0 0 8px;">GitHub App Created</h1>
+<div style="background:#fff4e5;border-left:4px solid #f59e00;padding:12px 16px;margin:16px 0;">
+<strong>Copy these credentials now.</strong> They are shown once and are not stored on AntAtlas. GitHub will not show them again — if you close this page without saving them you will need to regenerate the secrets.
+</div>
+<p style="color:#444;">Paste each value into your <code>.env</code> file under the env-var name shown next to the label.</p>
+${rows}
+<p style="color:#888;font-size:13px;margin-top:24px;">After saving, you can close this tab.</p>
+</body></html>`;
+}
 
 const callbackSchema = z.object({
   installationId: z.number(),
@@ -38,27 +92,32 @@ export async function githubRoutes(fastify: FastifyInstance) {
     }
 
     const data = await res.json() as Record<string, unknown>;
-    fastify.log.info({
-      app_id: data.id,
-      client_id: data.client_id,
-      name: data.name,
-      slug: data.slug,
-    }, "=== GITHUB APP CREATED ===");
-    fastify.log.info({ client_secret: data.client_secret }, "client_secret");
-    fastify.log.info({ webhook_secret: data.webhook_secret }, "webhook_secret");
-    fastify.log.info({ pem: (data.pem as string)?.slice(0, 40) + "..." }, "private_key (truncated)");
+    fastify.log.info(
+      {
+        app_id: data.id,
+        app_name: data.name,
+        app_slug: data.slug,
+        client_id: data.client_id,
+        has_client_secret: typeof data.client_secret === "string" && data.client_secret.length > 0,
+        has_webhook_secret: typeof data.webhook_secret === "string" && data.webhook_secret.length > 0,
+        has_pem: typeof data.pem === "string" && data.pem.length > 0,
+      },
+      "github app manifest conversion ok (secrets present, not logged)",
+    );
 
-    // Write credentials to a file for easy copy-paste
-    const fs = await import("fs/promises");
-    await fs.writeFile("/tmp/github_app_credentials.json", JSON.stringify(data, null, 2));
-    fastify.log.info("Full credentials written to /tmp/github_app_credentials.json");
-
-    return reply.type("text/html").send(`
-      <h2>GitHub App Created!</h2>
-      <p>Credentials saved to <code>/tmp/github_app_credentials.json</code></p>
-      <pre>App ID: ${data.id}\nClient ID: ${data.client_id}\nName: ${data.name}</pre>
-      <p>Check your terminal for full details. You can close this tab.</p>
-    `);
+    return reply
+      .header("Cache-Control", "no-store")
+      .type("text/html")
+      .send(
+        renderCredsPage({
+          appId: String(data.id ?? ""),
+          appName: String(data.name ?? ""),
+          clientId: String(data.client_id ?? ""),
+          clientSecret: String(data.client_secret ?? ""),
+          webhookSecret: String(data.webhook_secret ?? ""),
+          pem: String(data.pem ?? ""),
+        }),
+      );
   });
 
   // GET /api/v1/github/install-url — authenticated, no org required
@@ -232,7 +291,20 @@ export async function githubRoutes(fastify: FastifyInstance) {
         { action: installPayload.action, installationId: installPayload.installation.id },
         "GitHub installation event",
       );
-      // Handled via manual callback flow
+      // When the user uninstalls the GitHub App, GitHub fires `installation`
+      // with action="deleted". Without cleanup, the row stays in our DB and
+      // the dashboard keeps showing "Connected" for a vanished installation.
+      if (installPayload.action === "deleted") {
+        const deleted = await prisma.gitHubConnection.deleteMany({
+          where: { installationId: BigInt(installPayload.installation.id) },
+        });
+        fastify.log.info(
+          { installationId: installPayload.installation.id, removed: deleted.count },
+          "GitHub App uninstalled — connection row(s) deleted",
+        );
+      }
+      // installation.created is handled by the explicit /github/callback flow
+      // (the user is redirected back from GitHub with installation_id).
       return reply.code(200).send({ received: true });
     }
 
@@ -260,6 +332,63 @@ export async function githubRoutes(fastify: FastifyInstance) {
           );
         }
       }
+      return reply.code(200).send({ received: true });
+    }
+
+    if (eventType === "push") {
+      const pushPayload = payload as GitHubPushPayload;
+
+      // Skip branch create/delete and tag pushes carrying no commits — nothing
+      // useful to ingest into the event log.
+      if (pushPayload.created || pushPayload.deleted || pushPayload.commits.length === 0) {
+        return reply.code(200).send({ received: true });
+      }
+
+      const repo = await prisma.repository.findFirst({
+        where: { githubRepoId: BigInt(pushPayload.repository.id) },
+      });
+      if (!repo) {
+        return reply.code(200).send({ received: true });
+      }
+
+      // Branch creation reports `before = "0000…0000"`. Treat as null parent.
+      const beforeSha = /^0+$/.test(pushPayload.before) ? null : pushPayload.before;
+
+      // Within a single push, GitHub orders commits oldest → newest. Each
+      // commit's parent is the previous commit's sha; the first commit's
+      // parent is the `before` sha of the push (null for branch creation).
+      // Merge commits have multiple parents; we record only parent[0] (the
+      // branch tip), which is what diff-based downstream signals need.
+      const commits: PushCommit[] = pushPayload.commits.map((c, i) => ({
+        sha: c.id,
+        parentSha: i === 0 ? beforeSha : pushPayload.commits[i - 1]!.id,
+        authorLogin: c.author.username ?? null,
+        authoredAt: c.timestamp,
+        addedPaths: c.added ?? [],
+        removedPaths: c.removed ?? [],
+        modifiedPaths: c.modified ?? [],
+      }));
+
+      const jobPayload: ProcessPushEventPayload = {
+        orgId: repo.orgId,
+        repoId: repo.id,
+        ref: pushPayload.ref,
+        beforeSha,
+        afterSha: pushPayload.after,
+        commits,
+      };
+
+      await webhookQueue.add(JOBS.PROCESS_PUSH_EVENT, jobPayload);
+
+      fastify.log.info(
+        {
+          ref: pushPayload.ref,
+          commitCount: commits.length,
+          repoFullName: pushPayload.repository.full_name,
+        },
+        "Push event queued for processing",
+      );
+
       return reply.code(200).send({ received: true });
     }
 

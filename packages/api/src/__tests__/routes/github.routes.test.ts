@@ -1,5 +1,11 @@
-import { vi, describe, it, expect, beforeEach } from "vitest";
+import { vi, describe, it, expect, beforeEach, afterEach } from "vitest";
 import { createHmac } from "node:crypto";
+
+const mockFsWriteFile = vi.hoisted(() => vi.fn());
+vi.mock("fs/promises", () => ({
+  default: { writeFile: mockFsWriteFile },
+  writeFile: mockFsWriteFile,
+}));
 
 const mockPrisma = vi.hoisted(() => ({
   organization: { findFirst: vi.fn(), create: vi.fn() },
@@ -326,6 +332,202 @@ describe("POST /api/v1/webhooks/github", () => {
     await app.close();
   });
 
+  it("queues processPushEvent on a push to a known repo (P1.2b)", async () => {
+    const repo = { id: "repo-1", orgId: "org-1", githubRepoId: BigInt(555) };
+    mockPrisma.repository.findFirst.mockResolvedValue(repo);
+
+    const payload = JSON.stringify({
+      ref: "refs/heads/main",
+      before: "before123",
+      after: "c2sha",
+      created: false,
+      deleted: false,
+      forced: false,
+      commits: [
+        {
+          id: "c1sha",
+          timestamp: "2026-05-01T12:00:00Z",
+          author: { name: "Alice", email: "alice@example.com", username: "alice" },
+          added: ["src/a.ts"],
+          removed: [],
+          modified: [],
+        },
+        {
+          id: "c2sha",
+          timestamp: "2026-05-01T12:05:00Z",
+          author: { name: "Alice", email: "alice@example.com", username: "alice" },
+          added: [],
+          removed: [],
+          modified: ["src/b.ts"],
+        },
+      ],
+      head_commit: null,
+      repository: { id: 555, name: "api-service", full_name: "acme/api-service" },
+    });
+
+    const app = await buildTestServer();
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/webhooks/github",
+      headers: { "content-type": "application/json", "x-github-event": "push", "x-hub-signature-256": sign(payload) },
+      payload,
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(mockQueueAdd).toHaveBeenCalledWith(
+      "process-push-event",
+      expect.objectContaining({
+        orgId: "org-1",
+        repoId: "repo-1",
+        ref: "refs/heads/main",
+        beforeSha: "before123",
+        afterSha: "c2sha",
+      }),
+    );
+    const enqueuedPayload = mockQueueAdd.mock.calls.find(
+      (c) => c[0] === "process-push-event",
+    )![1] as { commits: Array<{ sha: string; parentSha: string | null; authorLogin: string | null; addedPaths: string[]; removedPaths: string[]; modifiedPaths: string[] }> };
+    expect(enqueuedPayload.commits).toHaveLength(2);
+    expect(enqueuedPayload.commits[0]).toMatchObject({
+      sha: "c1sha",
+      parentSha: "before123",
+      authorLogin: "alice",
+      addedPaths: ["src/a.ts"],
+    });
+    expect(enqueuedPayload.commits[1]).toMatchObject({
+      sha: "c2sha",
+      parentSha: "c1sha",
+      authorLogin: "alice",
+      modifiedPaths: ["src/b.ts"],
+    });
+    await app.close();
+  });
+
+  it("treats all-zeros `before` as null parentSha (branch creation)", async () => {
+    const repo = { id: "repo-1", orgId: "org-1", githubRepoId: BigInt(555) };
+    mockPrisma.repository.findFirst.mockResolvedValue(repo);
+
+    const payload = JSON.stringify({
+      ref: "refs/heads/feature-x",
+      before: "0000000000000000000000000000000000000000",
+      after: "newsha",
+      created: false,
+      deleted: false,
+      commits: [
+        {
+          id: "newsha",
+          timestamp: "2026-05-01T12:00:00Z",
+          author: { name: "Alice", username: "alice" },
+          added: [],
+          removed: [],
+          modified: [],
+        },
+      ],
+      head_commit: null,
+      repository: { id: 555, name: "api-service", full_name: "acme/api-service" },
+    });
+
+    const app = await buildTestServer();
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/webhooks/github",
+      headers: { "content-type": "application/json", "x-github-event": "push", "x-hub-signature-256": sign(payload) },
+      payload,
+    });
+
+    const call = mockQueueAdd.mock.calls.find((c) => c[0] === "process-push-event")!;
+    expect(call[1]).toMatchObject({ beforeSha: null });
+    expect((call[1] as { commits: Array<{ parentSha: string | null }> }).commits[0]!.parentSha).toBeNull();
+    await app.close();
+  });
+
+  it("preserves null authorLogin when commit author isn't linked to a GitHub account", async () => {
+    const repo = { id: "repo-1", orgId: "org-1", githubRepoId: BigInt(555) };
+    mockPrisma.repository.findFirst.mockResolvedValue(repo);
+
+    const payload = JSON.stringify({
+      ref: "refs/heads/main",
+      before: "before",
+      after: "after",
+      commits: [
+        {
+          id: "after",
+          timestamp: "2026-05-01T12:00:00Z",
+          author: { name: "External Bot", email: "bot@example.com" },
+          added: [],
+          removed: [],
+          modified: [],
+        },
+      ],
+      head_commit: null,
+      repository: { id: 555, name: "api", full_name: "acme/api" },
+    });
+
+    const app = await buildTestServer();
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/webhooks/github",
+      headers: { "content-type": "application/json", "x-github-event": "push", "x-hub-signature-256": sign(payload) },
+      payload,
+    });
+
+    const call = mockQueueAdd.mock.calls.find((c) => c[0] === "process-push-event")!;
+    expect((call[1] as { commits: Array<{ authorLogin: string | null }> }).commits[0]!.authorLogin).toBeNull();
+    await app.close();
+  });
+
+  it("ignores push for unknown repo (no enqueue)", async () => {
+    mockPrisma.repository.findFirst.mockResolvedValue(null);
+
+    const payload = JSON.stringify({
+      ref: "refs/heads/main",
+      before: "x",
+      after: "y",
+      commits: [
+        { id: "y", timestamp: "2026-05-01T12:00:00Z", author: { username: "a" }, added: [], removed: [], modified: [] },
+      ],
+      head_commit: null,
+      repository: { id: 9999, name: "unknown", full_name: "unknown/repo" },
+    });
+
+    const app = await buildTestServer();
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/webhooks/github",
+      headers: { "content-type": "application/json", "x-github-event": "push", "x-hub-signature-256": sign(payload) },
+      payload,
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("ignores push events with zero commits (tag pushes, branch ops)", async () => {
+    const payload = JSON.stringify({
+      ref: "refs/tags/v1.0.0",
+      before: "x",
+      after: "y",
+      created: true,
+      deleted: false,
+      commits: [],
+      head_commit: null,
+      repository: { id: 555, name: "api", full_name: "acme/api" },
+    });
+
+    const app = await buildTestServer();
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/webhooks/github",
+      headers: { "content-type": "application/json", "x-github-event": "push", "x-hub-signature-256": sign(payload) },
+      payload,
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+    await app.close();
+  });
+
   it("deletes removed repos on installation_repositories event", async () => {
     mockPrisma.gitHubConnection.findFirst.mockResolvedValue(MOCK_CONNECTION);
     mockPrisma.repository.deleteMany.mockResolvedValue({ count: 1 });
@@ -398,6 +600,116 @@ describe("POST /api/v1/webhooks/github", () => {
 
     expect(res.statusCode).toBe(200);
     expect(mockPrisma.repository.deleteMany).not.toHaveBeenCalled();
+    await app.close();
+  });
+});
+
+// ─── Setup Callback (P1.1a regression) ──────────────────────────────────────
+
+const MANIFEST_PAYLOAD = {
+  id: 12345,
+  name: "antatlas-test-app",
+  slug: "antatlas-test-app",
+  client_id: "Iv1.abcdef0123456789",
+  client_secret: "very-secret-client-secret-do-not-leak",
+  webhook_secret: "very-secret-webhook-secret-do-not-leak",
+  pem: "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBALkBgL\n-----END RSA PRIVATE KEY-----\n",
+};
+
+describe("GET /api/v1/github/setup-callback", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockFsWriteFile.mockReset();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("returns 400 when code is missing and does not call GitHub", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+
+    const app = await buildTestServer();
+    const res = await app.inject({ method: "GET", url: "/api/v1/github/setup-callback" });
+
+    expect(res.statusCode).toBe(400);
+    expect(JSON.parse(res.body)).toEqual({ error: "Missing code" });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("returns 502 when GitHub manifest exchange fails", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response("upstream rejected", { status: 422 })),
+    );
+
+    const app = await buildTestServer();
+    const res = await app.inject({ method: "GET", url: "/api/v1/github/setup-callback?code=bad" });
+
+    expect(res.statusCode).toBe(502);
+    expect(JSON.parse(res.body)).toEqual({ error: "GitHub exchange failed", details: "upstream rejected" });
+    await app.close();
+  });
+
+  it("returns HTML with all credentials, sets Cache-Control: no-store, and includes one-time warning", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response(JSON.stringify(MANIFEST_PAYLOAD), { status: 200 })),
+    );
+
+    const app = await buildTestServer();
+    const res = await app.inject({ method: "GET", url: "/api/v1/github/setup-callback?code=good" });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.headers["content-type"]).toContain("text/html");
+    expect(res.headers["cache-control"]).toBe("no-store");
+
+    // Every credential value renders into the page exactly once or more (we count by inclusion).
+    expect(res.body).toContain(String(MANIFEST_PAYLOAD.id));
+    expect(res.body).toContain(MANIFEST_PAYLOAD.name);
+    expect(res.body).toContain(MANIFEST_PAYLOAD.client_id);
+    expect(res.body).toContain(MANIFEST_PAYLOAD.client_secret);
+    expect(res.body).toContain(MANIFEST_PAYLOAD.webhook_secret);
+    // PEM header line preserved (textarea retains whitespace, dashes pass through unchanged)
+    expect(res.body).toContain("-----BEGIN RSA PRIVATE KEY-----");
+
+    // Env-var hints so developer pastes into correct keys
+    expect(res.body).toContain("GITHUB_APP_ID");
+    expect(res.body).toContain("GITHUB_APP_PRIVATE_KEY");
+    expect(res.body).toContain("GITHUB_CLIENT_SECRET");
+    expect(res.body).toContain("GITHUB_WEBHOOK_SECRET");
+
+    // One-time copy warning + robots noindex (defensive)
+    expect(res.body).toMatch(/Copy these credentials now/i);
+    expect(res.body).toContain("noindex");
+
+    await app.close();
+  });
+
+  it("does NOT write /tmp/github_app_credentials.json on success (P1.1a regression guard)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response(JSON.stringify(MANIFEST_PAYLOAD), { status: 200 })),
+    );
+
+    const app = await buildTestServer();
+    const res = await app.inject({ method: "GET", url: "/api/v1/github/setup-callback?code=good" });
+    expect(res.statusCode).toBe(200);
+
+    // Primary assertion: writeFile is never called by this handler.
+    expect(mockFsWriteFile).not.toHaveBeenCalled();
+
+    // Defensive belt-and-braces: even if some unrelated future code calls writeFile,
+    // it must NOT target the leaky path or anything resembling /tmp/.
+    for (const call of mockFsWriteFile.mock.calls) {
+      const [path] = call as [string, ...unknown[]];
+      const pathStr = typeof path === "string" ? path : String(path);
+      expect(pathStr).not.toContain("github_app_credentials");
+      expect(pathStr.startsWith("/tmp/")).toBe(false);
+    }
+
     await app.close();
   });
 });
