@@ -23,6 +23,7 @@ import { processPushEvent } from "./jobs/processPushEvent.js";
 import { processConfluencePageEvent } from "./jobs/processConfluencePageEvent.js";
 import { classifyChange } from "./jobs/classifyChange.js";
 import { extractSpecDiff } from "./jobs/extractSpecDiff.js";
+import { extractDocInRepoDiff } from "./jobs/extractDocInRepoDiff.js";
 import { process as processArchitectureBuild } from "./jobs/buildArchitecture.js";
 import { process as processSlackAlert } from "./jobs/sendSlackAlert.js";
 import { process as processDocGeneration } from "./jobs/generateDocs.js";
@@ -80,6 +81,9 @@ new Worker(
     }
     if (job.name === JOBS.EXTRACT_SPEC_DIFF) {
       return runWithOrgLock("github-spec-diff", job, () => extractSpecDiff(job as Job<never>));
+    }
+    if (job.name === JOBS.EXTRACT_DOC_IN_REPO_DIFF) {
+      return runWithOrgLock("github-doc-diff", job, () => extractDocInRepoDiff(job as Job<never>));
     }
   },
   { connection, concurrency: 1 },

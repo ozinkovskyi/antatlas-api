@@ -30,6 +30,7 @@ export const JOBS = {
   PROCESS_CONFLUENCE_PAGE_EVENT: "process-confluence-page-event",
   CLASSIFY_CHANGE: "classify-change",
   EXTRACT_SPEC_DIFF: "extract-spec-diff",
+  EXTRACT_DOC_IN_REPO_DIFF: "extract-doc-in-repo-diff",
   BUILD_ARCHITECTURE: "build-architecture",
   SEND_SLACK_ALERT: "send-slack-alert",
   NIGHTLY_FULL_SYNC: "nightly-full-sync",

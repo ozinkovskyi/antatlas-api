@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { extractStructuralFingerprint } from "../utils/structuralFingerprint.js";
+import {
+  extractStructuralFingerprint,
+  diffStructuralFingerprints,
+  fingerprintDiffIsEmpty,
+} from "../utils/structuralFingerprint.js";
 
 describe("extractStructuralFingerprint", () => {
   it("returns an empty fingerprint for null/empty input", () => {
@@ -109,5 +113,94 @@ describe("extractStructuralFingerprint", () => {
     const html = "<p>café 🦋</p>";
     const fp = extractStructuralFingerprint(html);
     expect(fp.contentLength).toBe(Buffer.byteLength(html, "utf8"));
+  });
+});
+
+describe("diffStructuralFingerprints", () => {
+  it("yields empty deltas when before and after are identical", () => {
+    const fp = extractStructuralFingerprint("<h1>A</h1><a href=\"https://x\">x</a>");
+    const d = diffStructuralFingerprints(fp, fp);
+    expect(fingerprintDiffIsEmpty(d)).toBe(true);
+  });
+
+  it("captures headings added/removed", () => {
+    const before = extractStructuralFingerprint("<h1>A</h1><h2>B</h2>");
+    const after = extractStructuralFingerprint("<h1>A</h1><h2>C</h2><h2>D</h2>");
+    const d = diffStructuralFingerprints(before, after);
+    expect(d.headingsAdded.sort()).toEqual(["C", "D"]);
+    expect(d.headingsRemoved).toEqual(["B"]);
+  });
+
+  it("captures links added/removed", () => {
+    const before = extractStructuralFingerprint(`<a href="https://a">a</a><a href="https://b">b</a>`);
+    const after = extractStructuralFingerprint(`<a href="https://a">a</a><a href="https://c">c</a>`);
+    const d = diffStructuralFingerprints(before, after);
+    expect(d.linksAdded).toEqual(["https://c"]);
+    expect(d.linksRemoved).toEqual(["https://b"]);
+  });
+
+  it("counts code blocks added/removed (replacement = +1, -1)", () => {
+    const before = extractStructuralFingerprint(`<pre><code>const x = 1;</code></pre>`);
+    const after = extractStructuralFingerprint(`<pre><code>const x = 2;</code></pre>`);
+    const d = diffStructuralFingerprints(before, after);
+    expect(d.codeBlocksAdded).toBe(1);
+    expect(d.codeBlocksRemoved).toBe(1);
+  });
+
+  it("treats null sides as empty fingerprints (created/deleted file)", () => {
+    const after = extractStructuralFingerprint("<h1>New</h1>");
+    const dCreate = diffStructuralFingerprints(null, after);
+    expect(dCreate.headingsAdded).toEqual(["New"]);
+    expect(dCreate.headingsRemoved).toEqual([]);
+
+    const dDelete = diffStructuralFingerprints(after, null);
+    expect(dDelete.headingsRemoved).toEqual(["New"]);
+    expect(dDelete.headingsAdded).toEqual([]);
+  });
+
+  it("deduplicates within a side — adding the same heading twice still yields a single addition", () => {
+    const before = extractStructuralFingerprint("<h1>A</h1>");
+    const after = extractStructuralFingerprint("<h1>A</h1><h1>A</h1>");
+    const d = diffStructuralFingerprints(before, after);
+    expect(d.headingsAdded).toEqual([]);
+    expect(d.headingsRemoved).toEqual([]);
+  });
+});
+
+describe("fingerprintDiffIsEmpty", () => {
+  it("returns true for the all-empty diff", () => {
+    expect(
+      fingerprintDiffIsEmpty({
+        headingsAdded: [],
+        headingsRemoved: [],
+        linksAdded: [],
+        linksRemoved: [],
+        codeBlocksAdded: 0,
+        codeBlocksRemoved: 0,
+      }),
+    ).toBe(true);
+  });
+
+  it("returns false if any field is non-empty", () => {
+    expect(
+      fingerprintDiffIsEmpty({
+        headingsAdded: ["x"],
+        headingsRemoved: [],
+        linksAdded: [],
+        linksRemoved: [],
+        codeBlocksAdded: 0,
+        codeBlocksRemoved: 0,
+      }),
+    ).toBe(false);
+    expect(
+      fingerprintDiffIsEmpty({
+        headingsAdded: [],
+        headingsRemoved: [],
+        linksAdded: [],
+        linksRemoved: [],
+        codeBlocksAdded: 0,
+        codeBlocksRemoved: 1,
+      }),
+    ).toBe(false);
   });
 });

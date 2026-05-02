@@ -110,7 +110,7 @@ describe("classifyChange (P1.2c / P1.3b)", () => {
       makeJob({ orgId: "org-1", eventId: "evt-1", paths: [] }),
     );
 
-    expect(result).toEqual({ upserted: 0, specDiffEnqueued: 0 });
+    expect(result).toEqual({ upserted: 0, specDiffEnqueued: 0, docDiffEnqueued: 0 });
     expect(mockPrisma.changedFileSignal.upsert).not.toHaveBeenCalled();
   });
 
@@ -171,5 +171,59 @@ describe("classifyChange (P1.2c / P1.3b)", () => {
     );
 
     expect(mockQueueAdd.mock.calls.filter((c) => c[0] === "extract-spec-diff")).toHaveLength(0);
+  });
+
+  // P2.3 — doc-in-repo diff dispatch
+  it("enqueues extractDocInRepoDiff for doc-category paths (README + docs/**)", async () => {
+    const result = await classifyChange(
+      makeJob({
+        orgId: "org-1",
+        eventId: "evt-1",
+        paths: [
+          { path: "README.md", changeKind: "modified" },
+          { path: "docs/architecture.md", changeKind: "added" },
+          { path: "src/handler.ts", changeKind: "modified" }, // not a doc → no enqueue
+        ],
+      }),
+    );
+
+    expect(result.docDiffEnqueued).toBe(2);
+    const docCalls = mockQueueAdd.mock.calls.filter((c) => c[0] === "extract-doc-in-repo-diff");
+    expect(docCalls).toHaveLength(2);
+    expect(docCalls[0]![1]).toMatchObject({
+      orgId: "org-1",
+      repoId: "repo-1",
+      eventId: "evt-1",
+      filePath: "README.md",
+      beforeSha: "before-sha",
+      afterSha: "after-sha",
+      changeKind: "modified",
+    });
+    expect(docCalls[1]![1]).toMatchObject({
+      filePath: "docs/architecture.md",
+      changeKind: "added",
+    });
+  });
+
+  it("still enqueues extractDocInRepoDiff for added docs even when parentSha is null", async () => {
+    // Doc-in-repo diff handles new files by treating before as empty —
+    // it must run even on branch-creation pushes. Different from the
+    // spec-diff gate which requires a parent SHA.
+    mockPrisma.repoChangeEvent.findUnique.mockResolvedValue({
+      id: "evt-1",
+      repoId: "repo-1",
+      parentSha: null,
+      commitSha: "after-sha",
+    });
+
+    const result = await classifyChange(
+      makeJob({
+        orgId: "org-1",
+        eventId: "evt-1",
+        paths: [{ path: "README.md", changeKind: "added" }],
+      }),
+    );
+
+    expect(result.docDiffEnqueued).toBe(1);
   });
 });

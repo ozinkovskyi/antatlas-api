@@ -124,3 +124,51 @@ function uniqueSorted(arr: string[]): string[] {
 function hash16(input: string): string {
   return createHash("sha256").update(input).digest("hex").slice(0, HASH_PREFIX_LEN);
 }
+
+// P2.3 — diff two structural fingerprints. The result drives
+// DocInRepoChangeSignal: a reviewer sees exactly which structural elements
+// (headings, links, code blocks) appeared or disappeared, without ever
+// seeing prose. Set semantics — order changes are NOT detected (a future
+// version could add an "ordering" delta if reviewers ask for it).
+export interface FingerprintDiff {
+  headingsAdded: string[];
+  headingsRemoved: string[];
+  linksAdded: string[];
+  linksRemoved: string[];
+  codeBlocksAdded: number;
+  codeBlocksRemoved: number;
+}
+
+export function diffStructuralFingerprints(
+  before: StructuralFingerprint | null,
+  after: StructuralFingerprint | null,
+): FingerprintDiff {
+  const beforeHeadings = new Set(before?.headings ?? []);
+  const afterHeadings = new Set(after?.headings ?? []);
+  const beforeLinks = new Set(before?.linkUrls ?? []);
+  const afterLinks = new Set(after?.linkUrls ?? []);
+  const beforeCode = new Set(before?.codeBlockHashes ?? []);
+  const afterCode = new Set(after?.codeBlockHashes ?? []);
+
+  return {
+    headingsAdded: [...afterHeadings].filter((h) => !beforeHeadings.has(h)),
+    headingsRemoved: [...beforeHeadings].filter((h) => !afterHeadings.has(h)),
+    linksAdded: [...afterLinks].filter((l) => !beforeLinks.has(l)),
+    linksRemoved: [...beforeLinks].filter((l) => !afterLinks.has(l)),
+    codeBlocksAdded: [...afterCode].filter((c) => !beforeCode.has(c)).length,
+    codeBlocksRemoved: [...beforeCode].filter((c) => !afterCode.has(c)).length,
+  };
+}
+
+/** Returns true when the diff contains any change; false when both sides
+ *  are structurally identical (or both empty). */
+export function fingerprintDiffIsEmpty(d: FingerprintDiff): boolean {
+  return (
+    d.headingsAdded.length === 0 &&
+    d.headingsRemoved.length === 0 &&
+    d.linksAdded.length === 0 &&
+    d.linksRemoved.length === 0 &&
+    d.codeBlocksAdded === 0 &&
+    d.codeBlocksRemoved === 0
+  );
+}

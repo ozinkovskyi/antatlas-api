@@ -770,10 +770,11 @@ model RepoChangeEvent {
   source      ChangeEventSource
   prNumber    Int?                                    // set when source = pr_merge
 
-  org         Organization        @relation(fields: [orgId], references: [id], onDelete: Cascade)
-  repo        Repository          @relation(fields: [repoId], references: [id], onDelete: Cascade)
-  fileSignals ChangedFileSignal[]
-  specSignals SpecChangeSignal[]
+  org             Organization              @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  repo            Repository                @relation(fields: [repoId], references: [id], onDelete: Cascade)
+  fileSignals     ChangedFileSignal[]
+  specSignals     SpecChangeSignal[]
+  docInRepoSignals DocInRepoChangeSignal[]
 
   @@unique([orgId, repoId, commitSha])
   @@index([orgId, authoredAt])
@@ -844,4 +845,42 @@ model SpecChangeSignal {
   @@index([orgId, changeType])
   @@index([orgId, eventId])
   @@map("spec_change_signals")
+}
+
+// ============================================================
+// DOC-IN-REPO CHANGE SIGNALS  (P2.3 — README.md, docs/**)
+// ============================================================
+// Structural diff between a doc-in-repo file at parentSha and headSha.
+// Built on top of the P2.1 structural-fingerprint extractor: we fetch
+// each version ephemerally via withEphemeralFetch, compute the
+// fingerprint (headings, linkUrls, codeBlockHashes), then persist set
+// differences only. No prose, no diff text, no patch hunks — just
+// "what structurally changed" so a reviewer opening a freshness drill-
+// down can see "README.md added section 'Deployment', removed link to
+// docs/legacy.md".
+//
+// Different from SpecChangeSignal: doc-in-repo changes never directly
+// flip freshness to stale (no breaking-change semantics for docs).
+// They feed into the temporal/category filters via the parent
+// ChangedFileSignal (category=doc, weight=0.6).
+
+model DocInRepoChangeSignal {
+  id                String         @id @default(uuid())
+  orgId             String                                       // denormalized for query convenience
+  eventId           String
+  filePath          String                                       // e.g. "README.md", "docs/architecture.md"
+  changeKind        FileChangeKind                               // added | removed | modified | renamed
+  headingsAdded     String[]
+  headingsRemoved   String[]
+  linksAdded        String[]
+  linksRemoved      String[]
+  codeBlocksAdded   Int            @default(0)
+  codeBlocksRemoved Int            @default(0)
+  createdAt         DateTime       @default(now())
+
+  event RepoChangeEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@unique([eventId, filePath])
+  @@index([orgId, eventId])
+  @@map("doc_in_repo_change_signals")
 }

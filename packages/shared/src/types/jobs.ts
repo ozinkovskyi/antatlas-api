@@ -79,6 +79,20 @@ export interface ExtractSpecDiffPayload {
   afterSha: string;
 }
 
+// P2.3 — extractDocInRepoDiff consumes this to fetch a doc-in-repo file
+// (README.md, docs/**) at parent and head SHAs, run the structural-
+// fingerprint diff, and persist a DocInRepoChangeSignal row. Raw markdown
+// lives only inside the withEphemeralFetch processor closure.
+export interface ExtractDocInRepoDiffPayload {
+  orgId: string;
+  repoId: string;
+  eventId: string;
+  filePath: string;
+  beforeSha: string | null;     // null when the file was added in this commit
+  afterSha: string;             // null is not allowed — a removed file is signaled via changeKind alone
+  changeKind: ChangePathKind;
+}
+
 export interface LinkDocsToCodePayload {
   orgId: string;
   pageIds?: string[];

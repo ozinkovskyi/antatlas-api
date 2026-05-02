@@ -6,6 +6,7 @@ import {
   JOBS,
   classifyPath,
   type ClassifyChangePayload,
+  type ExtractDocInRepoDiffPayload,
   type ExtractSpecDiffPayload,
 } from "@antatlas/shared";
 import { isLikelySpecPath } from "../parsers/openapi.js";
@@ -41,6 +42,7 @@ export async function classifyChange(job: Job<ClassifyChangePayload>) {
 
   let upserted = 0;
   let specDiffEnqueued = 0;
+  let docDiffEnqueued = 0;
 
   for (const { path, changeKind } of paths) {
     const category = classifyPath(path);
@@ -85,11 +87,30 @@ export async function classifyChange(job: Job<ClassifyChangePayload>) {
       await githubQueue.add(JOBS.EXTRACT_SPEC_DIFF, diffPayload);
       specDiffEnqueued++;
     }
+
+    // P2.3 — doc-in-repo diff pipeline. README/docs changes get a structural
+    // fingerprint diff so reviewers see headings/links/code-blocks added or
+    // removed without us retaining markdown bodies. Same parent+head SHA gate
+    // as the spec-diff path. Removed files are signaled as well so evidence
+    // pointers can render "this file was removed".
+    if (category === "doc" && event && event.repoId) {
+      const docPayload: ExtractDocInRepoDiffPayload = {
+        orgId,
+        repoId: event.repoId,
+        eventId,
+        filePath: path,
+        beforeSha: event.parentSha,
+        afterSha: event.commitSha,
+        changeKind,
+      };
+      await githubQueue.add(JOBS.EXTRACT_DOC_IN_REPO_DIFF, docPayload);
+      docDiffEnqueued++;
+    }
   }
 
   logger.info(
-    { orgId, eventId, upserted, specDiffEnqueued },
+    { orgId, eventId, upserted, specDiffEnqueued, docDiffEnqueued },
     "Change paths classified",
   );
-  return { upserted, specDiffEnqueued };
+  return { upserted, specDiffEnqueued, docDiffEnqueued };
 }
