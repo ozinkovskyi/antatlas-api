@@ -75,6 +75,9 @@ export async function processPushEvent(job: Job<ProcessPushEventPayload>) {
         authoredAt,
         source: "push",
         prNumber: null,
+        // P2.8 — commitKind is parsed at the route boundary; nullable so
+        // pre-P2.8 payloads still upsert cleanly.
+        commitKind: commit.commitKind ?? null,
       },
       update: {},
       select: { id: true },

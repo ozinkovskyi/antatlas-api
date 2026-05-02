@@ -35,16 +35,37 @@ export interface ProcessPRWebhookPayload {
 // P1.2b — push-webhook payload after the API trims it to the minimum
 // the worker needs. NO content, NO diff, NO full commit message body —
 // only metadata + path lists, which feed RepoChangeEvent + (in P1.2c)
-// ChangedFileSignal classification.
+// ChangedFileSignal classification. P2.8 adds `commitKind`: the parsed
+// conventional-commit type from the message HEADLINE only (no body).
 export interface PushCommit {
   sha: string;
   parentSha: string | null;
   authorLogin: string | null;
   authoredAt: string;            // ISO 8601 from GitHub
+  /** P2.8 — conventional-commit kind parsed from the message headline.
+   *  Headline is dropped after parsing; `null` when unparseable. */
+  commitKind: CommitKind | null;
   addedPaths: string[];
   removedPaths: string[];
   modifiedPaths: string[];
 }
+
+// P2.8 — known conventional-commit kinds. The shared default downweight
+// list (refactor, chore, style, build, ci) reduces a commit's weight
+// relative to its file-category default; everything else passes through.
+export type CommitKind =
+  | "feat"
+  | "fix"
+  | "refactor"
+  | "chore"
+  | "docs"
+  | "style"
+  | "test"
+  | "build"
+  | "ci"
+  | "perf"
+  | "revert"
+  | "other";
 
 export interface ProcessPushEventPayload {
   orgId: string;

@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { PrismaClient } from "@prisma/client";
 import { z } from "zod";
-import { JOBS, SYNC_STATUS, SYNC_STALE_MINUTES } from "@antatlas/shared";
+import { JOBS, SYNC_STATUS, SYNC_STALE_MINUTES, parseCommitKind } from "@antatlas/shared";
 import { generateInstallUrl, verifyWebhookSignature, getInstallationToken, getInstallation, listInstallationRepos } from "../services/github.service.js";
 import { githubQueue, webhookQueue } from "../services/queue.service.js";
 import { orgContext } from "../middleware/orgContext.js";
@@ -364,6 +364,9 @@ export async function githubRoutes(fastify: FastifyInstance) {
         parentSha: i === 0 ? beforeSha : pushPayload.commits[i - 1]!.id,
         authorLogin: c.author.username ?? null,
         authoredAt: c.timestamp,
+        // P2.8 — parse commit-kind from the headline only and discard
+        // the rest of the message at the route boundary.
+        commitKind: parseCommitKind(c.message),
         addedPaths: c.added ?? [],
         removedPaths: c.removed ?? [],
         modifiedPaths: c.modified ?? [],

@@ -10,6 +10,7 @@ export * from "./utils/dates.js";
 export * from "./utils/matchSignals.js";
 export * from "./utils/classifyPath.js";
 export * from "./utils/structuralFingerprint.js";
+export * from "./utils/commitKind.js";
 
 // Matching
 export * from "./matching/match_decision_engine.js";

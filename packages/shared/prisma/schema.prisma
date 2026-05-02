@@ -812,6 +812,11 @@ model RepoChangeEvent {
   receivedAt  DateTime          @default(now())
   source      ChangeEventSource
   prNumber    Int?                                    // set when source = pr_merge
+  // P2.8 — parsed conventional-commit kind from the message headline.
+  // Used in computeFreshness as a multiplier on the file-category
+  // weight (refactor/chore/style/build/ci/docs/test → 0.5×). The full
+  // commit message is NOT stored; only the parsed enum-like string.
+  commitKind  String?
 
   org             Organization              @relation(fields: [orgId], references: [id], onDelete: Cascade)
   repo            Repository                @relation(fields: [repoId], references: [id], onDelete: Cascade)

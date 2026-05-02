@@ -4,6 +4,7 @@ import pino from "pino";
 import {
   BREAKING_SPEC_CHANGES,
   JOBS,
+  commitKindMultiplier,
   computeStaleDays,
   decideFreshnessFromEvents,
   resolveFreshnessConfig,
@@ -13,6 +14,7 @@ import {
   maybeCreateProposal,
   persistDocFreshnessFromDecision,
   type BreakingSpecSignalInput,
+  type CommitKind,
   type ComputeFreshnessPayload,
   type FreshnessScore,
   type RelevantEventInput,
@@ -140,6 +142,7 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
         select: {
           id: true,
           authoredAt: true,
+          commitKind: true,                 // P2.8
           fileSignals: {
             select: { weight: true, category: true },
           },
@@ -149,15 +152,22 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
       });
       relevantEvents = events
         .map((e) => {
-          // Recompute effective weight per signal using current org config,
-          // pick the highest of the event. Events whose top weight falls
-          // below the threshold are filtered out.
+          // P2.4 — recompute effective weight per signal using current org
+          // config; pick the highest in the event. P2.8 — multiply by the
+          // commit-kind multiplier (refactor/chore/style/build/ci/docs/
+          // test → 0.5×; everything else → 1.0×). Events whose final
+          // weight falls below the threshold are filtered out.
           let topWeight = 0;
           for (const sig of e.fileSignals) {
             const effective = cfg.categoryWeights[sig.category] ?? sig.weight;
             if (effective > topWeight) topWeight = effective;
           }
-          return { eventId: e.id, authoredAt: e.authoredAt, weight: topWeight };
+          const kindMult = commitKindMultiplier(e.commitKind as CommitKind | null);
+          return {
+            eventId: e.id,
+            authoredAt: e.authoredAt,
+            weight: topWeight * kindMult,
+          };
         })
         .filter((e) => e.weight >= cfg.relevanceThreshold);
     }
