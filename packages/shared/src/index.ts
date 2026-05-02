@@ -21,6 +21,7 @@ export * from "./matching/persistDocFreshness.js";
 export * from "./matching/persistMatchDecision.js";
 export * from "./matching/docUpdateProposal.js";
 export * from "./matching/decideFreshnessFromEvents.js";
+export * from "./matching/orgConfig.js";
 
 // Sync
 export * from "./sync/reapStuckSyncs.js";

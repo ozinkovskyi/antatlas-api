@@ -18,6 +18,8 @@ vi.mock("@prisma/client", async (importOriginal) => {
     // P1.4a — event-driven freshness reads
     repoChangeEvent: { findMany: vi.fn().mockResolvedValue([]) },
     specChangeSignal: { findMany: vi.fn().mockResolvedValue([]) },
+    // P2.4 — per-org overrides; tests don't customize, default null = use shared defaults
+    organizationSettings: { findUnique: vi.fn().mockResolvedValue(null) },
   };
   // Preserve the real Prisma namespace export so code that uses
   // Prisma.JsonNull / Prisma.InputJsonValue (e.g. docUpdateProposal) works.

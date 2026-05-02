@@ -4,9 +4,9 @@ import pino from "pino";
 import {
   BREAKING_SPEC_CHANGES,
   JOBS,
-  RELEVANCE_THRESHOLD,
   computeStaleDays,
   decideFreshnessFromEvents,
+  resolveFreshnessConfig,
   scoreFromStaleDays,
   isScoreDowngrade,
   isFreshnessEligible,
@@ -42,6 +42,14 @@ export async function process(job: Job<ComputeFreshnessPayload>) {
 async function runCompute(job: Job<ComputeFreshnessPayload>) {
   const { orgId, pageIds } = job.data;
   logger.info({ orgId }, "Starting freshness computation");
+
+  // P2.4 / P2.5 / P2.6 — resolve per-org config once per job. Defaults
+  // apply when the org hasn't customized anything; explicit overrides
+  // win on a per-field basis. Reading at job start (not per-page) is
+  // fine because settings rarely change during a job's lifetime, and a
+  // mid-job change would correctly be picked up on the next run.
+  const settings = await prisma.organizationSettings.findUnique({ where: { orgId } });
+  const cfg = resolveFreshnessConfig(settings);
 
   const pages = await prisma.confluencePage.findMany({
     where: {
@@ -117,32 +125,41 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
     let breakingSpecSignals: BreakingSpecSignalInput[] = [];
 
     if (match?.repoId && docLastUpdatedAt) {
+      // P2.4 — pull category alongside weight so we can recompute the
+      // effective weight from cfg.categoryWeights at decision time. The
+      // stored weight reflects the org's policy at classify-time; if the
+      // org has overridden category weights since, we'd otherwise apply
+      // a stale weight to recent events. Using cfg.categoryWeights[cat]
+      // makes overrides take effect on the next freshness run without
+      // a backfill.
       const events = await prisma.repoChangeEvent.findMany({
         where: {
           repoId: match.repoId,
           authoredAt: { gt: docLastUpdatedAt },
-          fileSignals: {
-            some: { weight: { gte: RELEVANCE_THRESHOLD } },
-          },
         },
         select: {
           id: true,
           authoredAt: true,
           fileSignals: {
-            where: { weight: { gte: RELEVANCE_THRESHOLD } },
-            select: { weight: true },
-            orderBy: { weight: "desc" },
-            take: 1,
+            select: { weight: true, category: true },
           },
         },
         orderBy: { authoredAt: "desc" },
         take: 100,
       });
-      relevantEvents = events.map((e) => ({
-        eventId: e.id,
-        authoredAt: e.authoredAt,
-        weight: e.fileSignals[0]?.weight ?? 0,
-      }));
+      relevantEvents = events
+        .map((e) => {
+          // Recompute effective weight per signal using current org config,
+          // pick the highest of the event. Events whose top weight falls
+          // below the threshold are filtered out.
+          let topWeight = 0;
+          for (const sig of e.fileSignals) {
+            const effective = cfg.categoryWeights[sig.category] ?? sig.weight;
+            if (effective > topWeight) topWeight = effective;
+          }
+          return { eventId: e.id, authoredAt: e.authoredAt, weight: topWeight };
+        })
+        .filter((e) => e.weight >= cfg.relevanceThreshold);
     }
 
     if (match?.specId && docLastUpdatedAt) {
@@ -171,6 +188,7 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
       lastDocUpdateAt: docLastUpdatedAt,
       relevantEvents,
       breakingSpecSignals,
+      driftingMaxDays: cfg.driftingMaxDays,
     });
 
     let previousFreshnessState: Awaited<ReturnType<typeof persistDocFreshnessFromDecision>> = null;

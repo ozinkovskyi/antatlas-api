@@ -1,7 +1,14 @@
 import type { FastifyInstance } from "fastify";
-import { PrismaClient } from "@prisma/client";
+import { PrismaClient, Prisma } from "@prisma/client";
 import { z } from "zod";
-import { NotFoundError, encrypt, JOBS, SYNC_STATUS } from "@antatlas/shared";
+import {
+  NotFoundError,
+  encrypt,
+  JOBS,
+  SYNC_STATUS,
+  DEFAULT_FRESHNESS_CONFIG,
+  resolveFreshnessConfig,
+} from "@antatlas/shared";
 import { config } from "../config.js";
 import { orgContext } from "../middleware/orgContext.js";
 import {
@@ -15,6 +22,20 @@ const prisma = new PrismaClient();
 const slackSchema = z.object({
   webhookUrl: z.string().url(),
   channelName: z.string().optional(),
+});
+
+// P2.4 / P2.5 / P2.6 / P2.10 — body schema for the freshness-config PUT.
+// Every field is optional; only sent fields are written. Send `null` (or
+// omit the field) to revert a single override back to the shared default.
+const FILE_CATEGORIES = ["api", "schema", "doc", "other", "config", "infra", "test"] as const;
+const freshnessConfigSchema = z.object({
+  categoryWeights: z
+    .record(z.enum(FILE_CATEGORIES), z.number().min(0).max(1))
+    .nullable()
+    .optional(),
+  relevanceThreshold: z.number().min(0).max(1).nullable().optional(),
+  driftingMaxDays: z.number().int().positive().nullable().optional(),
+  noLLMMode: z.boolean().nullable().optional(),
 });
 
 const championSchema = z.object({
@@ -101,6 +122,67 @@ export async function settingsRoutes(fastify: FastifyInstance) {
         return reply.code(204).send();
       },
     );
+
+    // GET /api/v1/settings/freshness-config — current org overrides + the
+    // shared defaults so the UI can show "default = 0.4 (using default)" or
+    // "custom = 0.6". P2.4 / P2.5 / P2.6 / P2.10.
+    app.get("/api/v1/settings/freshness-config", async (request, reply) => {
+      const settings = await prisma.organizationSettings.findUnique({
+        where: { orgId: request.org.id },
+      });
+      const resolved = resolveFreshnessConfig(settings);
+      return reply.send({
+        defaults: DEFAULT_FRESHNESS_CONFIG,
+        overrides: settings
+          ? {
+              categoryWeights: settings.categoryWeights ?? null,
+              relevanceThreshold: settings.relevanceThreshold ?? null,
+              driftingMaxDays: settings.driftingMaxDays ?? null,
+              noLLMMode: settings.noLLMMode,
+            }
+          : { categoryWeights: null, relevanceThreshold: null, driftingMaxDays: null, noLLMMode: false },
+        resolved,
+      });
+    });
+
+    // PUT /api/v1/settings/freshness-config — write per-org overrides.
+    // Only the fields present in the body are written; `null` reverts that
+    // field to the shared default.
+    app.put("/api/v1/settings/freshness-config", async (request, reply) => {
+      const body = freshnessConfigSchema.parse(request.body);
+      const data: {
+        categoryWeights?: Prisma.InputJsonValue | typeof Prisma.JsonNull;
+        relevanceThreshold?: number | null;
+        driftingMaxDays?: number | null;
+        noLLMMode?: boolean;
+      } = {};
+      if ("categoryWeights" in body) {
+        data.categoryWeights =
+          body.categoryWeights === null
+            ? Prisma.JsonNull
+            : (body.categoryWeights as unknown as Prisma.InputJsonValue);
+      }
+      if ("relevanceThreshold" in body) {
+        data.relevanceThreshold = body.relevanceThreshold ?? null;
+      }
+      if ("driftingMaxDays" in body) {
+        data.driftingMaxDays = body.driftingMaxDays ?? null;
+      }
+      if ("noLLMMode" in body && body.noLLMMode !== null) {
+        data.noLLMMode = body.noLLMMode;
+      }
+
+      await prisma.organizationSettings.upsert({
+        where: { orgId: request.org.id },
+        create: { orgId: request.org.id, ...data },
+        update: data,
+      });
+
+      const settings = await prisma.organizationSettings.findUnique({
+        where: { orgId: request.org.id },
+      });
+      return reply.send({ resolved: resolveFreshnessConfig(settings) });
+    });
 
     // POST /api/v1/sync — trigger manual full re-sync
     app.post("/api/v1/sync", async (request, reply) => {

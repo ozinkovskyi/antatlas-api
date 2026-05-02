@@ -41,8 +41,47 @@ model Organization {
   specs                 Spec[]
   sourceFetchAudits     SourceFetchAudit[]
   repoChangeEvents      RepoChangeEvent[]
+  settings              OrganizationSettings?
 
   @@map("organizations")
+}
+
+// ============================================================
+// ORGANIZATION SETTINGS  (P2.4 / P2.5 / P2.6 / P2.10)
+// ============================================================
+// Per-org overrides for the freshness/decision constants and feature
+// gates. NULL on any column means "use the shared default from
+// packages/shared/src/constants.ts" — the helper getOrgFreshnessConfig
+// merges defaults + overrides so callers don't need to know which is
+// which.
+//
+// Why a separate model rather than a Json column on Organization:
+// - Easier to query/index per-field (e.g. "all orgs with noLLMMode=true")
+// - Easier to migrate future fields without rewriting JSON shape
+// - Type-safe defaults at the DB level
+
+model OrganizationSettings {
+  id              String  @id @default(uuid())
+  orgId           String  @unique
+  // P2.4 — overrides default CATEGORY_WEIGHTS. Json shape is
+  // Partial<Record<FileCategory, number>>; missing keys fall back to
+  // shared defaults.
+  categoryWeights Json?
+  // P2.5 — overrides RELEVANCE_THRESHOLD (default 0.4).
+  relevanceThreshold Float?
+  // P2.6 — overrides FRESHNESS.DRIFTING_MAX_DAYS (default 30).
+  driftingMaxDays Int?
+  // P2.10 — when true, all Claude/LLM call sites short-circuit to
+  // deterministic-only paths. The matcher still works (deterministic
+  // signals are unchanged); doc-generation refuses the request.
+  noLLMMode       Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@map("organization_settings")
 }
 
 // ============================================================
