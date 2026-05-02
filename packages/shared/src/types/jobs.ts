@@ -84,6 +84,27 @@ export interface LinkDocsToCodePayload {
   pageIds?: string[];
 }
 
+// P2.2 — webhook event from Confluence telling us a page changed. Trimmed
+// at the route boundary to the minimum we need; raw webhook body is
+// discarded. The worker re-fetches the page through withEphemeralFetch
+// to recompute the fingerprint + hash.
+export type ConfluencePageEventType =
+  | "page_created"
+  | "page_updated"
+  | "page_removed"
+  | "page_archived"
+  | "page_restored"
+  | "page_trashed";
+
+export interface ProcessConfluencePageEventPayload {
+  orgId: string;
+  /** Atlassian's page id (string), not our internal ConfluencePage.id. */
+  confluencePageId: string;
+  eventType: ConfluencePageEventType;
+  /** Atlassian timestamp (ms epoch) for ordering / dedup. */
+  occurredAt: number;
+}
+
 export interface BuildArchitecturePayload {
   orgId: string;
 }

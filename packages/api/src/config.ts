@@ -29,6 +29,10 @@ const envSchema = z.object({
   CONFLUENCE_CLIENT_ID: z.string(),
   CONFLUENCE_CLIENT_SECRET: z.string(),
   CONFLUENCE_CALLBACK_URL: z.string(),
+  // P2.2 — shared HMAC secret for inbound Confluence REST-API webhooks.
+  // Optional in dev so the API still boots without webhook config; the route
+  // refuses traffic with a 503 when the secret is unset.
+  CONFLUENCE_WEBHOOK_SECRET: z.string().optional(),
 
   // Anthropic
   ANTHROPIC_API_KEY: z.string(),

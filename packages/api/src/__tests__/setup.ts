@@ -13,6 +13,7 @@ process.env.GITHUB_WEBHOOK_SECRET = "webhook_secret";
 process.env.CONFLUENCE_CLIENT_ID = "confluence_client_id";
 process.env.CONFLUENCE_CLIENT_SECRET = "confluence_client_secret";
 process.env.CONFLUENCE_CALLBACK_URL = "http://localhost:3001/api/v1/confluence/callback";
+process.env.CONFLUENCE_WEBHOOK_SECRET = "test-confluence-webhook-secret";
 process.env.ANTHROPIC_API_KEY = "sk-ant-test-key";
 // 64 hex chars = 32 bytes
 process.env.ENCRYPTION_KEY = "a".repeat(64);

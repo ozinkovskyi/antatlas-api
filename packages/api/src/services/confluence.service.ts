@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, createHmac, timingSafeEqual } from "node:crypto";
 import { config } from "../config.js";
 import type { AtlassianTokenResponse, AtlassianResource } from "@antatlas/shared";
 
@@ -54,6 +54,33 @@ export async function exchangeCodeForTokens(code: string): Promise<AtlassianToke
   }
 
   return resp.json() as Promise<AtlassianTokenResponse>;
+}
+
+// P2.2 — verify the HMAC SHA-256 signature on an inbound Confluence webhook.
+// Atlassian's REST-API webhooks (POST /wiki/rest/api/webhooks) sign every
+// delivery with the per-webhook shared secret using `X-Hub-Signature` header
+// (format `sha256=<hex>`, mirrors GitHub's). We use a single shared secret
+// across all org subscriptions for now; per-org rotation is a Phase 3 ask.
+//
+// Returns true only when the signature decodes cleanly AND matches in
+// constant time. Any deviation — wrong format, wrong length, wrong key —
+// returns false silently (no information leak about which check failed).
+export function verifyConfluenceWebhookSignature(
+  rawBody: string,
+  signature: string | undefined,
+  secret: string,
+): boolean {
+  if (!signature || !signature.startsWith("sha256=")) return false;
+  const expected =
+    "sha256=" + createHmac("sha256", secret).update(rawBody).digest("hex");
+  const got = Buffer.from(signature);
+  const want = Buffer.from(expected);
+  if (got.length !== want.length) return false;
+  try {
+    return timingSafeEqual(got, want);
+  } catch {
+    return false;
+  }
 }
 
 export async function getCloudId(accessToken: string): Promise<AtlassianResource> {

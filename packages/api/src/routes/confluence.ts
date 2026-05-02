@@ -1,16 +1,43 @@
 import type { FastifyInstance } from "fastify";
 import { PrismaClient } from "@prisma/client";
 import { Redis } from "ioredis";
-import { encrypt, JOBS } from "@antatlas/shared";
+import {
+  encrypt,
+  JOBS,
+  type ConfluencePageEventType,
+  type ProcessConfluencePageEventPayload,
+} from "@antatlas/shared";
 import { config } from "../config.js";
 import {
   generateStateToken,
   generateAuthUrl,
   exchangeCodeForTokens,
   getCloudId,
+  verifyConfluenceWebhookSignature,
 } from "../services/confluence.service.js";
-import { confluenceQueue } from "../services/queue.service.js";
+import { confluenceQueue, webhookQueue } from "../services/queue.service.js";
 import { orgContext } from "../middleware/orgContext.js";
+
+// P2.2 — Atlassian REST-API webhook event names we react to. Anything else
+// is logged and dropped at the route boundary — keeping our trust surface
+// (and the worker's job mix) minimal.
+const KNOWN_EVENT_TYPES = new Set<ConfluencePageEventType>([
+  "page_created",
+  "page_updated",
+  "page_removed",
+  "page_archived",
+  "page_restored",
+  "page_trashed",
+]);
+
+interface ConfluenceWebhookBody {
+  event?: string;
+  timestamp?: number;
+  page?: {
+    id?: string | number;
+    spaceKey?: string;
+  };
+}
 
 const prisma = new PrismaClient();
 const redis = new Redis({ host: config.REDIS_HOST, port: config.REDIS_PORT });
@@ -144,4 +171,90 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
       }
     },
   );
+
+  // POST /api/v1/webhooks/confluence?orgId=<uuid> — NO Clerk auth, HMAC-verified.
+  //
+  // Atlassian REST-API webhooks are subscribed per-org against the URL
+  // `/api/v1/webhooks/confluence?orgId=<uuid>`. The orgId scopes the event
+  // to one ConfluenceConnection; the signature is HMAC SHA-256 against the
+  // raw body using CONFLUENCE_WEBHOOK_SECRET.
+  //
+  // We trim the payload to {orgId, confluencePageId, eventType, occurredAt}
+  // and discard the rest — the worker re-fetches via withEphemeralFetch so
+  // we never persist the body. Subscription itself (POST /wiki/rest/api/
+  // webhooks during OAuth callback) is deferred — operators register the
+  // webhook manually for now.
+  fastify.register(async (app) => {
+    app.addContentTypeParser("application/json", { parseAs: "string" }, (_req, body, done) => {
+      done(null, body);
+    });
+
+    app.post<{ Querystring: { orgId?: string } }>(
+      "/api/v1/webhooks/confluence",
+      async (request, reply) => {
+        const secret = config.CONFLUENCE_WEBHOOK_SECRET;
+        if (!secret) {
+          // Endpoint is mounted but the operator hasn't configured a secret.
+          // Refuse traffic loudly so a misconfigured deployment doesn't accept
+          // unsigned events silently.
+          return reply.code(503).send({ error: "Webhook receiver not configured" });
+        }
+
+        const rawBody = request.body as string;
+        const signature = request.headers["x-hub-signature"] as string | undefined;
+        if (!verifyConfluenceWebhookSignature(rawBody, signature, secret)) {
+          return reply.code(401).send({ error: "Invalid webhook signature" });
+        }
+
+        const orgId = request.query.orgId;
+        if (!orgId) {
+          return reply.code(400).send({ error: "Missing orgId query parameter" });
+        }
+
+        // Confirm the org has an active Confluence connection — webhooks for
+        // disconnected orgs are dropped without enqueuing a job (avoid wasted
+        // worker cycles on a 404 fetch).
+        const connection = await prisma.confluenceConnection.findUnique({
+          where: { orgId },
+          select: { id: true },
+        });
+        if (!connection) {
+          fastify.log.warn({ orgId }, "Confluence webhook for org without connection — dropping");
+          return reply.code(200).send({ received: true, dropped: "no_connection" });
+        }
+
+        let payload: ConfluenceWebhookBody;
+        try {
+          payload = JSON.parse(rawBody) as ConfluenceWebhookBody;
+        } catch {
+          return reply.code(400).send({ error: "Invalid JSON body" });
+        }
+
+        const eventType = payload.event as ConfluencePageEventType | undefined;
+        if (!eventType || !KNOWN_EVENT_TYPES.has(eventType)) {
+          fastify.log.info({ orgId, event: payload.event }, "Ignoring non-page Confluence webhook");
+          return reply.code(200).send({ received: true, dropped: "unknown_event" });
+        }
+
+        const pageId = payload.page?.id;
+        if (pageId == null) {
+          return reply.code(400).send({ error: "Missing page.id in payload" });
+        }
+
+        const jobPayload: ProcessConfluencePageEventPayload = {
+          orgId,
+          confluencePageId: String(pageId),
+          eventType,
+          occurredAt: typeof payload.timestamp === "number" ? payload.timestamp : Date.now(),
+        };
+        await webhookQueue.add(JOBS.PROCESS_CONFLUENCE_PAGE_EVENT, jobPayload);
+
+        fastify.log.info(
+          { orgId, confluencePageId: jobPayload.confluencePageId, eventType },
+          "Confluence webhook accepted",
+        );
+        return reply.code(200).send({ received: true });
+      },
+    );
+  });
 }

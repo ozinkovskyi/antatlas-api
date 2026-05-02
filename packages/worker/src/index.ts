@@ -20,6 +20,7 @@ import { process as processLLMAnalysis } from "./jobs/linkDocsToCode.js";
 import { process as processFreshness } from "./jobs/computeFreshness.js";
 import { process as processWebhook } from "./jobs/processWebhook.js";
 import { processPushEvent } from "./jobs/processPushEvent.js";
+import { processConfluencePageEvent } from "./jobs/processConfluencePageEvent.js";
 import { classifyChange } from "./jobs/classifyChange.js";
 import { extractSpecDiff } from "./jobs/extractSpecDiff.js";
 import { process as processArchitectureBuild } from "./jobs/buildArchitecture.js";
@@ -105,6 +106,9 @@ new Worker(
     }
     if (job.name === JOBS.PROCESS_PUSH_EVENT) {
       return processPushEvent(job as Job<never>);
+    }
+    if (job.name === JOBS.PROCESS_CONFLUENCE_PAGE_EVENT) {
+      return processConfluencePageEvent(job as Job<never>);
     }
     if (job.name === JOBS.CLASSIFY_CHANGE) {
       return classifyChange(job as Job<never>);

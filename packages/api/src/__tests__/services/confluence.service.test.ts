@@ -1,5 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { generateStateToken, generateAuthUrl, exchangeCodeForTokens, getCloudId } from "../../services/confluence.service.js";
+import { createHmac } from "node:crypto";
+import {
+  generateStateToken,
+  generateAuthUrl,
+  exchangeCodeForTokens,
+  getCloudId,
+  verifyConfluenceWebhookSignature,
+} from "../../services/confluence.service.js";
 
 describe("generateStateToken", () => {
   it("returns a 64-char hex string", () => {
@@ -106,5 +113,46 @@ describe("getCloudId", () => {
     } as Response);
 
     await expect(getCloudId("bad-token")).rejects.toThrow("401");
+  });
+});
+
+describe("verifyConfluenceWebhookSignature", () => {
+  const secret = "test-confluence-secret";
+
+  function sign(payload: string, key = secret): string {
+    return "sha256=" + createHmac("sha256", key).update(payload).digest("hex");
+  }
+
+  it("returns true for a valid signature", () => {
+    const body = JSON.stringify({ event: "page_updated", page: { id: "1" } });
+    expect(verifyConfluenceWebhookSignature(body, sign(body), secret)).toBe(true);
+  });
+
+  it("returns false when the secret is wrong", () => {
+    const body = "{}";
+    const sig = sign(body, "wrong-secret");
+    expect(verifyConfluenceWebhookSignature(body, sig, secret)).toBe(false);
+  });
+
+  it("returns false when the body is tampered", () => {
+    const original = "{}";
+    const sig = sign(original);
+    const tampered = `{"x":1}`;
+    expect(verifyConfluenceWebhookSignature(tampered, sig, secret)).toBe(false);
+  });
+
+  it("returns false when the prefix is missing", () => {
+    const body = "{}";
+    const hexOnly = createHmac("sha256", secret).update(body).digest("hex");
+    expect(verifyConfluenceWebhookSignature(body, hexOnly, secret)).toBe(false);
+  });
+
+  it("returns false when the header is undefined", () => {
+    expect(verifyConfluenceWebhookSignature("{}", undefined, secret)).toBe(false);
+  });
+
+  it("returns false (does not throw) on length-mismatched signature", () => {
+    expect(() => verifyConfluenceWebhookSignature("{}", "sha256=abc", secret)).not.toThrow();
+    expect(verifyConfluenceWebhookSignature("{}", "sha256=abc", secret)).toBe(false);
   });
 });

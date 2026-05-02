@@ -248,3 +248,177 @@ describe("GET /api/v1/confluence/callback", () => {
     await app.close();
   });
 });
+
+// ─── P2.2 Webhook receiver ───────────────────────────────────────────────
+
+describe("POST /api/v1/webhooks/confluence", () => {
+  const SECRET = "test-confluence-webhook-secret"; // matches setup.ts
+  const ORG_ID = "org-1";
+
+  function sign(body: string): string {
+    // Re-derive — keeps the test contract honest if the route ever changes
+    // header name or hash algorithm, the test will catch it.
+    const { createHmac } = require("node:crypto");
+    return "sha256=" + createHmac("sha256", SECRET).update(body).digest("hex");
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({ id: "cf-conn-1" });
+  });
+
+  it("returns 401 on missing signature", async () => {
+    const app = await buildTestServer();
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/webhooks/confluence?orgId=${ORG_ID}`,
+      headers: { "content-type": "application/json" },
+      payload: JSON.stringify({ event: "page_updated", page: { id: "1" } }),
+    });
+    expect(res.statusCode).toBe(401);
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("returns 401 on bad signature", async () => {
+    const app = await buildTestServer();
+    const body = JSON.stringify({ event: "page_updated", page: { id: "1" } });
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/webhooks/confluence?orgId=${ORG_ID}`,
+      headers: { "content-type": "application/json", "x-hub-signature": "sha256=deadbeef" },
+      payload: body,
+    });
+    expect(res.statusCode).toBe(401);
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("returns 400 when orgId is missing", async () => {
+    const app = await buildTestServer();
+    const body = JSON.stringify({ event: "page_updated", page: { id: "1" } });
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/webhooks/confluence`,
+      headers: { "content-type": "application/json", "x-hub-signature": sign(body) },
+      payload: body,
+    });
+    expect(res.statusCode).toBe(400);
+    expect(JSON.parse(res.body).error).toContain("orgId");
+    await app.close();
+  });
+
+  it("returns 200 and drops events for orgs without a Confluence connection", async () => {
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue(null);
+    const app = await buildTestServer();
+    const body = JSON.stringify({ event: "page_updated", page: { id: "1" } });
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/webhooks/confluence?orgId=${ORG_ID}`,
+      headers: { "content-type": "application/json", "x-hub-signature": sign(body) },
+      payload: body,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ received: true, dropped: "no_connection" });
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("drops unknown event types without enqueuing a job", async () => {
+    const app = await buildTestServer();
+    const body = JSON.stringify({ event: "comment_created", page: { id: "1" } });
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/webhooks/confluence?orgId=${ORG_ID}`,
+      headers: { "content-type": "application/json", "x-hub-signature": sign(body) },
+      payload: body,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ received: true, dropped: "unknown_event" });
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("returns 400 when page.id is missing", async () => {
+    const app = await buildTestServer();
+    const body = JSON.stringify({ event: "page_updated", page: {} });
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/webhooks/confluence?orgId=${ORG_ID}`,
+      headers: { "content-type": "application/json", "x-hub-signature": sign(body) },
+      payload: body,
+    });
+    expect(res.statusCode).toBe(400);
+    await app.close();
+  });
+
+  it("enqueues a trimmed PROCESS_CONFLUENCE_PAGE_EVENT job for a valid page_updated event", async () => {
+    const app = await buildTestServer();
+    const body = JSON.stringify({
+      event: "page_updated",
+      timestamp: 1735689600000,
+      page: { id: "12345", spaceKey: "ENG" },
+      userAccountId: "5b10ac...",  // intentionally noise — must NOT reach the worker payload
+    });
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/webhooks/confluence?orgId=${ORG_ID}`,
+      headers: { "content-type": "application/json", "x-hub-signature": sign(body) },
+      payload: body,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ received: true });
+    expect(mockQueueAdd).toHaveBeenCalledTimes(1);
+    expect(mockQueueAdd).toHaveBeenCalledWith("process-confluence-page-event", {
+      orgId: ORG_ID,
+      confluencePageId: "12345",
+      eventType: "page_updated",
+      occurredAt: 1735689600000,
+    });
+    await app.close();
+  });
+
+  it("normalizes a numeric page.id to a string and defaults occurredAt when missing", async () => {
+    const app = await buildTestServer();
+    const body = JSON.stringify({ event: "page_created", page: { id: 67890 } });
+    const before = Date.now();
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/webhooks/confluence?orgId=${ORG_ID}`,
+      headers: { "content-type": "application/json", "x-hub-signature": sign(body) },
+      payload: body,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(mockQueueAdd).toHaveBeenCalledTimes(1);
+    const enqueued = mockQueueAdd.mock.calls[0]![1] as {
+      orgId: string;
+      confluencePageId: string;
+      eventType: string;
+      occurredAt: number;
+    };
+    expect(enqueued.confluencePageId).toBe("67890");
+    expect(enqueued.eventType).toBe("page_created");
+    expect(enqueued.occurredAt).toBeGreaterThanOrEqual(before);
+    await app.close();
+  });
+
+  it("accepts removal events (page_removed, page_archived, page_trashed) and forwards them", async () => {
+    const app = await buildTestServer();
+    for (const eventType of ["page_removed", "page_archived", "page_trashed"]) {
+      mockQueueAdd.mockClear();
+      const body = JSON.stringify({ event: eventType, page: { id: "1" }, timestamp: 1 });
+      const res = await app.inject({
+        method: "POST",
+        url: `/api/v1/webhooks/confluence?orgId=${ORG_ID}`,
+        headers: { "content-type": "application/json", "x-hub-signature": sign(body) },
+        payload: body,
+      });
+      expect(res.statusCode).toBe(200);
+      expect(mockQueueAdd).toHaveBeenCalledWith(
+        "process-confluence-page-event",
+        expect.objectContaining({ eventType }),
+      );
+    }
+    await app.close();
+  });
+});

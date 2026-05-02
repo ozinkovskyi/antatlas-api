@@ -27,6 +27,7 @@ export const JOBS = {
   COMPUTE_FRESHNESS: "compute-freshness",
   PROCESS_PR_WEBHOOK: "process-pr-webhook",
   PROCESS_PUSH_EVENT: "process-push-event",
+  PROCESS_CONFLUENCE_PAGE_EVENT: "process-confluence-page-event",
   CLASSIFY_CHANGE: "classify-change",
   EXTRACT_SPEC_DIFF: "extract-spec-diff",
   BUILD_ARCHITECTURE: "build-architecture",
