@@ -403,6 +403,70 @@ describe("POST /api/v1/webhooks/github", () => {
     await app.close();
   });
 
+  // P2.8 — parseCommitKind wiring at the route boundary.
+  it("parses conventional-commit kinds from each commit message and forwards to the worker (P2.8)", async () => {
+    const repo = { id: "repo-1", orgId: "org-1", githubRepoId: BigInt(555) };
+    mockPrisma.repository.findFirst.mockResolvedValue(repo);
+
+    const payload = JSON.stringify({
+      ref: "refs/heads/main",
+      before: "before123",
+      after: "c3sha",
+      created: false,
+      deleted: false,
+      commits: [
+        {
+          id: "c1sha",
+          message: "feat(api): add login endpoint",
+          timestamp: "2026-05-01T12:00:00Z",
+          author: { name: "Alice", username: "alice" },
+          added: ["src/login.ts"], removed: [], modified: [],
+        },
+        {
+          id: "c2sha",
+          message: "refactor: split handler\n\nLong body that must be ignored",
+          timestamp: "2026-05-01T12:01:00Z",
+          author: { name: "Alice", username: "alice" },
+          added: [], removed: [], modified: ["src/handler.ts"],
+        },
+        {
+          id: "c3sha",
+          message: "WIP unparseable headline",
+          timestamp: "2026-05-01T12:02:00Z",
+          author: { name: "Alice", username: "alice" },
+          added: [], removed: [], modified: ["src/scratch.ts"],
+        },
+      ],
+      head_commit: null,
+      repository: { id: 555, name: "api-service", full_name: "acme/api-service" },
+    });
+
+    const app = await buildTestServer();
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/webhooks/github",
+      headers: { "content-type": "application/json", "x-github-event": "push", "x-hub-signature-256": sign(payload) },
+      payload,
+    });
+
+    expect(res.statusCode).toBe(200);
+    const enqueued = mockQueueAdd.mock.calls.find((c) => c[0] === "process-push-event")![1] as {
+      commits: Array<{ sha: string; commitKind: string | null }>;
+    };
+    expect(enqueued.commits.map((c) => ({ sha: c.sha, commitKind: c.commitKind }))).toEqual([
+      { sha: "c1sha", commitKind: "feat" },
+      { sha: "c2sha", commitKind: "refactor" },
+      { sha: "c3sha", commitKind: null },
+    ]);
+    // Trust note: the full commit message is NOT forwarded — the route
+    // trims it to the parsed kind only. Spot-check that the body of c2
+    // ("Long body that must be ignored") doesn't show up anywhere.
+    const enqueuedJson = JSON.stringify(enqueued);
+    expect(enqueuedJson).not.toContain("Long body");
+    expect(enqueuedJson).not.toContain("ignored");
+    await app.close();
+  });
+
   it("treats all-zeros `before` as null parentSha (branch creation)", async () => {
     const repo = { id: "repo-1", orgId: "org-1", githubRepoId: BigInt(555) };
     mockPrisma.repository.findFirst.mockResolvedValue(repo);

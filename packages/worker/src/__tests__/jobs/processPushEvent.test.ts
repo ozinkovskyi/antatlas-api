@@ -282,4 +282,42 @@ describe("processPushEvent (P1.2b)", () => {
 
     expect(mockQueueAdd.mock.calls.filter((c) => c[0] === "classify-change")).toHaveLength(0);
   });
+
+  // P2.8 — RepoChangeEvent.commitKind is persisted from the trimmed
+  // PushCommit.commitKind field (parsed at the route boundary).
+  it("persists commitKind from each PushCommit on the RepoChangeEvent row (P2.8)", async () => {
+    const prisma = getMockPrisma();
+    const job = makeJob({
+      ...BASE,
+      commits: [
+        {
+          sha: "c1", parentSha: null, authorLogin: null,
+          authoredAt: "2026-05-01T12:00:00Z",
+          commitKind: "feat",
+          addedPaths: ["src/a.ts"], removedPaths: [], modifiedPaths: [],
+        },
+        {
+          sha: "c2", parentSha: "c1", authorLogin: null,
+          authoredAt: "2026-05-01T12:01:00Z",
+          commitKind: "refactor",
+          addedPaths: [], removedPaths: [], modifiedPaths: ["src/b.ts"],
+        },
+        {
+          sha: "c3", parentSha: "c2", authorLogin: null,
+          authoredAt: "2026-05-01T12:02:00Z",
+          commitKind: null,                                  // unparseable / missing
+          addedPaths: [], removedPaths: [], modifiedPaths: ["src/c.ts"],
+        },
+      ],
+    });
+
+    await processPushEvent(job);
+
+    const calls = prisma.repoChangeEvent.upsert.mock.calls.map((c) => c[0]);
+    expect(calls.map((c) => ({ sha: c.create.commitSha, kind: c.create.commitKind }))).toEqual([
+      { sha: "c1", kind: "feat" },
+      { sha: "c2", kind: "refactor" },
+      { sha: "c3", kind: null },
+    ]);
+  });
 });

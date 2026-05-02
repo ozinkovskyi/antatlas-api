@@ -725,3 +725,224 @@ describe("computeFreshness — P1.4c worked examples", () => {
     });
   });
 });
+
+// P2.4 / P2.7 / P2.8 / P2.9 / P2.10 — settings + downweights flow.
+describe("computeFreshness — Phase 2 integration (settings + downweights)", () => {
+  let prisma: ReturnType<typeof makePrisma>;
+  const DOC_UPDATED = new Date("2026-04-01T00:00:00Z");
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma = makePrisma();
+    setMatchStatus(prisma, "auto_linked", { repoId: "repo-1", specId: null });
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: "page-1", docSourceId: "ds-1", lastUpdatedAt: DOC_UPDATED, codeDate: null }),
+    ]);
+    (prisma.specChangeSignal.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.docSource.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({ evergreen: false });
+  });
+
+  it("P2.4 — applies the org's relevanceThreshold override (a doc-only event passes when threshold=0.5 — fails when 0.7)", async () => {
+    // Doc-only event: stored weight 0.6, category 'doc'.
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "evt-doc",
+        authoredAt: new Date(DOC_UPDATED.getTime() + 5 * 86400_000),
+        commitKind: null,
+        fileSignals: [{ weight: 0.6, category: "doc" }],
+      },
+    ]);
+
+    // Run 1: threshold=0.5 → event qualifies → state=drifting
+    (prisma.organizationSettings.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      relevanceThreshold: 0.5,
+    });
+    await process(makeJob({ orgId: "org-1" }));
+    let upsertCall = (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(upsertCall.create.state).toBe("drifting");
+
+    // Run 2: threshold=0.7 → event filtered out → state=fresh
+    vi.clearAllMocks();
+    setMatchStatus(prisma, "auto_linked", { repoId: "repo-1", specId: null });
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: "page-1", docSourceId: "ds-1", lastUpdatedAt: DOC_UPDATED, codeDate: null }),
+    ]);
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "evt-doc",
+        authoredAt: new Date(DOC_UPDATED.getTime() + 5 * 86400_000),
+        commitKind: null,
+        fileSignals: [{ weight: 0.6, category: "doc" }],
+      },
+    ]);
+    (prisma.organizationSettings.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      relevanceThreshold: 0.7,
+    });
+    (prisma.docSource.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({ evergreen: false });
+    await process(makeJob({ orgId: "org-1" }));
+    upsertCall = (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(upsertCall.create.state).toBe("fresh");
+  });
+
+  it("P2.4 — applies the org's driftingMaxDays override (an event 14d out → drifting at default 30d, stale at override 7d)", async () => {
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "evt-1",
+        authoredAt: new Date(DOC_UPDATED.getTime() + 14 * 86400_000),
+        commitKind: null,
+        fileSignals: [{ weight: 1.0, category: "api" }],
+      },
+    ]);
+
+    // Override: drift cutoff = 7 days. 14 > 7 → stale.
+    (prisma.organizationSettings.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      driftingMaxDays: 7,
+    });
+    await process(makeJob({ orgId: "org-1" }));
+    const upsertCall = (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(upsertCall.create.state).toBe("stale");
+  });
+
+  it("P2.4 — applies categoryWeights override (api downweighted to 0.3 falls below 0.4 threshold)", async () => {
+    // The org overrides api weight to 0.3 — below the default threshold of 0.4.
+    // The single api event should be filtered out → state=fresh.
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "evt-1",
+        authoredAt: new Date(DOC_UPDATED.getTime() + 5 * 86400_000),
+        commitKind: null,
+        fileSignals: [{ weight: 1.0, category: "api" }],
+      },
+    ]);
+    (prisma.organizationSettings.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      categoryWeights: { api: 0.3 },
+    });
+    await process(makeJob({ orgId: "org-1" }));
+    const upsertCall = (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(upsertCall.create.state).toBe("fresh");
+  });
+
+  it("P2.8 — commitKind=refactor halves effective weight (api event 1.0 → 0.5, still passes default threshold 0.4)", async () => {
+    // A refactor on an api file: 1.0 × 0.5 = 0.5, still >= 0.4 → drifting.
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "evt-refactor",
+        authoredAt: new Date(DOC_UPDATED.getTime() + 5 * 86400_000),
+        commitKind: "refactor",
+        fileSignals: [{ weight: 1.0, category: "api" }],
+      },
+    ]);
+    (prisma.organizationSettings.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    await process(makeJob({ orgId: "org-1" }));
+    const upsertCall = (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(upsertCall.create.state).toBe("drifting");
+  });
+
+  it("P2.8 — commitKind=chore on a doc file (0.6 × 0.5 = 0.3) falls below threshold → state=fresh", async () => {
+    // Without the multiplier the event would qualify (doc weight 0.6 ≥ 0.4);
+    // with the chore multiplier it doesn't (0.3 < 0.4).
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "evt-chore",
+        authoredAt: new Date(DOC_UPDATED.getTime() + 5 * 86400_000),
+        commitKind: "chore",
+        fileSignals: [{ weight: 0.6, category: "doc" }],
+      },
+    ]);
+    (prisma.organizationSettings.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    await process(makeJob({ orgId: "org-1" }));
+    const upsertCall = (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(upsertCall.create.state).toBe("fresh");
+  });
+
+  it("P2.9 — DocSource.evergreen=true on a doc with otherwise drifting events → state=fresh with evergreen reason", async () => {
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "evt-1",
+        authoredAt: new Date(DOC_UPDATED.getTime() + 10 * 86400_000),
+        commitKind: null,
+        fileSignals: [{ weight: 1.0, category: "api" }],
+      },
+    ]);
+    (prisma.docSource.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({ evergreen: true });
+    (prisma.organizationSettings.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    await process(makeJob({ orgId: "org-1" }));
+    const upsertCall = (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(upsertCall.create.state).toBe("fresh");
+    expect(upsertCall.create.reason).toContain("evergreen");
+  });
+
+  it("P2.9 — evergreen does NOT override breaking spec changes (still stale)", async () => {
+    setMatchStatus(prisma, "auto_linked", { repoId: "repo-1", specId: "spec-1" });
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: "page-1", docSourceId: "ds-1", lastUpdatedAt: DOC_UPDATED, codeDate: null }),
+    ]);
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.specChangeSignal.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "sig-1",
+        eventId: "evt-1",
+        changeType: "endpoint_removed",
+        pointer: "POST /orders",
+        event: { id: "evt-1", authoredAt: new Date(DOC_UPDATED.getTime() + 1 * 86400_000) },
+      },
+    ]);
+    (prisma.docSource.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({ evergreen: true });
+    (prisma.organizationSettings.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    await process(makeJob({ orgId: "org-1" }));
+    const upsertCall = (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(upsertCall.create.state).toBe("stale");
+    expect(upsertCall.create.evidenceSignalIds).toEqual(["sig-1"]);
+  });
+
+  it("P2.10 — noLLMMode=true skips the change-summary callClaude (state still computed deterministically)", async () => {
+    // Set up a stale-producing event so the summary code path WOULD fire
+    // without the gate.
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "evt-1",
+        authoredAt: new Date(DOC_UPDATED.getTime() + 60 * 86400_000),
+        commitKind: null,
+        fileSignals: [{ weight: 1.0, category: "api" }],
+      },
+    ]);
+    (prisma.organizationSettings.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      noLLMMode: true,
+    });
+    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue("a summary");
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // Freshness state is computed (deterministic) AND callClaude is gated.
+    expect(prisma.docFreshnessState.upsert).toHaveBeenCalled();
+    expect(callClaude).not.toHaveBeenCalled();
+  });
+
+  it("P2.10 — without noLLMMode (default), the summary path still fires for stale + with related commits", async () => {
+    // Sanity check that the gate is the ONLY thing suppressing callClaude.
+    // Reuse the same fixtures as the previous test but with noLLMMode=false.
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "evt-1",
+        authoredAt: new Date(DOC_UPDATED.getTime() + 60 * 86400_000),
+        commitKind: null,
+        fileSignals: [{ weight: 1.0, category: "api" }],
+      },
+    ]);
+    (prisma.organizationSettings.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({
+        id: "page-1",
+        docSourceId: "ds-1",
+        lastUpdatedAt: DOC_UPDATED,
+        // Provide a real DocCodeRef-linked file so relatedCommits is non-empty.
+        codeDate: new Date(DOC_UPDATED.getTime() + 60 * 86400_000),
+      }),
+    ]);
+    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue("a summary");
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(callClaude).toHaveBeenCalledTimes(1);
+  });
+});
