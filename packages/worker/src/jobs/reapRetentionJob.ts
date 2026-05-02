@@ -1,7 +1,11 @@
 import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
 import pino from "pino";
-import { reapRetention } from "@antatlas/shared";
+import {
+  reapRetention,
+  reapStuckSyncs,
+  reapStuckSyncJobs,
+} from "@antatlas/shared";
 
 const prisma = new PrismaClient();
 const logger = pino({ name: "reapRetention" });
@@ -24,7 +28,30 @@ const logger = pino({ name: "reapRetention" });
 export async function processReapRetention(_job: Job): Promise<{
   orgsSwept: number;
   totalDeleted: { repoChangeEvent: number; trailEvent: number; sourceFetchAudit: number; matchDecisionLog: number };
+  stuckSyncsReaped: number;
+  stuckSyncJobsReaped: number;
 }> {
+  // P3.B.4 — defense in depth: even if the worker hasn't restarted in 24h,
+  // the nightly retention sweep also runs the stuck-sync reapers. Boot-time
+  // is the primary path; this is the fallback for long-running deploys.
+  let stuckSyncsReaped = 0;
+  let stuckSyncJobsReaped = 0;
+  try {
+    stuckSyncsReaped = (await reapStuckSyncs(prisma)).reaped;
+    stuckSyncJobsReaped = (await reapStuckSyncJobs(prisma)).reaped;
+    if (stuckSyncsReaped + stuckSyncJobsReaped > 0) {
+      logger.warn(
+        { stuckSyncsReaped, stuckSyncJobsReaped },
+        "Nightly stuck-sync sweep reaped abandoned rows",
+      );
+    }
+  } catch (err) {
+    logger.error(
+      { err: err instanceof Error ? err.message : String(err) },
+      "Nightly stuck-sync sweep failed — continuing with retention sweep",
+    );
+  }
+
   const orgs = await prisma.organization.findMany({ select: { id: true } });
   const totals = { repoChangeEvent: 0, trailEvent: 0, sourceFetchAudit: 0, matchDecisionLog: 0 };
 
@@ -54,6 +81,14 @@ export async function processReapRetention(_job: Job): Promise<{
     }
   }
 
-  logger.info({ orgsSwept: orgs.length, totals }, "Retention sweep complete");
-  return { orgsSwept: orgs.length, totalDeleted: totals };
+  logger.info(
+    { orgsSwept: orgs.length, totals, stuckSyncsReaped, stuckSyncJobsReaped },
+    "Retention sweep complete",
+  );
+  return {
+    orgsSwept: orgs.length,
+    totalDeleted: totals,
+    stuckSyncsReaped,
+    stuckSyncJobsReaped,
+  };
 }

@@ -1,7 +1,7 @@
 import { Worker, type Job, type Queue } from "bullmq";
 import pino from "pino";
 import { PrismaClient } from "@prisma/client";
-import { JOBS, QUEUES, reapStuckSyncs } from "@antatlas/shared";
+import { JOBS, QUEUES, reapStuckSyncs, reapStuckSyncJobs } from "@antatlas/shared";
 import {
   connection,
   confluenceQueue,
@@ -49,17 +49,22 @@ function runWithOrgLock<T>(
   return runWithOrgLockBase({ scope, job, queueByName }, handler);
 }
 
-// B5.9: reap any sync left in-flight by a previous worker that was killed
-// mid-job. The /freshness/refresh route has its own takeover logic but only
-// fires when a user clicks; without this, the dashboard would show a stuck
-// spinner until they did. Failures here must NOT prevent worker boot — log
-// and proceed; the route-level reaper still kicks in eventually.
+// B5.9 / P3.B.4: reap any sync left in-flight by a previous worker that was
+// killed mid-job. Two reapers run here, in this order:
+//   - reapStuckSyncs:    ConfluenceConnection.syncStage (30-min threshold)
+//   - reapStuckSyncJobs: SyncJob.status='active'         (60-min threshold)
+// Failures must NOT prevent worker boot — log and proceed; the route-level
+// reapers still kick in eventually.
 {
   const startupPrisma = new PrismaClient();
   try {
-    const { reaped } = await reapStuckSyncs(startupPrisma);
-    if (reaped > 0) {
-      logger.warn({ reaped }, "Reaped stuck Confluence syncs at startup");
+    const cf = await reapStuckSyncs(startupPrisma);
+    if (cf.reaped > 0) {
+      logger.warn({ reaped: cf.reaped }, "Reaped stuck Confluence syncs at startup");
+    }
+    const sj = await reapStuckSyncJobs(startupPrisma);
+    if (sj.reaped > 0) {
+      logger.warn({ reaped: sj.reaped }, "Reaped stuck SyncJob rows at startup");
     }
   } catch (err) {
     logger.error({ err }, "Startup stuck-sync reaper failed — continuing boot");

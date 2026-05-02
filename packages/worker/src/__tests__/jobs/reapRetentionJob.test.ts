@@ -7,6 +7,9 @@ const mockPrisma = vi.hoisted(() => ({
   trailEvent: { deleteMany: vi.fn() },
   sourceFetchAudit: { deleteMany: vi.fn() },
   matchDecisionLog: { deleteMany: vi.fn() },
+  // P3.B.4 — defense-in-depth stuck-sync reapers run before the per-org sweep.
+  confluenceConnection: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) },
+  syncJob: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) },
 }));
 
 vi.mock("@prisma/client", () => ({
@@ -25,6 +28,8 @@ describe("reapRetentionJob (P2.7)", () => {
     mockPrisma.trailEvent.deleteMany.mockResolvedValue({ count: 0 });
     mockPrisma.sourceFetchAudit.deleteMany.mockResolvedValue({ count: 0 });
     mockPrisma.matchDecisionLog.deleteMany.mockResolvedValue({ count: 0 });
+    mockPrisma.confluenceConnection.updateMany.mockResolvedValue({ count: 0 });
+    mockPrisma.syncJob.updateMany.mockResolvedValue({ count: 0 });
   });
 
   it("loops every org, scopes deletes by orgId, and aggregates per-table counts", async () => {
@@ -105,5 +110,40 @@ describe("reapRetentionJob (P2.7)", () => {
       matchDecisionLog: 0,
     });
     expect(mockPrisma.repoChangeEvent.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("P3.B.4 — runs both stuck-sync reapers BEFORE the per-org retention loop and reports counts", async () => {
+    mockPrisma.organization.findMany.mockResolvedValue([{ id: "org-1" }]);
+    mockPrisma.organizationSettings.findUnique.mockResolvedValue(null);
+    mockPrisma.confluenceConnection.updateMany.mockResolvedValue({ count: 2 });
+    mockPrisma.syncJob.updateMany.mockResolvedValue({ count: 4 });
+
+    const result = await processReapRetention(makeJob());
+
+    expect(result.stuckSyncsReaped).toBe(2);
+    expect(result.stuckSyncJobsReaped).toBe(4);
+
+    // Order assertion: both reapers must run before the org loop's first
+    // delete. We compare invocationCallOrder.
+    const ccOrder = mockPrisma.confluenceConnection.updateMany.mock.invocationCallOrder[0]!;
+    const sjOrder = mockPrisma.syncJob.updateMany.mock.invocationCallOrder[0]!;
+    const repoDelOrder = mockPrisma.repoChangeEvent.deleteMany.mock.invocationCallOrder[0]!;
+    expect(ccOrder).toBeLessThan(repoDelOrder);
+    expect(sjOrder).toBeLessThan(repoDelOrder);
+  });
+
+  it("P3.B.4 — a stuck-sync reaper failure does NOT block the per-org retention sweep", async () => {
+    mockPrisma.organization.findMany.mockResolvedValue([{ id: "org-1" }]);
+    mockPrisma.organizationSettings.findUnique.mockResolvedValue(null);
+    mockPrisma.confluenceConnection.updateMany.mockRejectedValue(new Error("DB down"));
+    mockPrisma.repoChangeEvent.deleteMany.mockResolvedValue({ count: 11 });
+
+    const result = await processReapRetention(makeJob());
+
+    // The stuck-sync reapers errored → counts reported as 0; per-org sweep
+    // still runs.
+    expect(result.stuckSyncsReaped).toBe(0);
+    expect(result.stuckSyncJobsReaped).toBe(0);
+    expect(result.totalDeleted.repoChangeEvent).toBe(11);
   });
 });
