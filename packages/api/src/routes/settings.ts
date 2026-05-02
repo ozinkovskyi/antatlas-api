@@ -24,7 +24,7 @@ const slackSchema = z.object({
   channelName: z.string().optional(),
 });
 
-// P2.4 / P2.5 / P2.6 / P2.10 — body schema for the freshness-config PUT.
+// P2.4 / P2.5 / P2.6 / P2.7 / P2.10 — body schema for the freshness-config PUT.
 // Every field is optional; only sent fields are written. Send `null` (or
 // omit the field) to revert a single override back to the shared default.
 const FILE_CATEGORIES = ["api", "schema", "doc", "other", "config", "infra", "test"] as const;
@@ -36,6 +36,13 @@ const freshnessConfigSchema = z.object({
   relevanceThreshold: z.number().min(0).max(1).nullable().optional(),
   driftingMaxDays: z.number().int().positive().nullable().optional(),
   noLLMMode: z.boolean().nullable().optional(),
+  // P2.7 — retention TTLs in days. Positive integers enable the per-org
+  // override; null reverts to the shared default. matchDecisionLog default
+  // is "indefinite" → null is the default state.
+  retainRepoChangeEventDays: z.number().int().positive().nullable().optional(),
+  retainTrailEventDays: z.number().int().positive().nullable().optional(),
+  retainSourceFetchAuditDays: z.number().int().positive().nullable().optional(),
+  retainMatchDecisionLogDays: z.number().int().positive().nullable().optional(),
 });
 
 const championSchema = z.object({
@@ -139,8 +146,22 @@ export async function settingsRoutes(fastify: FastifyInstance) {
               relevanceThreshold: settings.relevanceThreshold ?? null,
               driftingMaxDays: settings.driftingMaxDays ?? null,
               noLLMMode: settings.noLLMMode,
+              // P2.7 — retention TTL overrides.
+              retainRepoChangeEventDays: settings.retainRepoChangeEventDays ?? null,
+              retainTrailEventDays: settings.retainTrailEventDays ?? null,
+              retainSourceFetchAuditDays: settings.retainSourceFetchAuditDays ?? null,
+              retainMatchDecisionLogDays: settings.retainMatchDecisionLogDays ?? null,
             }
-          : { categoryWeights: null, relevanceThreshold: null, driftingMaxDays: null, noLLMMode: false },
+          : {
+              categoryWeights: null,
+              relevanceThreshold: null,
+              driftingMaxDays: null,
+              noLLMMode: false,
+              retainRepoChangeEventDays: null,
+              retainTrailEventDays: null,
+              retainSourceFetchAuditDays: null,
+              retainMatchDecisionLogDays: null,
+            },
         resolved,
       });
     });
@@ -155,6 +176,10 @@ export async function settingsRoutes(fastify: FastifyInstance) {
         relevanceThreshold?: number | null;
         driftingMaxDays?: number | null;
         noLLMMode?: boolean;
+        retainRepoChangeEventDays?: number | null;
+        retainTrailEventDays?: number | null;
+        retainSourceFetchAuditDays?: number | null;
+        retainMatchDecisionLogDays?: number | null;
       } = {};
       if ("categoryWeights" in body) {
         data.categoryWeights =
@@ -170,6 +195,20 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       }
       if ("noLLMMode" in body && body.noLLMMode !== null) {
         data.noLLMMode = body.noLLMMode;
+      }
+      // P2.7 — retention TTL passes through. Send positive int to override,
+      // null to revert.
+      if ("retainRepoChangeEventDays" in body) {
+        data.retainRepoChangeEventDays = body.retainRepoChangeEventDays ?? null;
+      }
+      if ("retainTrailEventDays" in body) {
+        data.retainTrailEventDays = body.retainTrailEventDays ?? null;
+      }
+      if ("retainSourceFetchAuditDays" in body) {
+        data.retainSourceFetchAuditDays = body.retainSourceFetchAuditDays ?? null;
+      }
+      if ("retainMatchDecisionLogDays" in body) {
+        data.retainMatchDecisionLogDays = body.retainMatchDecisionLogDays ?? null;
       }
 
       await prisma.organizationSettings.upsert({
