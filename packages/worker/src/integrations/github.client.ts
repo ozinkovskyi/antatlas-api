@@ -143,6 +143,76 @@ export async function getFileContent(
   return Buffer.from(data.content.replace(/\n/g, ""), "base64").toString("utf8");
 }
 
+// P1.2d — list recent commits (default branch). Used by backfill to populate
+// RepoChangeEvent rows for repos that haven't received push webhooks yet
+// (newly connected, long-inactive, or events were missed).
+//
+// The GitHub commits endpoint returns lightweight commit metadata; for the
+// changed-file list per commit we follow up with getCommitDetail. We deliberately
+// don't ask for the full patch — paths only, in line with the trust model.
+export async function listCommits(
+  token: string,
+  owner: string,
+  repo: string,
+  opts: { since?: string; perPage?: number; sha?: string } = {},
+): Promise<import("@antatlas/shared").GitHubCommitListItem[]> {
+  const url = new URL(`${GITHUB_API}/repos/${owner}/${repo}/commits`);
+  url.searchParams.set("per_page", String(opts.perPage ?? 50));
+  if (opts.since) url.searchParams.set("since", opts.since);
+  if (opts.sha) url.searchParams.set("sha", opts.sha);
+
+  const resp = await fetch(url.toString(), {
+    headers: {
+      Authorization: `token ${token}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+    },
+  });
+
+  if (!resp.ok) {
+    throw new Error(`Failed to list commits for ${owner}/${repo}: ${resp.status}`);
+  }
+
+  return resp.json() as Promise<import("@antatlas/shared").GitHubCommitListItem[]>;
+}
+
+// P1.2d — get one commit's metadata + changed-file list. Used by backfill to
+// populate ChangedFileSignal rows. We extract `files[].filename` and `.status`
+// (paths only) and discard the rest. The patch field returned by GitHub is
+// NOT consumed — see trust-model invariants.
+export async function getCommitDetail(
+  token: string,
+  owner: string,
+  repo: string,
+  sha: string,
+): Promise<import("@antatlas/shared").GitHubCommitDetail> {
+  const resp = await fetch(
+    `${GITHUB_API}/repos/${owner}/${repo}/commits/${encodeURIComponent(sha)}`,
+    {
+      headers: {
+        Authorization: `token ${token}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+    },
+  );
+
+  if (!resp.ok) {
+    throw new Error(`Failed to get commit ${sha} in ${owner}/${repo}: ${resp.status}`);
+  }
+
+  const data = (await resp.json()) as {
+    sha: string;
+    parents?: Array<{ sha: string }>;
+    files?: Array<{ filename: string; status: string; previous_filename?: string }>;
+  };
+  return {
+    sha: data.sha,
+    parents: data.parents ?? [],
+    files: data.files as import("@antatlas/shared").GitHubCommitDetailFile[] | undefined,
+  };
+}
+
 export async function getFileCommits(
   token: string,
   owner: string,

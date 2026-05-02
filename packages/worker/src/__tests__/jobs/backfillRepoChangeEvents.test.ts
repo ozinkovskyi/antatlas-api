@@ -1,0 +1,267 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+
+const mockPrisma = vi.hoisted(() => ({
+  repoChangeEvent: {
+    findFirst: vi.fn(),
+    findUnique: vi.fn(),
+    create: vi.fn().mockImplementation(({ data }: { data: { commitSha: string } }) =>
+      Promise.resolve({ id: `evt-${data.commitSha}` }),
+    ),
+  },
+}));
+
+vi.mock("@prisma/client", () => ({
+  PrismaClient: vi.fn(() => mockPrisma),
+}));
+
+const mockListCommits = vi.hoisted(() => vi.fn());
+const mockGetCommitDetail = vi.hoisted(() => vi.fn());
+vi.mock("../../integrations/github.client.js", () => ({
+  listCommits: mockListCommits,
+  getCommitDetail: mockGetCommitDetail,
+}));
+
+const mockQueueAdd = vi.hoisted(() => vi.fn().mockResolvedValue({ id: "queued-1" }));
+vi.mock("bullmq", () => ({
+  Queue: vi.fn(() => ({ add: mockQueueAdd, close: vi.fn() })),
+}));
+
+vi.mock("../../config.js", () => ({
+  config: { REDIS_HOST: "localhost", REDIS_PORT: 6379 },
+}));
+
+import { backfillRepoChangeEvents } from "../../jobs/backfillRepoChangeEvents.js";
+
+const REPO = {
+  id: "repo-1",
+  name: "api-service",
+  fullName: "acme/api-service",
+  defaultBranch: "main",
+  orgId: "org-1",
+};
+
+function commit(sha: string, dateIso: string, parents: string[] = [], login = "alice") {
+  return {
+    sha,
+    commit: { author: { name: "Alice", email: "alice@example.com", date: dateIso }, message: "wip" },
+    author: { login },
+    parents: parents.map((p) => ({ sha: p })),
+  };
+}
+
+function detail(sha: string, files: Array<{ filename: string; status: string }>) {
+  return {
+    sha,
+    parents: [],
+    files: files as Array<{
+      filename: string;
+      status:
+        | "added" | "removed" | "modified" | "renamed"
+        | "copied" | "changed" | "unchanged" | "type_changed";
+    }>,
+  };
+}
+
+describe("backfillRepoChangeEvents (P1.2d)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockPrisma.repoChangeEvent.findFirst.mockResolvedValue(null);
+    mockPrisma.repoChangeEvent.findUnique.mockResolvedValue(null);
+    mockPrisma.repoChangeEvent.create.mockImplementation(
+      ({ data }: { data: { commitSha: string } }) =>
+        Promise.resolve({ id: `evt-${data.commitSha}` }),
+    );
+  });
+
+  it("happy path — walks commits, creates events with source=backfill, enqueues classifyChange", async () => {
+    mockListCommits.mockResolvedValue([
+      commit("c1", "2026-04-29T00:00:00Z", ["c0"]),
+      commit("c2", "2026-04-30T00:00:00Z", ["c1"]),
+    ]);
+    mockGetCommitDetail.mockImplementation((_t, _o, _r, sha: string) =>
+      Promise.resolve(detail(sha, [{ filename: "src/x.ts", status: "modified" }])),
+    );
+
+    const result = await backfillRepoChangeEvents("ghs_token", REPO);
+
+    expect(result).toEqual({ inserted: 2, alreadyPresent: 0, classifyEnqueued: 2, walked: 2 });
+
+    const created = mockPrisma.repoChangeEvent.create.mock.calls.map((c) => c[0].data);
+    expect(created).toHaveLength(2);
+    expect(created[0]).toMatchObject({
+      orgId: "org-1",
+      repoId: "repo-1",
+      commitSha: "c1",
+      ref: "refs/heads/main",
+      parentSha: "c0",
+      authorLogin: "alice",
+      source: "backfill",
+      prNumber: null,
+    });
+    expect(created[0].authoredAt).toBeInstanceOf(Date);
+
+    const classifyEnqueues = mockQueueAdd.mock.calls.filter((c) => c[0] === "classify-change");
+    expect(classifyEnqueues).toHaveLength(2);
+    expect(classifyEnqueues[0]![1]).toMatchObject({
+      orgId: "org-1",
+      eventId: "evt-c1",
+      paths: [{ path: "src/x.ts", changeKind: "modified" }],
+    });
+  });
+
+  it("idempotent — commits already in event log are skipped (alreadyPresent counted)", async () => {
+    mockListCommits.mockResolvedValue([
+      commit("c1", "2026-04-29T00:00:00Z"),
+      commit("c2", "2026-04-30T00:00:00Z"),
+    ]);
+    // c1 already exists, c2 is new
+    mockPrisma.repoChangeEvent.findUnique
+      .mockImplementationOnce(() => Promise.resolve({ id: "old-evt" }))   // c1
+      .mockImplementationOnce(() => Promise.resolve(null));                // c2
+    mockGetCommitDetail.mockResolvedValue(detail("c2", []));
+
+    const result = await backfillRepoChangeEvents("ghs_token", REPO);
+
+    expect(result.inserted).toBe(1);
+    expect(result.alreadyPresent).toBe(1);
+    expect(mockGetCommitDetail).toHaveBeenCalledTimes(1); // only for c2 — c1's detail not fetched
+    expect(mockGetCommitDetail).toHaveBeenCalledWith(expect.anything(), "acme", "api-service", "c2");
+  });
+
+  it("maps every GitHub commit-detail status onto a ChangePathKind (or skips unchanged)", async () => {
+    mockListCommits.mockResolvedValue([commit("c1", "2026-04-29T00:00:00Z")]);
+    mockGetCommitDetail.mockResolvedValue(
+      detail("c1", [
+        { filename: "a.ts", status: "added" },
+        { filename: "b.ts", status: "removed" },
+        { filename: "c.ts", status: "modified" },
+        { filename: "d.ts", status: "renamed" },
+        { filename: "e.ts", status: "copied" },
+        { filename: "f.ts", status: "changed" },
+        { filename: "g.ts", status: "type_changed" },
+        { filename: "h.ts", status: "unchanged" },     // → skipped
+      ]),
+    );
+
+    await backfillRepoChangeEvents("ghs_token", REPO);
+
+    const classifyPayload = mockQueueAdd.mock.calls.find((c) => c[0] === "classify-change")![1] as {
+      paths: Array<{ path: string; changeKind: string }>;
+    };
+    expect(classifyPayload.paths).toEqual([
+      { path: "a.ts", changeKind: "added" },
+      { path: "b.ts", changeKind: "removed" },
+      { path: "c.ts", changeKind: "modified" },
+      { path: "d.ts", changeKind: "renamed" },
+      { path: "e.ts", changeKind: "added" },     // copied → added
+      { path: "f.ts", changeKind: "modified" },  // changed → modified
+      { path: "g.ts", changeKind: "modified" },  // type_changed → modified
+      // unchanged dropped
+    ]);
+  });
+
+  it("skips commits with unparseable timestamps (no event created, no classify)", async () => {
+    mockListCommits.mockResolvedValue([commit("c1", "not-a-date")]);
+
+    const result = await backfillRepoChangeEvents("ghs_token", REPO);
+
+    expect(result.inserted).toBe(0);
+    expect(mockPrisma.repoChangeEvent.create).not.toHaveBeenCalled();
+    expect(mockGetCommitDetail).not.toHaveBeenCalled();
+  });
+
+  it("does NOT enqueue classifyChange when commit detail has no file changes", async () => {
+    mockListCommits.mockResolvedValue([commit("c1", "2026-04-29T00:00:00Z")]);
+    mockGetCommitDetail.mockResolvedValue(detail("c1", [])); // no files
+
+    const result = await backfillRepoChangeEvents("ghs_token", REPO);
+
+    expect(result.inserted).toBe(1);
+    expect(result.classifyEnqueued).toBe(0);
+    expect(mockQueueAdd.mock.calls.filter((c) => c[0] === "classify-change")).toHaveLength(0);
+  });
+
+  it("getCommitDetail failure is non-fatal — skips that commit, continues with next", async () => {
+    mockListCommits.mockResolvedValue([
+      commit("c1", "2026-04-29T00:00:00Z"),
+      commit("c2", "2026-04-30T00:00:00Z"),
+    ]);
+    mockGetCommitDetail
+      .mockRejectedValueOnce(new Error("404 not found"))     // c1 fails
+      .mockResolvedValueOnce(detail("c2", [{ filename: "x", status: "added" }]));
+
+    const result = await backfillRepoChangeEvents("ghs_token", REPO);
+
+    expect(result.inserted).toBe(1);
+    expect(result.walked).toBe(2);
+    const created = mockPrisma.repoChangeEvent.create.mock.calls.map((c) => c[0].data.commitSha);
+    expect(created).toEqual(["c2"]);
+  });
+
+  it("uses last RepoChangeEvent.authoredAt as `since` (vs the 30-day window default)", async () => {
+    const latest = new Date("2026-04-20T00:00:00Z");
+    mockPrisma.repoChangeEvent.findFirst.mockResolvedValue({ authoredAt: latest });
+    mockListCommits.mockResolvedValue([]);
+
+    await backfillRepoChangeEvents("ghs_token", REPO);
+
+    expect(mockListCommits).toHaveBeenCalledWith(
+      "ghs_token",
+      "acme",
+      "api-service",
+      expect.objectContaining({
+        since: latest.toISOString(),
+        sha: "main",
+      }),
+    );
+  });
+
+  it("uses 30-day window as `since` when there are no prior events", async () => {
+    mockPrisma.repoChangeEvent.findFirst.mockResolvedValue(null);
+    mockListCommits.mockResolvedValue([]);
+
+    const before = Date.now();
+    await backfillRepoChangeEvents("ghs_token", REPO);
+    const after = Date.now();
+
+    const callArgs = mockListCommits.mock.calls[0]![3] as { since: string };
+    const sinceMs = new Date(callArgs.since).getTime();
+    const expectedFloorBefore = before - 30 * 24 * 60 * 60 * 1000;
+    const expectedFloorAfter = after - 30 * 24 * 60 * 60 * 1000;
+    expect(sinceMs).toBeGreaterThanOrEqual(expectedFloorBefore - 1000);
+    expect(sinceMs).toBeLessThanOrEqual(expectedFloorAfter + 1000);
+  });
+
+  it("returns zeros when listCommits returns empty array", async () => {
+    mockListCommits.mockResolvedValue([]);
+
+    const result = await backfillRepoChangeEvents("ghs_token", REPO);
+
+    expect(result).toEqual({ inserted: 0, alreadyPresent: 0, classifyEnqueued: 0, walked: 0 });
+    expect(mockGetCommitDetail).not.toHaveBeenCalled();
+    expect(mockPrisma.repoChangeEvent.create).not.toHaveBeenCalled();
+  });
+
+  it("preserves null parentSha when commit has no parents (initial commit)", async () => {
+    mockListCommits.mockResolvedValue([commit("c-init", "2026-04-29T00:00:00Z", [])]);
+    mockGetCommitDetail.mockResolvedValue(detail("c-init", [{ filename: "README.md", status: "added" }]));
+
+    await backfillRepoChangeEvents("ghs_token", REPO);
+
+    const data = mockPrisma.repoChangeEvent.create.mock.calls[0]![0].data;
+    expect(data.parentSha).toBeNull();
+  });
+
+  it("preserves null authorLogin when commit author isn't linked to a GitHub account", async () => {
+    mockListCommits.mockResolvedValue([{
+      ...commit("c1", "2026-04-29T00:00:00Z"),
+      author: null,
+    }]);
+    mockGetCommitDetail.mockResolvedValue(detail("c1", []));
+
+    await backfillRepoChangeEvents("ghs_token", REPO);
+
+    const data = mockPrisma.repoChangeEvent.create.mock.calls[0]![0].data;
+    expect(data.authorLogin).toBeNull();
+  });
+});

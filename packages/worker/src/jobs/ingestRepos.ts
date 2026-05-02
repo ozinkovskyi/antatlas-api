@@ -11,6 +11,7 @@ import {
 } from "../integrations/github.client.js";
 import { isLikelySpecPath, parseSpec } from "../parsers/openapi.js";
 import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
+import { backfillRepoChangeEvents } from "./backfillRepoChangeEvents.js";
 
 const prisma = new PrismaClient();
 const logger = pino({ name: "ingestRepos" });
@@ -54,11 +55,28 @@ export async function processGitHubIngestion(job: Job<IngestReposPayload>) {
 }
 
 async function doIngestion(job: Job<IngestReposPayload>) {
-  const { orgId, installationId, syncJobId } = job.data;
+  const { orgId, installationId, syncJobId, repoIds } = job.data;
 
   await updateSyncJob(syncJobId, { progress: 5 });
   const token = await getInstallationToken(installationId);
-  const repos = await listRepos(token);
+  let repos = await listRepos(token);
+
+  // P1.2d — honour the repoIds filter when set. Previously this parameter
+  // was declared on the payload but never read; clicking the per-repo
+  // re-sync button effectively triggered an org-wide ingest.
+  const scopedToRepoIds = !!(repoIds && repoIds.length > 0);
+  if (scopedToRepoIds) {
+    const requested = await prisma.repository.findMany({
+      where: { orgId, id: { in: repoIds! } },
+      select: { githubRepoId: true },
+    });
+    const allowed = new Set(requested.map((r) => r.githubRepoId.toString()));
+    repos = repos.filter((r) => allowed.has(BigInt(r.id).toString()));
+    logger.info(
+      { orgId, requestedCount: repoIds!.length, matchedCount: repos.length },
+      "Filtered ingestion to requested repos",
+    );
+  }
 
   logger.info({ orgId, repoCount: repos.length }, "Fetched repo list");
   await updateSyncJob(syncJobId, { progress: 10 });
@@ -231,6 +249,27 @@ async function doIngestion(job: Job<IngestReposPayload>) {
       logger.info({ repoId: repo.id, specCount }, "Specs ingested");
     }
 
+    // P1.2d — backfill RepoChangeEvent rows from recent commit history so
+    // freshness has something to read for repos that haven't received push
+    // webhooks yet. Failure is non-fatal — push webhooks will catch up.
+    try {
+      const result = await backfillRepoChangeEvents(token, {
+        id: repo.id,
+        name: repo.name,
+        fullName: repo.fullName,
+        defaultBranch: repo.defaultBranch,
+        orgId: repo.orgId,
+      });
+      if (result.inserted > 0 || result.alreadyPresent > 0) {
+        logger.info({ repoId: repo.id, ...result }, "Backfilled RepoChangeEvent rows");
+      }
+    } catch (err) {
+      logger.warn(
+        { err: err instanceof Error ? err.message : String(err), repoId: repo.id },
+        "Backfill failed — push webhooks will catch up",
+      );
+    }
+
     await prisma.repository.update({
       where: { id: repo.id },
       data: { fileCount, lastSyncedAt: new Date() },
@@ -243,13 +282,18 @@ async function doIngestion(job: Job<IngestReposPayload>) {
     await updateSyncJob(syncJobId, { progress: repoProgress });
   }
 
-  // Delete repos that are no longer accessible to this installation
-  const activeGithubRepoIds = repos.map((r) => BigInt(r.id));
-  const deleted = await prisma.repository.deleteMany({
-    where: { orgId, githubRepoId: { notIn: activeGithubRepoIds } },
-  });
-  if (deleted.count > 0) {
-    logger.info({ orgId, deletedCount: deleted.count }, "Removed repos no longer accessible to installation");
+  // Delete repos that are no longer accessible to this installation.
+  // P1.2d — skip when scoped: if we're only re-syncing one repo, the `repos`
+  // list contains exactly that one repo, and a notIn cleanup would wipe out
+  // every other repo in the org. The cleanup belongs to the org-wide path.
+  if (!scopedToRepoIds) {
+    const activeGithubRepoIds = repos.map((r) => BigInt(r.id));
+    const deleted = await prisma.repository.deleteMany({
+      where: { orgId, githubRepoId: { notIn: activeGithubRepoIds } },
+    });
+    if (deleted.count > 0) {
+      logger.info({ orgId, deletedCount: deleted.count }, "Removed repos no longer accessible to installation");
+    }
   }
 
   // Dispatch dependency extraction job

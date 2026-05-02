@@ -2,7 +2,14 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 vi.mock("@prisma/client", () => {
   const mockPrisma = {
-    repository: { upsert: vi.fn(), update: vi.fn(), deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
+    repository: {
+      upsert: vi.fn(),
+      update: vi.fn(),
+      deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
+      // P1.2d: ingestRepos consults this when repoIds is provided to map
+      // internal ids back to GitHub repo ids for filtering.
+      findMany: vi.fn().mockResolvedValue([]),
+    },
     file: { upsert: vi.fn(), updateMany: vi.fn(), deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
     spec: { findUnique: vi.fn(), upsert: vi.fn() },
     syncJob: { update: vi.fn() },
@@ -17,6 +24,17 @@ vi.mock("../../integrations/github.client.js", () => ({
   getFileTree: vi.fn(),
   getFileCommits: vi.fn().mockResolvedValue([]),
   getFileContent: vi.fn(),
+  // P1.2d: stubbed because backfill is exercised by its own dedicated test.
+  listCommits: vi.fn().mockResolvedValue([]),
+  getCommitDetail: vi.fn(),
+}));
+
+// P1.2d: stub the backfill helper so ingestRepos tests focus on ingest logic.
+const mockBackfill = vi.hoisted(() =>
+  vi.fn().mockResolvedValue({ inserted: 0, alreadyPresent: 0, classifyEnqueued: 0, walked: 0 }),
+);
+vi.mock("../../jobs/backfillRepoChangeEvents.js", () => ({
+  backfillRepoChangeEvents: mockBackfill,
 }));
 
 vi.mock("bullmq", () => ({
@@ -187,5 +205,76 @@ describe("ingestRepos — B5.10 prunes File rows removed from the GitHub tree", 
     const call = (prisma.file.deleteMany as ReturnType<typeof vi.fn>).mock.calls[0]![0];
     expect(call.where.repoId).toBe("repo-row-1");
     expect(call.where.path.notIn).toEqual([]);
+  });
+
+  it("P1.2d — repoIds filter restricts ingest to only the requested repo (no org-wide blast)", async () => {
+    // Three repos returned by GitHub, but only repo-row-target is requested.
+    (listRepos as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: 100, name: "repo-a", full_name: "acme/repo-a", default_branch: "main", language: "TypeScript" },
+      { id: 200, name: "repo-target", full_name: "acme/repo-target", default_branch: "main", language: "TypeScript" },
+      { id: 300, name: "repo-c", full_name: "acme/repo-c", default_branch: "main", language: "TypeScript" },
+    ]);
+    // findMany maps the requested internal id → its githubRepoId
+    (prisma.repository.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { githubRepoId: BigInt(200) },
+    ]);
+    (prisma.repository.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "repo-target",
+      orgId: "org-1",
+      name: "repo-target",
+      fullName: "acme/repo-target",
+      defaultBranch: "main",
+    });
+    (getFileTree as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await processGitHubIngestion(
+      makeJob({
+        orgId: "org-1",
+        installationId: 1,
+        repoIds: ["repo-target"],
+      }),
+    );
+
+    // Only one upsert (the target), not three.
+    expect(prisma.repository.upsert).toHaveBeenCalledTimes(1);
+    const upsertedFullName = (prisma.repository.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0]
+      .create.fullName;
+    expect(upsertedFullName).toBe("acme/repo-target");
+
+    // The "no longer accessible" cleanup must NOT fire on a scoped sync —
+    // otherwise we'd wipe every other repo in the org.
+    expect(prisma.repository.deleteMany).not.toHaveBeenCalled();
+
+    // Backfill should be invoked exactly once for the target repo.
+    expect(mockBackfill).toHaveBeenCalledTimes(1);
+    expect(mockBackfill.mock.calls[0]![1]).toMatchObject({
+      id: "repo-target",
+      fullName: "acme/repo-target",
+      orgId: "org-1",
+    });
+  });
+
+  it("P1.2d — backfill called once per ingested repo on org-wide sync", async () => {
+    (listRepos as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: 1, name: "a", full_name: "acme/a", default_branch: "main", language: "TypeScript" },
+      { id: 2, name: "b", full_name: "acme/b", default_branch: "main", language: "TypeScript" },
+    ]);
+    (prisma.repository.upsert as ReturnType<typeof vi.fn>).mockImplementation(
+      ({ create }: { create: { name: string; orgId: string; fullName: string } }) =>
+        Promise.resolve({
+          id: `row-${create.name}`,
+          orgId: create.orgId,
+          name: create.name,
+          fullName: create.fullName,
+          defaultBranch: "main",
+        }),
+    );
+    (getFileTree as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await processGitHubIngestion(makeJob({ orgId: "org-1", installationId: 1 }));
+
+    expect(mockBackfill).toHaveBeenCalledTimes(2);
+    const backfilledNames = mockBackfill.mock.calls.map((c) => c[1].name);
+    expect(backfilledNames).toEqual(["a", "b"]);
   });
 });

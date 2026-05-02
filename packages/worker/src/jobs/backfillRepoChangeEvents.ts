@@ -1,0 +1,188 @@
+import { PrismaClient } from "@prisma/client";
+import pino from "pino";
+import {
+  JOBS,
+  type ChangePathKind,
+  type ClassifyChangePayload,
+  type GitHubCommitDetailFile,
+} from "@antatlas/shared";
+import { listCommits, getCommitDetail } from "../integrations/github.client.js";
+import { webhookQueue } from "../queues.js";
+
+const prisma = new PrismaClient();
+const logger = pino({ name: "backfillRepoChangeEvents" });
+
+// P1.2d — backfill RepoChangeEvent rows from recent commit history.
+//
+// Re-sync alone (legacy ingestRepos) refreshes File metadata but doesn't
+// populate the event log that the new freshness algorithm reads from
+// (RepoChangeEvent + ChangedFileSignal + SpecChangeSignal). Without this
+// backfill, freshness for a repo is stale until the first push webhook
+// arrives — fine for active repos, broken for "we just connected the App"
+// or "missed events" cases.
+//
+// Trust model: GitHub's commit-detail endpoint returns paths + patch hunks;
+// we consume `filename` + `status` ONLY. The patch field is intentionally
+// not read, in line with the same invariant as withEphemeralFetch.
+
+const MAX_COMMITS_PER_BACKFILL = 50;
+const DEFAULT_BACKFILL_WINDOW_DAYS = 30;
+
+/** Map GitHub's commit-detail file status enum onto our ChangePathKind enum. */
+function statusToChangeKind(status: GitHubCommitDetailFile["status"]): ChangePathKind | null {
+  switch (status) {
+    case "added":
+    case "copied":
+      return "added";
+    case "removed":
+      return "removed";
+    case "modified":
+    case "changed":
+    case "type_changed":
+      return "modified";
+    case "renamed":
+      return "renamed";
+    case "unchanged":
+      return null; // no-op file in the commit
+  }
+}
+
+interface RepoSlim {
+  id: string;
+  name: string;
+  fullName: string;
+  defaultBranch: string;
+  orgId: string;
+}
+
+export interface BackfillResult {
+  inserted: number;
+  alreadyPresent: number;
+  classifyEnqueued: number;
+  walked: number;
+}
+
+export async function backfillRepoChangeEvents(
+  token: string,
+  repo: RepoSlim,
+): Promise<BackfillResult> {
+  const [owner] = repo.fullName.split("/");
+  if (!owner) {
+    logger.warn({ repoId: repo.id, fullName: repo.fullName }, "Cannot parse owner");
+    return { inserted: 0, alreadyPresent: 0, classifyEnqueued: 0, walked: 0 };
+  }
+
+  // Find the most recent existing event for this repo. New commits since
+  // that timestamp are what we backfill; we cap further so a long-inactive
+  // repo doesn't replay months of history in one shot.
+  const latest = await prisma.repoChangeEvent.findFirst({
+    where: { orgId: repo.orgId, repoId: repo.id },
+    orderBy: { authoredAt: "desc" },
+    select: { authoredAt: true },
+  });
+
+  const windowFloor = new Date(Date.now() - DEFAULT_BACKFILL_WINDOW_DAYS * 24 * 60 * 60 * 1000);
+  const since = latest?.authoredAt ?? windowFloor;
+
+  const commits = await listCommits(token, owner, repo.name, {
+    since: since.toISOString(),
+    perPage: MAX_COMMITS_PER_BACKFILL,
+    sha: repo.defaultBranch,
+  });
+
+  logger.info(
+    {
+      repoId: repo.id,
+      fullName: repo.fullName,
+      since: since.toISOString(),
+      walked: commits.length,
+    },
+    "Backfilling commits",
+  );
+
+  let inserted = 0;
+  let alreadyPresent = 0;
+  let classifyEnqueued = 0;
+
+  for (const commit of commits) {
+    const authoredRaw = commit.commit.author?.date;
+    if (!authoredRaw) continue;
+    const authoredAt = new Date(authoredRaw);
+    if (Number.isNaN(authoredAt.getTime())) continue;
+
+    // Detect whether this commit is already in the event log; we want to
+    // skip the per-commit detail fetch if so, to save GitHub API budget.
+    const existing = await prisma.repoChangeEvent.findUnique({
+      where: {
+        orgId_repoId_commitSha: {
+          orgId: repo.orgId,
+          repoId: repo.id,
+          commitSha: commit.sha,
+        },
+      },
+      select: { id: true },
+    });
+    if (existing) {
+      alreadyPresent++;
+      continue;
+    }
+
+    let detail;
+    try {
+      detail = await getCommitDetail(token, owner, repo.name, commit.sha);
+    } catch (err) {
+      logger.warn(
+        { err: err instanceof Error ? err.message : String(err), sha: commit.sha },
+        "getCommitDetail failed — skipping commit",
+      );
+      continue;
+    }
+
+    const event = await prisma.repoChangeEvent.create({
+      data: {
+        orgId: repo.orgId,
+        repoId: repo.id,
+        commitSha: commit.sha,
+        ref: `refs/heads/${repo.defaultBranch}`,
+        parentSha: commit.parents[0]?.sha ?? null,
+        authorLogin: commit.author?.login ?? null,
+        authoredAt,
+        source: "backfill",
+        prNumber: null,
+      },
+      select: { id: true },
+    });
+    inserted++;
+
+    const paths: Array<{ path: string; changeKind: ChangePathKind }> = [];
+    for (const f of detail.files ?? []) {
+      const kind = statusToChangeKind(f.status);
+      if (!kind) continue;
+      paths.push({ path: f.filename, changeKind: kind });
+    }
+
+    if (paths.length > 0) {
+      const classifyPayload: ClassifyChangePayload = {
+        orgId: repo.orgId,
+        eventId: event.id,
+        paths,
+      };
+      await webhookQueue.add(JOBS.CLASSIFY_CHANGE, classifyPayload);
+      classifyEnqueued++;
+    }
+  }
+
+  logger.info(
+    {
+      repoId: repo.id,
+      fullName: repo.fullName,
+      walked: commits.length,
+      inserted,
+      alreadyPresent,
+      classifyEnqueued,
+    },
+    "Backfill complete",
+  );
+
+  return { inserted, alreadyPresent, classifyEnqueued, walked: commits.length };
+}

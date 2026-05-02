@@ -60,6 +60,46 @@ export interface GitHubInstallationToken {
   expires_at: string;
 }
 
+// P1.2d — commit list item from GET /repos/{owner}/{repo}/commits.
+// Used by backfillRepoChangeEvents to walk recent commit history.
+export interface GitHubCommitListItem {
+  sha: string;
+  commit: {
+    author: {
+      name?: string;
+      email?: string;
+      date?: string;        // ISO 8601 — author commit date
+    };
+    message: string;
+  };
+  author: {                 // distinct from commit.author — the linked GH user (may be null)
+    login?: string;
+  } | null;
+  parents: Array<{ sha: string }>;
+}
+
+// P1.2d — file change record from GET /repos/{owner}/{repo}/commits/{sha}.
+// We use only `filename` and `status` (paths only, NOT patch/diff content).
+export interface GitHubCommitDetailFile {
+  filename: string;
+  status:
+    | "added"
+    | "removed"
+    | "modified"
+    | "renamed"
+    | "copied"
+    | "changed"
+    | "unchanged"
+    | "type_changed";
+  previous_filename?: string;
+}
+
+export interface GitHubCommitDetail {
+  sha: string;
+  parents: Array<{ sha: string }>;
+  files?: GitHubCommitDetailFile[];
+}
+
 // P1.2b — GitHub push webhook payload (subset we consume).
 // We deliberately do NOT type or use commit.message body; only sha + author
 // metadata + the three path lists feed our event log.
