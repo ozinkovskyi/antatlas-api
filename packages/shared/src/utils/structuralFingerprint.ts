@@ -29,9 +29,17 @@ const MAX_LINKS = 200;
 const MAX_CODE_BLOCKS = 100;
 const HASH_PREFIX_LEN = 16;
 
-/** Extract a structural fingerprint from Confluence storage-format HTML or
- *  any HTML-ish doc body. Tolerates malformed input — it never throws, just
- *  returns what it could find. */
+/** Extract a structural fingerprint from a doc body. Auto-detects between:
+ *
+ *   • Confluence "storage format" (HTML-like XML) — the default we request
+ *     today via `body-format=storage`.
+ *   • Atlassian Document Format (ADF) — JSON tree, optional fallback for
+ *     environments that switch to `body-format=atlas_doc_format`.
+ *
+ *  Tolerates malformed input — never throws, returns what it could find.
+ *  When ADF JSON parses cleanly but is shape-unrecognized, falls back to
+ *  the HTML extractor (the JSON serialization itself is benign — the
+ *  extractor would just find nothing in it). */
 export function extractStructuralFingerprint(content: string | null | undefined): StructuralFingerprint {
   const empty: StructuralFingerprint = {
     version: 1,
@@ -41,6 +49,21 @@ export function extractStructuralFingerprint(content: string | null | undefined)
     contentLength: 0,
   };
   if (!content) return empty;
+
+  // P3.B.6 — try ADF first when the input looks like JSON. The shape check
+  // is conservative: we only treat it as ADF when the root is `{type:"doc"}`
+  // because random JSON could parse but mean nothing structural.
+  const adf = tryParseAdf(content);
+  if (adf) {
+    const out = extractFromAdf(adf);
+    return {
+      version: 1,
+      headings: out.headings.slice(0, MAX_HEADINGS),
+      linkUrls: uniqueSorted(out.linkUrls).slice(0, MAX_LINKS),
+      codeBlockHashes: uniqueSorted(out.codeBlockHashes).slice(0, MAX_CODE_BLOCKS),
+      contentLength: Buffer.byteLength(content, "utf8"),
+    };
+  }
 
   const headings = extractHeadings(content).slice(0, MAX_HEADINGS);
   const linkUrls = uniqueSorted(extractLinkUrls(content)).slice(0, MAX_LINKS);
@@ -53,6 +76,92 @@ export function extractStructuralFingerprint(content: string | null | undefined)
     codeBlockHashes,
     contentLength: Buffer.byteLength(content, "utf8"),
   };
+}
+
+// ─── ADF (Atlassian Document Format) ─────────────────────────────────────
+
+interface AdfNode {
+  type?: string;
+  attrs?: Record<string, unknown>;
+  text?: string;
+  marks?: Array<{ type?: string; attrs?: Record<string, unknown> }>;
+  content?: AdfNode[];
+}
+
+function tryParseAdf(input: string): AdfNode | null {
+  // Cheap pre-check before JSON.parse — most real-world docs are HTML and
+  // we don't want to pay the parse cost just to throw the result away.
+  const trimmed = input.trimStart();
+  if (!trimmed.startsWith("{")) return null;
+  try {
+    const doc = JSON.parse(input) as unknown;
+    if (
+      doc &&
+      typeof doc === "object" &&
+      (doc as AdfNode).type === "doc" &&
+      Array.isArray((doc as AdfNode).content)
+    ) {
+      return doc as AdfNode;
+    }
+  } catch {
+    // not JSON — fall through to HTML
+  }
+  return null;
+}
+
+function extractFromAdf(root: AdfNode): {
+  headings: string[];
+  linkUrls: string[];
+  codeBlockHashes: string[];
+} {
+  const headings: string[] = [];
+  const linkUrls: string[] = [];
+  const codeBlockHashes: string[] = [];
+
+  const walk = (node: AdfNode | undefined) => {
+    if (!node || typeof node !== "object") return;
+    switch (node.type) {
+      case "heading": {
+        const text = collectText(node).trim();
+        if (text) headings.push(text);
+        break;
+      }
+      case "codeBlock": {
+        const text = collectText(node).trim();
+        if (text) codeBlockHashes.push(hash16(text));
+        // Don't descend — text is already collected.
+        return;
+      }
+      case "inlineCard":
+      case "blockCard": {
+        // ADF link cards carry the URL in attrs.url.
+        const url = node.attrs?.url;
+        if (typeof url === "string") linkUrls.push(url);
+        break;
+      }
+    }
+    if (Array.isArray(node.marks)) {
+      for (const mark of node.marks) {
+        if (mark?.type === "link") {
+          const href = mark.attrs?.href;
+          if (typeof href === "string") linkUrls.push(href);
+        }
+      }
+    }
+    if (Array.isArray(node.content)) {
+      for (const child of node.content) walk(child);
+    }
+  };
+
+  walk(root);
+  return { headings, linkUrls, codeBlockHashes };
+}
+
+function collectText(node: AdfNode | undefined): string {
+  if (!node) return "";
+  if (typeof node.text === "string") return node.text;
+  if (!Array.isArray(node.content)) return "";
+  return node.content.map(collectText).join("");
 }
 
 function extractHeadings(html: string): string[] {

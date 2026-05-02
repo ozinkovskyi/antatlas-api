@@ -116,6 +116,137 @@ describe("extractStructuralFingerprint", () => {
   });
 });
 
+describe("extractStructuralFingerprint — ADF (P3.B.6)", () => {
+  it("extracts headings from ADF heading nodes (in document order)", () => {
+    const adf = JSON.stringify({
+      type: "doc",
+      version: 1,
+      content: [
+        {
+          type: "heading",
+          attrs: { level: 1 },
+          content: [{ type: "text", text: "Onboarding" }],
+        },
+        { type: "paragraph", content: [{ type: "text", text: "intro" }] },
+        {
+          type: "heading",
+          attrs: { level: 2 },
+          content: [
+            { type: "text", text: "Step " },
+            { type: "text", text: "1" },
+          ],
+        },
+      ],
+    });
+    const fp = extractStructuralFingerprint(adf);
+    expect(fp.headings).toEqual(["Onboarding", "Step 1"]);
+  });
+
+  it("extracts link URLs from text-mark links", () => {
+    const adf = JSON.stringify({
+      type: "doc",
+      version: 1,
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "text",
+              text: "see docs",
+              marks: [{ type: "link", attrs: { href: "https://docs.example.com/setup" } }],
+            },
+            { type: "text", text: " and " },
+            {
+              type: "text",
+              text: "config",
+              marks: [{ type: "link", attrs: { href: "https://docs.example.com/config" } }],
+            },
+          ],
+        },
+      ],
+    });
+    const fp = extractStructuralFingerprint(adf);
+    expect(fp.linkUrls).toEqual([
+      "https://docs.example.com/config",
+      "https://docs.example.com/setup",
+    ]);
+  });
+
+  it("extracts link URLs from inlineCard / blockCard nodes", () => {
+    const adf = JSON.stringify({
+      type: "doc",
+      version: 1,
+      content: [
+        { type: "inlineCard", attrs: { url: "https://confluence.example.com/page/1" } },
+        { type: "blockCard", attrs: { url: "https://jira.example.com/ABC-1" } },
+      ],
+    });
+    const fp = extractStructuralFingerprint(adf);
+    expect(fp.linkUrls).toEqual([
+      "https://confluence.example.com/page/1",
+      "https://jira.example.com/ABC-1",
+    ]);
+  });
+
+  it("hashes ADF codeBlock contents", () => {
+    const adf = JSON.stringify({
+      type: "doc",
+      version: 1,
+      content: [
+        {
+          type: "codeBlock",
+          attrs: { language: "ts" },
+          content: [{ type: "text", text: "const x = 1;" }],
+        },
+        {
+          type: "codeBlock",
+          attrs: { language: "ts" },
+          content: [{ type: "text", text: "const y = 2;" }],
+        },
+      ],
+    });
+    const fp = extractStructuralFingerprint(adf);
+    expect(fp.codeBlockHashes).toHaveLength(2);
+    expect(fp.codeBlockHashes.every((h) => /^[0-9a-f]{16}$/.test(h))).toBe(true);
+  });
+
+  it("yields a different fingerprint when an ADF heading is added", () => {
+    const before = JSON.stringify({
+      type: "doc", version: 1,
+      content: [{ type: "heading", attrs: { level: 1 }, content: [{ type: "text", text: "A" }] }],
+    });
+    const after = JSON.stringify({
+      type: "doc", version: 1,
+      content: [
+        { type: "heading", attrs: { level: 1 }, content: [{ type: "text", text: "A" }] },
+        { type: "heading", attrs: { level: 2 }, content: [{ type: "text", text: "B" }] },
+      ],
+    });
+    expect(extractStructuralFingerprint(before).headings).not.toEqual(
+      extractStructuralFingerprint(after).headings,
+    );
+  });
+
+  it("falls back to HTML extractor when JSON parses but is not ADF (e.g. random object)", () => {
+    // Random JSON that doesn't have type:"doc" — extractor should treat as
+    // HTML, find nothing, and return an empty fingerprint with the byte
+    // length. (This is a defensive fall-through; real callers would never
+    // hand the extractor a JSON-stringified random object.)
+    const fp = extractStructuralFingerprint(`{"foo": "bar"}`);
+    expect(fp.headings).toEqual([]);
+    expect(fp.linkUrls).toEqual([]);
+    expect(fp.codeBlockHashes).toEqual([]);
+    expect(fp.contentLength).toBeGreaterThan(0);
+  });
+
+  it("falls back to HTML extractor when input starts with `{` but isn't valid JSON", () => {
+    // Confluence storage format pages don't start with `{`, but defensive:
+    // a malformed JSON-ish prefix shouldn't throw or skip the HTML path.
+    const fp = extractStructuralFingerprint("{ broken <h1>title</h1>");
+    expect(fp.headings).toEqual(["title"]);
+  });
+});
+
 describe("diffStructuralFingerprints", () => {
   it("yields empty deltas when before and after are identical", () => {
     const fp = extractStructuralFingerprint("<h1>A</h1><a href=\"https://x\">x</a>");

@@ -115,6 +115,14 @@ export async function listPages(
   return pages;
 }
 
+// Returns Confluence "storage format" — HTML-like XML with custom Atlassian
+// elements (<ac:structured-macro>, <ri:url>, etc.). We rely on this format
+// throughout the matcher and fingerprint pipeline.
+//
+// P3.B.6 — extractStructuralFingerprint also handles ADF (atlas_doc_format)
+// JSON via JSON shape detection, so future migration to body-format=
+// atlas_doc_format does not require parser changes. To switch, change the
+// query param below; the rest of the pipeline auto-adapts.
 export async function getPageContent(
   cloudId: string,
   pageId: string,
