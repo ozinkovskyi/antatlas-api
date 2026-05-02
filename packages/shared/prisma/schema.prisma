@@ -39,6 +39,8 @@ model Organization {
   docFreshnessStates    DocFreshnessState[]
   docUpdateProposals    DocUpdateProposal[]
   specs                 Spec[]
+  sourceFetchAudits     SourceFetchAudit[]
+  repoChangeEvents      RepoChangeEvent[]
 
   @@map("organizations")
 }
@@ -120,6 +122,7 @@ model Repository {
   trailEvents       TrailEvent[]
   docCodeMatches    DocCodeMatch[]
   matchDecisionLogs MatchDecisionLog[]
+  repoChangeEvents  RepoChangeEvent[]
 
   @@unique([orgId, githubRepoId])
   @@map("repositories")
@@ -588,9 +591,10 @@ model Spec {
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 
-  org           Organization       @relation(fields: [orgId], references: [id], onDelete: Cascade)
-  matches       DocCodeMatch[]
-  decisionLogs  MatchDecisionLog[]
+  org             Organization        @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  matches         DocCodeMatch[]
+  decisionLogs    MatchDecisionLog[]
+  specChangeSignals SpecChangeSignal[]
 
   @@unique([orgId, source, externalId])
   @@index([orgId])
@@ -656,6 +660,11 @@ model DocFreshnessState {
   lastRelevantRepoChangeAt DateTime?
   lastRelevantSpecChangeAt DateTime?
   lastDocUpdateAt          DateTime?
+  // P1.4a — evidence pointers for the freshness decision. Each id references
+  // a row in RepoChangeEvent / SpecChangeSignal that contributed to the state.
+  // UI joins these to render the "this is stale because…" bullet list.
+  evidenceEventIds         String[]       @default([])
+  evidenceSignalIds        String[]       @default([])
   computedAt               DateTime       @default(now())
   createdAt                DateTime       @default(now())
   updatedAt                DateTime       @updatedAt
@@ -669,4 +678,166 @@ model DocFreshnessState {
   @@index([orgId, computedAt])
   @@index([matchId])
   @@map("doc_freshness_states")
+}
+
+// ============================================================
+// SOURCE-FETCH AUDIT  (P1.5a — engine-redesign trust gate)
+// ============================================================
+// Every read of raw customer source content (file body, page
+// body, spec) must go through withEphemeralFetch() which writes
+// one row here. retainedUntil = NULL means "dropped after job".
+// Customer-visible at GET /api/v1/audit/source-fetches so the
+// "we don't keep raw content" claim is provable, not aspirational.
+
+enum SourceFetchResult {
+  ok
+  empty
+  error
+}
+
+model SourceFetchAudit {
+  id            String            @id @default(uuid())
+  orgId         String
+  jobId         String
+  jobName       String
+  provider      String            // "github" | "confluence" | future
+  resource      String            // file path, page id, spec path
+  bytes         Int
+  durationMs    Int
+  result        SourceFetchResult
+  errorMessage  String?
+  fetchedAt     DateTime          @default(now())
+  retainedUntil DateTime?         // null = dropped after job
+
+  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, fetchedAt])
+  @@index([orgId, provider, fetchedAt])
+  @@map("source_fetch_audits")
+}
+
+// ============================================================
+// REPO CHANGE EVENTS  (P1.2a — engine-redesign event log keystone)
+// ============================================================
+// Append-only record of every commit observed on a customer repo
+// (push webhook, PR-merge webhook, or backfill). Stores ONLY metadata:
+// SHA, ref, parent SHA, author login, paths-touched timestamps. No
+// file content, no diff, no patch, no full commit message body.
+//
+// Downstream:
+//   • ChangedFileSignal (per-path category/weight) — written by
+//     classifyChange (P1.2c).
+//   • SpecChangeSignal (P1.3a) — added in next ticket.
+//   • DocFreshnessState evidence — P1.4a freshness reads these events.
+
+enum ChangeEventSource {
+  push
+  pr_merge
+  backfill
+}
+
+enum FileChangeKind {
+  added
+  removed
+  modified
+  renamed
+}
+
+enum FileCategory {
+  api
+  schema
+  doc
+  test
+  config
+  infra
+  other
+}
+
+model RepoChangeEvent {
+  id          String            @id @default(uuid())
+  orgId       String
+  repoId      String
+  commitSha   String
+  ref         String                                  // e.g. "refs/heads/main"
+  parentSha   String?
+  authorLogin String?
+  authoredAt  DateTime
+  receivedAt  DateTime          @default(now())
+  source      ChangeEventSource
+  prNumber    Int?                                    // set when source = pr_merge
+
+  org         Organization        @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  repo        Repository          @relation(fields: [repoId], references: [id], onDelete: Cascade)
+  fileSignals ChangedFileSignal[]
+  specSignals SpecChangeSignal[]
+
+  @@unique([orgId, repoId, commitSha])
+  @@index([orgId, authoredAt])
+  @@index([orgId, repoId, authoredAt])
+  @@map("repo_change_events")
+}
+
+model ChangedFileSignal {
+  id         String         @id @default(uuid())
+  orgId      String                                   // denormalized for query convenience
+  eventId    String
+  filePath   String
+  changeKind FileChangeKind
+  category   FileCategory
+  weight     Float
+
+  event      RepoChangeEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@unique([eventId, filePath])
+  @@index([orgId, eventId])
+  @@index([orgId, category])
+  @@map("changed_file_signals")
+}
+
+// ============================================================
+// SPEC CHANGE SIGNALS  (P1.3a — contract-break detector backbone)
+// ============================================================
+// Normalized op-level diff between an OpenAPI/AsyncAPI spec at
+// `parentSha` and `commitSha`. Written by extractSpecDiff (P1.3b)
+// after running an OAS-diff library on the ephemerally-fetched spec
+// pair. We persist:
+//   • changeType — one of SpecChangeType, mapped from the differ's
+//     output. The BREAKING_SPEC_CHANGES set in
+//     packages/shared/src/constants.ts decides which types demote
+//     freshness directly to stale (Filter 3 of the freshness algorithm).
+//   • pointer — JSON-pointer or "METHOD /path" naming the affected op
+//   • before / after — small normalized fragments (≤2 KB by convention,
+//     enforced at the writer side, not at column level). NOT raw spec.
+
+enum SpecChangeType {
+  endpoint_added
+  endpoint_removed
+  param_added
+  param_removed
+  param_required_added
+  response_shape_changed
+  schema_field_added
+  schema_field_removed
+  schema_field_type_changed
+  auth_requirement_changed
+}
+
+model SpecChangeSignal {
+  id         String         @id @default(uuid())
+  orgId      String                                       // denormalized for query convenience
+  eventId    String
+  specId     String
+  changeType SpecChangeType
+  pointer    String                                       // JSON-pointer or "METHOD /path"
+  before     Json?                                        // ≤2KB normalized fragment, NOT raw spec
+  after      Json?
+  createdAt  DateTime       @default(now())
+
+  event RepoChangeEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  spec  Spec            @relation(fields: [specId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, specId])
+  @@index([orgId, changeType])
+  @@index([orgId, eventId])
+  @@map("spec_change_signals")
 }
