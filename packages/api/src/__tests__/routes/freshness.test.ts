@@ -20,6 +20,8 @@ const mockPrisma = vi.hoisted(() => ({
   // P1.4d — evidence-resolution reads on the freshness detail endpoint.
   repoChangeEvent: { findMany: vi.fn().mockResolvedValue([]) },
   specChangeSignal: { findMany: vi.fn().mockResolvedValue([]) },
+  // P3.A.2 — evergreen flag fetched alongside freshness detail.
+  docSource: { findUnique: vi.fn().mockResolvedValue({ id: "ds-1", evergreen: false }) },
 }));
 
 vi.mock("@prisma/client", () => ({

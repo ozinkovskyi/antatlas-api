@@ -359,6 +359,16 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
             })
           : null;
 
+        // P3.A.2 — evergreen flag travels alongside the freshness detail so
+        // the DetailPanel toggle has its current state without a second
+        // round-trip. NULL when the page has no DocSource yet.
+        const docSourceMeta = freshnessRow.page.docSourceId
+          ? await prisma.docSource.findUnique({
+              where: { id: freshnessRow.page.docSourceId },
+              select: { id: true, evergreen: true },
+            })
+          : null;
+
         // P1.4d — resolve evidence pointer arrays into readable rows. Cap each
         // list at 20 to keep the payload bounded; the UI can paginate or link
         // out to a dedicated audit view if a doc has more.
@@ -421,6 +431,9 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
           codeLastChangedAt: freshnessRow.codeLastChangedAt?.toISOString() ?? null,
           changeSummary: freshnessRow.changeSummary,
           computedAt: freshnessRow.computedAt.toISOString(),
+          // P3.A.2 — evergreen toggle in the DetailPanel needs both fields.
+          docSourceId: docSourceMeta?.id ?? null,
+          evergreen: docSourceMeta?.evergreen ?? false,
           // P1.4d — per-decision evidence: which RepoChangeEvent / SpecChangeSignal
           // rows backed the freshness state. The UI renders a "this is stale because"
           // bullet list from these.
