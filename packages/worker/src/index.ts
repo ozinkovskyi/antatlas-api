@@ -1,7 +1,7 @@
 import { Worker, type Job, type Queue } from "bullmq";
 import pino from "pino";
 import { PrismaClient } from "@prisma/client";
-import { QUEUES, reapStuckSyncs } from "@antatlas/shared";
+import { JOBS, QUEUES, reapStuckSyncs } from "@antatlas/shared";
 import {
   connection,
   confluenceQueue,
@@ -19,6 +19,9 @@ import { process as processConfluenceIngestion } from "./jobs/ingestConfluence.j
 import { process as processLLMAnalysis } from "./jobs/linkDocsToCode.js";
 import { process as processFreshness } from "./jobs/computeFreshness.js";
 import { process as processWebhook } from "./jobs/processWebhook.js";
+import { processPushEvent } from "./jobs/processPushEvent.js";
+import { classifyChange } from "./jobs/classifyChange.js";
+import { extractSpecDiff } from "./jobs/extractSpecDiff.js";
 import { process as processArchitectureBuild } from "./jobs/buildArchitecture.js";
 import { process as processSlackAlert } from "./jobs/sendSlackAlert.js";
 import { process as processDocGeneration } from "./jobs/generateDocs.js";
@@ -62,7 +65,9 @@ function runWithOrgLock<T>(
   }
 }
 
-// GitHub ingestion handles both INGEST_REPOS and EXTRACT_DEPENDENCIES jobs
+// GitHub ingestion handles INGEST_REPOS, EXTRACT_DEPENDENCIES, and
+// EXTRACT_SPEC_DIFF (P1.3b). All require GitHub API access; concurrency is
+// kept at 1 to stay within rate-limit budgets.
 new Worker(
   QUEUES.GITHUB_INGESTION,
   async (job: Job<{ orgId?: string }>) => {
@@ -71,6 +76,9 @@ new Worker(
     }
     if (job.name === "extract-dependencies") {
       return runWithOrgLock("github-extract", job, () => processExtractDependencies(job as Job<never>));
+    }
+    if (job.name === JOBS.EXTRACT_SPEC_DIFF) {
+      return runWithOrgLock("github-spec-diff", job, () => extractSpecDiff(job as Job<never>));
     }
   },
   { connection, concurrency: 1 },
@@ -88,7 +96,24 @@ new Worker(
     runWithOrgLock(DOC_PIPELINE_SCOPE, job, () => processFreshness(job as Job<never>)),
   { connection, concurrency: 3 },
 );
-new Worker(QUEUES.WEBHOOK_PROCESSING, processWebhook, { connection, concurrency: 5 });
+// Webhook queue dispatches by job.name — currently PR-merge and push events.
+new Worker(
+  QUEUES.WEBHOOK_PROCESSING,
+  async (job: Job<{ orgId?: string }>) => {
+    if (job.name === JOBS.PROCESS_PR_WEBHOOK) {
+      return processWebhook(job as Job<never>);
+    }
+    if (job.name === JOBS.PROCESS_PUSH_EVENT) {
+      return processPushEvent(job as Job<never>);
+    }
+    if (job.name === JOBS.CLASSIFY_CHANGE) {
+      return classifyChange(job as Job<never>);
+    }
+    logger.warn({ jobName: job.name, jobId: job.id }, "Unknown webhook job — ignoring");
+    return undefined;
+  },
+  { connection, concurrency: 5 },
+);
 new Worker(
   QUEUES.LLM_ANALYSIS,
   (job: Job<{ orgId?: string }>) =>

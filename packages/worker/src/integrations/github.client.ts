@@ -116,20 +116,23 @@ export async function getFileContent(
   owner: string,
   repo: string,
   path: string,
+  ref?: string,
 ): Promise<string> {
-  const resp = await fetch(
+  const url = new URL(
     `${GITHUB_API}/repos/${owner}/${repo}/contents/${encodeURIComponent(path)}`,
-    {
-      headers: {
-        Authorization: `token ${token}`,
-        Accept: "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-      },
-    },
   );
+  if (ref) url.searchParams.set("ref", ref);
+
+  const resp = await fetch(url.toString(), {
+    headers: {
+      Authorization: `token ${token}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+    },
+  });
 
   if (!resp.ok) {
-    throw new Error(`Failed to get file content ${path}: ${resp.status}`);
+    throw new Error(`Failed to get file content ${path}${ref ? `@${ref}` : ""}: ${resp.status}`);
   }
 
   const data = (await resp.json()) as { content: string; encoding: string };
