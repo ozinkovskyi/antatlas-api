@@ -4,6 +4,7 @@ import pino from "pino";
 import { JOBS, type ExtractDependenciesPayload } from "@antatlas/shared";
 import { getParserForExtension } from "../parsers/treeSitter.js";
 import { getInstallationToken, getFileContent } from "../integrations/github.client.js";
+import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
 
 const prisma = new PrismaClient();
 const logger = pino({ name: "extractDependencies" });
@@ -66,14 +67,22 @@ export async function processExtractDependencies(job: Job<ExtractDependenciesPay
       const parser = await getParserForExtension(file.extension ?? "");
       if (!parser) continue;
 
-      let content: string;
+      let imports: ReturnType<typeof parser>;
       try {
-        content = await getFileContent(token, owner!, repo.name, file.path);
+        imports = await withEphemeralFetch(
+          {
+            orgId,
+            jobId: String(job.id ?? ""),
+            jobName: JOBS.EXTRACT_DEPENDENCIES,
+            provider: "github",
+            resource: file.path,
+          },
+          () => getFileContent(token, owner!, repo.name, file.path),
+          (content) => parser(content),
+        );
       } catch {
         continue;
       }
-
-      const imports = parser(content);
       const deps: Array<{ sourceFileId: string; targetFileId: string; dependencyType: string; rawImportPath: string }> = [];
 
       for (const { importPath } of imports) {

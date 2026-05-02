@@ -4,6 +4,7 @@ import pino from "pino";
 import { JOBS, type IngestConfluencePayload } from "@antatlas/shared";
 import { getValidToken, listSpaces, listPages, getPageContent } from "../integrations/confluence.client.js";
 import { mapConfluencePageToDocSource } from "../integrations/docSource.mapper.js";
+import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
 import { createHash } from "node:crypto";
 
 const prisma = new PrismaClient();
@@ -95,7 +96,17 @@ async function runIngest(job: Job<IngestConfluencePayload>) {
           let contentHash: string | undefined;
           if (isNew || versionChanged) {
             try {
-              content = await getPageContent(cloudId, page.id, token);
+              content = await withEphemeralFetch(
+                {
+                  orgId,
+                  jobId: String(job.id ?? ""),
+                  jobName: JOBS.INGEST_CONFLUENCE,
+                  provider: "confluence",
+                  resource: page.id,
+                },
+                () => getPageContent(cloudId, page.id, token),
+                (raw) => raw,
+              );
               contentHash = content ? hashContent(content) : undefined;
               // Skip DB write if content identical (same hash)
               if (!isNew && contentHash === existingHash) {

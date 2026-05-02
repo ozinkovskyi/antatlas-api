@@ -10,6 +10,7 @@ import {
   getFileContent,
 } from "../integrations/github.client.js";
 import { isLikelySpecPath, parseSpec } from "../parsers/openapi.js";
+import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
 
 const prisma = new PrismaClient();
 const logger = pino({ name: "ingestRepos" });
@@ -188,8 +189,17 @@ async function doIngestion(job: Job<IngestReposPayload>) {
         const changed = !existing || existing.contentHash !== sf.sha;
         if (!changed) continue;
 
-        const content = await getFileContent(token, owner!, ghRepo.name, sf.path);
-        const summary = parseSpec(content, sf.path);
+        const summary = await withEphemeralFetch(
+          {
+            orgId,
+            jobId: String(job.id ?? ""),
+            jobName: JOBS.INGEST_REPOS,
+            provider: "github",
+            resource: sf.path,
+          },
+          () => getFileContent(token, owner!, ghRepo.name, sf.path),
+          (content) => parseSpec(content, sf.path),
+        );
         if (!summary) continue;
 
         await prisma.spec.upsert({

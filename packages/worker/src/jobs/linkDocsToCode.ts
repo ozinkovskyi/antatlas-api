@@ -4,6 +4,7 @@ import pino from "pino";
 import { JOBS, decide, type LinkDocsToCodePayload } from "@antatlas/shared";
 import { callClaude, LINKING_SYSTEM_PROMPT } from "../integrations/claude.client.js";
 import { getValidToken, getPageContent } from "../integrations/confluence.client.js";
+import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
 import { collectDeterministicSignals, collectSpecSignals, llmLinksToSignalsWithDrops, type LLMLink, type SignalForPersistence, type SpecForCollect } from "../matching/collectSignals.js";
 import { persistMatchDecision } from "../matching/persistMatchDecision.js";
 
@@ -103,7 +104,17 @@ async function runLink(job: Job<LinkDocsToCodePayload>) {
     let content = page.content ?? "";
     if (!content && confluenceToken && cloudId) {
       try {
-        content = await getPageContent(cloudId, page.confluencePageId, confluenceToken);
+        content = await withEphemeralFetch(
+          {
+            orgId,
+            jobId: String(job.id ?? ""),
+            jobName: JOBS.LINK_DOCS_TO_CODE,
+            provider: "confluence",
+            resource: page.confluencePageId,
+          },
+          () => getPageContent(cloudId!, page.confluencePageId, confluenceToken!),
+          (raw) => raw,
+        );
         await prisma.confluencePage.update({
           where: { id: page.id },
           data: { content },

@@ -11,6 +11,8 @@ import {
   getInstallationToken,
   getFileContent,
 } from "../integrations/github.client.js";
+import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
+import { JOBS } from "@antatlas/shared";
 import {
   callClaudeExtended,
   DOC_GENERATION_SYSTEM_PROMPT,
@@ -205,7 +207,10 @@ export async function process(job: Job<GenerateDocsPayload>) {
       });
 
       // Gather source material
-      const sourceMaterial = await gatherSourceMaterial(node, githubToken);
+      const sourceMaterial = await gatherSourceMaterial(node, githubToken, {
+        orgId,
+        jobId: String(job.id ?? ""),
+      });
 
       // Generate each section via Claude
       const sections: string[] = [];
@@ -372,7 +377,15 @@ ${sectionPrompt}`;
 async function gatherSourceMaterial(
   node: { name: string; repoId: string | null; basePath: string | null; metadata: unknown },
   githubToken: string,
+  ctx: { orgId: string; jobId: string },
 ): Promise<string> {
+  const fetchCtx = (resource: string) => ({
+    orgId: ctx.orgId,
+    jobId: ctx.jobId,
+    jobName: JOBS.GENERATE_DOCS,
+    provider: "github" as const,
+    resource,
+  });
   const parts: string[] = [];
   const metadata = node.metadata as Record<string, unknown> | null;
 
@@ -414,9 +427,13 @@ ${files.map((f) => f.path).join("\n")}`);
 
   for (const readmePath of readmePaths) {
     try {
-      const content = await getFileContent(githubToken, owner, repo.name, readmePath);
+      const snippet = await withEphemeralFetch(
+        fetchCtx(readmePath),
+        () => getFileContent(githubToken, owner, repo.name, readmePath),
+        (content) => content.slice(0, 5000),
+      );
       parts.push(`### README.md
-${content.slice(0, 5000)}`);
+${snippet}`);
       break;
     } catch {
       // Not found — continue
@@ -429,9 +446,13 @@ ${content.slice(0, 5000)}`);
   for (const manifest of manifests) {
     const manifestPath = node.basePath ? `${node.basePath}/${manifest}` : manifest;
     try {
-      const content = await getFileContent(githubToken, owner, repo.name, manifestPath);
+      const snippet = await withEphemeralFetch(
+        fetchCtx(manifestPath),
+        () => getFileContent(githubToken, owner, repo.name, manifestPath),
+        (content) => content.slice(0, 3000),
+      );
       parts.push(`### ${manifest}
-${content.slice(0, 3000)}`);
+${snippet}`);
       break; // Only need first manifest found
     } catch {
       // Not found — continue
@@ -448,9 +469,11 @@ ${content.slice(0, 3000)}`);
     if (!exists) continue;
 
     try {
-      const content = await getFileContent(githubToken, owner, repo.name, entryPath);
-      // Only first 200 lines
-      const truncated = content.split("\n").slice(0, 200).join("\n");
+      const truncated = await withEphemeralFetch(
+        fetchCtx(entryPath),
+        () => getFileContent(githubToken, owner, repo.name, entryPath),
+        (content) => content.split("\n").slice(0, 200).join("\n"),
+      );
       parts.push(`### Entry Point: ${entry}
 ${truncated}`);
       entryFound = true;
@@ -468,8 +491,11 @@ ${truncated}`);
 
     for (const kf of keyFiles) {
       try {
-        const content = await getFileContent(githubToken, owner, repo.name, kf.path);
-        const truncated = content.split("\n").slice(0, 150).join("\n");
+        const truncated = await withEphemeralFetch(
+          fetchCtx(kf.path),
+          () => getFileContent(githubToken, owner, repo.name, kf.path),
+          (content) => content.split("\n").slice(0, 150).join("\n"),
+        );
         parts.push(`### Source: ${kf.path}
 ${truncated}`);
       } catch {
