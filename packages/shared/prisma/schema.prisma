@@ -42,6 +42,7 @@ model Organization {
   sourceFetchAudits     SourceFetchAudit[]
   repoChangeEvents      RepoChangeEvent[]
   settings              OrganizationSettings?
+  retentionSweepRuns    RetentionSweepRun[]
 
   @@map("organizations")
 }
@@ -59,6 +60,31 @@ model Organization {
 // - Easier to query/index per-field (e.g. "all orgs with noLLMMode=true")
 // - Easier to migrate future fields without rewriting JSON shape
 // - Type-safe defaults at the DB level
+
+// P3.B.7 — one row per org per nightly retention reap. The Settings →
+// Data retention panel shows the most recent row so operators can confirm
+// the sweep actually ran and see what it deleted, without grepping logs.
+// We persist per-org rather than a global summary because the reaper
+// loops per-org and per-org failures don't block other orgs (the global
+// log line still records cross-org totals + the stuck-sync reaper counts
+// that don't fit this per-org shape).
+model RetentionSweepRun {
+  id                      String    @id @default(uuid())
+  orgId                   String
+  startedAt               DateTime  @default(now())
+  finishedAt              DateTime?
+  durationMs              Int?
+  repoChangeEventDeleted  Int       @default(0)
+  trailEventDeleted       Int       @default(0)
+  sourceFetchAuditDeleted Int       @default(0)
+  matchDecisionLogDeleted Int       @default(0)
+  errorMessage            String?
+
+  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, startedAt])
+  @@map("retention_sweep_runs")
+}
 
 model OrganizationSettings {
   id              String  @id @default(uuid())

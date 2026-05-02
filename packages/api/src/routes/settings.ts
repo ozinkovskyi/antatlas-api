@@ -223,6 +223,28 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       return reply.send({ resolved: resolveFreshnessConfig(settings) });
     });
 
+    // GET /api/v1/settings/retention/last-run — P3.B.7. Returns the most
+    // recent RetentionSweepRun row for the caller's org so the Settings
+    // → Data retention panel can show "ran X minutes ago, deleted N rows".
+    // Returns null when no sweep has ever run for this org.
+    app.get("/api/v1/settings/retention/last-run", async (request, reply) => {
+      const row = await prisma.retentionSweepRun.findFirst({
+        where: { orgId: request.org.id },
+        orderBy: { startedAt: "desc" },
+      });
+      if (!row) return reply.send(null);
+      return reply.send({
+        startedAt: row.startedAt.toISOString(),
+        finishedAt: row.finishedAt?.toISOString() ?? null,
+        durationMs: row.durationMs,
+        repoChangeEventDeleted: row.repoChangeEventDeleted,
+        trailEventDeleted: row.trailEventDeleted,
+        sourceFetchAuditDeleted: row.sourceFetchAuditDeleted,
+        matchDecisionLogDeleted: row.matchDecisionLogDeleted,
+        errorMessage: row.errorMessage,
+      });
+    });
+
     // PUT /api/v1/settings/doc-sources/:id/evergreen — P2.9. Toggle the
     // per-doc evergreen flag. Org-scoped: a request can only flip its own
     // org's docs.

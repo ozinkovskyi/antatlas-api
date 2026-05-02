@@ -6,6 +6,8 @@ const mockPrisma = vi.hoisted(() => ({
     findUnique: vi.fn(),
     upsert: vi.fn(),
   },
+  // P3.B.7 — last-run history exposed at /settings/retention/last-run
+  retentionSweepRun: { findFirst: vi.fn() },
   // Other tables touched by routes mounted on the test server
   gitHubConnection: { findUnique: vi.fn(), findFirst: vi.fn() },
   confluenceConnection: { findUnique: vi.fn() },
@@ -196,6 +198,86 @@ describe("PUT /api/v1/settings/freshness-config", () => {
     expect(res.statusCode).toBe(200);
     const upsertArg = mockPrisma.organizationSettings.upsert.mock.calls[0]![0];
     expect(upsertArg.update.driftingMaxDays).toBeNull();
+    await app.close();
+  });
+});
+
+describe("GET /api/v1/settings/retention/last-run (P3.B.7)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
+  });
+
+  it("returns 401 without auth", async () => {
+    const app = await buildTestServer({ getUserId: () => null });
+    const res = await app.inject({ method: "GET", url: "/api/v1/settings/retention/last-run" });
+    expect(res.statusCode).toBe(401);
+    await app.close();
+  });
+
+  it("returns null when no sweep has run yet for this org", async () => {
+    mockPrisma.retentionSweepRun.findFirst.mockResolvedValue(null);
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/settings/retention/last-run" });
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body)).toBeNull();
+    // The query must be org-scoped — verify the orgId filter survives.
+    const where = mockPrisma.retentionSweepRun.findFirst.mock.calls[0]![0].where;
+    expect(where.orgId).toBe(MOCK_ORG.id);
+    await app.close();
+  });
+
+  it("returns the most recent sweep with all four delete counts and timing fields", async () => {
+    mockPrisma.retentionSweepRun.findFirst.mockResolvedValue({
+      id: "run-1",
+      orgId: MOCK_ORG.id,
+      startedAt: new Date("2026-05-02T03:00:00Z"),
+      finishedAt: new Date("2026-05-02T03:00:01Z"),
+      durationMs: 1000,
+      repoChangeEventDeleted: 100,
+      trailEventDeleted: 0,
+      sourceFetchAuditDeleted: 42,
+      matchDecisionLogDeleted: 0,
+      errorMessage: null,
+    });
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/settings/retention/last-run" });
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body).toMatchObject({
+      startedAt: "2026-05-02T03:00:00.000Z",
+      finishedAt: "2026-05-02T03:00:01.000Z",
+      durationMs: 1000,
+      repoChangeEventDeleted: 100,
+      trailEventDeleted: 0,
+      sourceFetchAuditDeleted: 42,
+      matchDecisionLogDeleted: 0,
+      errorMessage: null,
+    });
+    // Order is most-recent-first
+    const orderBy = mockPrisma.retentionSweepRun.findFirst.mock.calls[0]![0].orderBy;
+    expect(orderBy).toEqual({ startedAt: "desc" });
+    await app.close();
+  });
+
+  it("surfaces errorMessage when the last sweep failed", async () => {
+    mockPrisma.retentionSweepRun.findFirst.mockResolvedValue({
+      id: "run-2",
+      orgId: MOCK_ORG.id,
+      startedAt: new Date("2026-05-02T03:00:00Z"),
+      finishedAt: new Date("2026-05-02T03:00:01Z"),
+      durationMs: 50,
+      repoChangeEventDeleted: 0,
+      trailEventDeleted: 0,
+      sourceFetchAuditDeleted: 0,
+      matchDecisionLogDeleted: 0,
+      errorMessage: "Postgres timeout",
+    });
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/settings/retention/last-run" });
+    const body = JSON.parse(res.body);
+    expect(body.errorMessage).toBe("Postgres timeout");
+    expect(body.repoChangeEventDeleted).toBe(0);
     await app.close();
   });
 });

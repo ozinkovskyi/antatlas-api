@@ -57,6 +57,10 @@ export async function processReapRetention(_job: Job): Promise<{
 
   for (const org of orgs) {
     const settings = await prisma.organizationSettings.findUnique({ where: { orgId: org.id } });
+    // P3.B.7 — capture timing + outcome around each per-org reap so we
+    // can persist a RetentionSweepRun row regardless of success/failure.
+    // The Settings → Data retention panel reads the most recent row.
+    const startedAt = new Date();
     try {
       const r = await reapRetention(prisma, org.id, settings);
       totals.repoChangeEvent += r.repoChangeEventDeleted;
@@ -72,12 +76,46 @@ export async function processReapRetention(_job: Job): Promise<{
       ) {
         logger.info({ orgId: org.id, ...r }, "Retention sweep deleted rows");
       }
+      const finishedAt = new Date();
+      await prisma.retentionSweepRun
+        .create({
+          data: {
+            orgId: org.id,
+            startedAt,
+            finishedAt,
+            durationMs: finishedAt.getTime() - startedAt.getTime(),
+            repoChangeEventDeleted: r.repoChangeEventDeleted,
+            trailEventDeleted: r.trailEventDeleted,
+            sourceFetchAuditDeleted: r.sourceFetchAuditDeleted,
+            matchDecisionLogDeleted: r.matchDecisionLogDeleted,
+          },
+        })
+        .catch((persistErr) => {
+          // Persistence failure must not impact the actual sweep result —
+          // the rows are already deleted. Log and continue.
+          logger.warn(
+            { err: persistErr instanceof Error ? persistErr.message : String(persistErr), orgId: org.id },
+            "Failed to persist RetentionSweepRun row — sweep itself succeeded",
+          );
+        });
     } catch (err) {
       // Per-org failure must NOT block other orgs — log and continue.
-      logger.error(
-        { err: err instanceof Error ? err.message : String(err), orgId: org.id },
-        "Retention sweep failed for org",
-      );
+      const message = err instanceof Error ? err.message : String(err);
+      logger.error({ err: message, orgId: org.id }, "Retention sweep failed for org");
+      await prisma.retentionSweepRun
+        .create({
+          data: {
+            orgId: org.id,
+            startedAt,
+            finishedAt: new Date(),
+            durationMs: Date.now() - startedAt.getTime(),
+            errorMessage: message.slice(0, 1000),
+          },
+        })
+        .catch(() => {
+          // Don't compound failures — the operator already saw the error
+          // log line; persistence falling over here would just spam.
+        });
     }
   }
 
