@@ -160,4 +160,33 @@ describe("extractDocInRepoDiff (P2.3)", () => {
       "README.md@before-sha",
     ]);
   });
+
+  // P3.D.2 — idempotency invariant.
+  it("re-running the same job (same eventId + filePath) produces the same upsert (the @@unique constraint enables retry-safety)", async () => {
+    mockPrisma.repository.findUnique.mockResolvedValue(REPO);
+    mockGetFileContent
+      .mockResolvedValueOnce(DOC_AFTER)
+      .mockResolvedValueOnce(DOC_BEFORE)
+      .mockResolvedValueOnce(DOC_AFTER)
+      .mockResolvedValueOnce(DOC_BEFORE);
+
+    // Run twice — BullMQ retry / scheduler restart could re-invoke this.
+    await extractDocInRepoDiff(makeJob(BASE));
+    await extractDocInRepoDiff(makeJob(BASE));
+
+    expect(mockPrisma.docInRepoChangeSignal.upsert).toHaveBeenCalledTimes(2);
+    const [firstCall, secondCall] = mockPrisma.docInRepoChangeSignal.upsert.mock.calls.map((c) => c[0]);
+
+    // The where clause is the unique constraint that makes retry safe.
+    // If a future schema migration drops @@unique([eventId, filePath]),
+    // this assertion fails and the engineer knows the retry-safety
+    // invariant is gone before they ship.
+    expect(firstCall.where).toEqual({ eventId_filePath: { eventId: "evt-1", filePath: "README.md" } });
+    expect(secondCall.where).toEqual(firstCall.where);
+
+    // Both runs produce the same delta — idempotency is meaningful only
+    // when the work is deterministic against the same input pair.
+    expect(secondCall.create).toEqual(firstCall.create);
+    expect(secondCall.update).toEqual(firstCall.update);
+  });
 });
