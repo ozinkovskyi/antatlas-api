@@ -8,6 +8,7 @@
     "dev": "node --watch dist/index.js",
     "dev:ts": "tsc --watch",
     "start": "node --env-file=../../.env dist/index.js",
+    "backfill:confluence-fingerprint": "node --env-file=../../.env dist/scripts/backfillConfluencePageFingerprint.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
