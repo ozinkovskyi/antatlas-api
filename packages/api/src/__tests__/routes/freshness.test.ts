@@ -589,3 +589,121 @@ describe("POST /api/v1/freshness/refresh", () => {
     await app.close();
   });
 });
+
+// ─── /undocumented (the surface a freshly-synced repo lands on if no
+//     match was found) ─────────────────────────────────────────────────
+
+describe("GET /api/v1/freshness/undocumented", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setupAuth();
+    mockPrisma.serviceNode.findMany.mockResolvedValue([]);
+    mockPrisma.docCodeRef.findMany.mockResolvedValue([]);
+    mockPrisma.docGeneration.findMany.mockResolvedValue([]);
+    mockPrisma.repository.findMany.mockResolvedValue([]);
+  });
+
+  it("returns 401 without auth", async () => {
+    const app = await buildTestServer({ getUserId: () => null });
+    const res = await app.inject({ method: "GET", url: "/api/v1/freshness/undocumented" });
+    expect(res.statusCode).toBe(401);
+    await app.close();
+  });
+
+  it("returns an empty list when no repos exist", async () => {
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/freshness/undocumented" });
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ services: [] });
+    await app.close();
+  });
+
+  it("includes a brand-new repo with no DocCodeRef", async () => {
+    // The user's flow: just synced a new repo, linkDocsToCode found no
+    // matching Confluence doc → no DocCodeRef row exists for it. The
+    // endpoint must surface it as undocumented.
+    mockPrisma.repository.findMany.mockResolvedValue([
+      { id: "repo-new", name: "new-svc", fullName: "acme/new-svc", language: "TypeScript" },
+    ]);
+    mockPrisma.serviceNode.findMany.mockResolvedValue([
+      { id: "node-1", repoId: "repo-new", metadata: { repoFullName: "acme/new-svc" } },
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/freshness/undocumented" });
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.services).toHaveLength(1);
+    expect(body.services[0]).toMatchObject({
+      id: "repo-new",
+      name: "new-svc",
+      fullName: "acme/new-svc",
+      language: "TypeScript",
+      serviceNodeId: "node-1",
+    });
+    await app.close();
+  });
+
+  it("excludes repos that already have at least one DocCodeRef linking them to a Confluence page", async () => {
+    mockPrisma.repository.findMany.mockResolvedValue([]); // already excluded by query
+    mockPrisma.docCodeRef.findMany.mockResolvedValue([{ repoId: "repo-existing" }]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/freshness/undocumented" });
+    expect(res.statusCode).toBe(200);
+
+    // The endpoint passes excludedRepoIds → repository.findMany filter.
+    // Verify the where clause excluded the documented repo.
+    const findArg = mockPrisma.repository.findMany.mock.calls[0]![0] as {
+      where: { id?: { notIn: string[] } };
+    };
+    expect(findArg.where.id?.notIn).toContain("repo-existing");
+    await app.close();
+  });
+
+  it("excludes repos with an in-flight or completed doc generation", async () => {
+    // A "Generate doc" click writes a DocGeneration row. While it's
+    // pending/generating/created, the repo shouldn't show up as
+    // undocumented (the user already started the doc).
+    mockPrisma.repository.findMany.mockResolvedValue([]);
+    mockPrisma.docGeneration.findMany.mockResolvedValue([
+      { repoId: "repo-generating", serviceNodeId: null },
+      { repoId: null, serviceNodeId: "node-via-service" },
+    ]);
+    mockPrisma.serviceNode.findMany.mockResolvedValue([
+      { id: "node-via-service", repoId: "repo-via-service", metadata: {} },
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({ method: "GET", url: "/api/v1/freshness/undocumented" });
+
+    const findArg = mockPrisma.repository.findMany.mock.calls[0]![0] as {
+      where: { id?: { notIn: string[] } };
+    };
+    // Excludes both: directly via repoId AND indirectly via the
+    // serviceNodeId → repo lookup (DocGeneration.repoId may be null
+    // when ServiceNode.repoId was stale at generation time).
+    expect(findArg.where.id?.notIn).toEqual(expect.arrayContaining(["repo-generating", "repo-via-service"]));
+    await app.close();
+  });
+
+  it("falls back to the metadata.repoFullName lookup when ServiceNode.repoId is stale", async () => {
+    // The endpoint maps repo → serviceNode in two passes: first by
+    // ServiceNode.repoId, then by metadata.repoFullName. Verify the
+    // fallback when the FK is null but the metadata still points home.
+    mockPrisma.repository.findMany.mockResolvedValue([
+      { id: "repo-orphan-fk", name: "fk-stale", fullName: "acme/fk-stale", language: "Go" },
+    ]);
+    mockPrisma.serviceNode.findMany.mockResolvedValue([
+      // repoId is null (FK was reset by ingestRepos pruning) but the
+      // metadata still names the repo.
+      { id: "node-by-meta", repoId: null, metadata: { repoFullName: "acme/fk-stale" } },
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/freshness/undocumented" });
+    const body = JSON.parse(res.body);
+    expect(body.services[0].serviceNodeId).toBe("node-by-meta");
+    await app.close();
+  });
+});

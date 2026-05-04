@@ -37,8 +37,11 @@ vi.mock("../../jobs/backfillRepoChangeEvents.js", () => ({
   backfillRepoChangeEvents: mockBackfill,
 }));
 
+// Hoisted shared add() mock so we can assert on Queue.add calls across
+// every `new Queue(...)` instance the worker creates (depQueue, etc.).
+const mockQueueAdd = vi.hoisted(() => vi.fn().mockResolvedValue({ id: "queued" }));
 vi.mock("bullmq", () => ({
-  Queue: vi.fn(() => ({ add: vi.fn(), close: vi.fn() })),
+  Queue: vi.fn(() => ({ add: mockQueueAdd, close: vi.fn() })),
 }));
 
 vi.mock("../../config.js", () => ({
@@ -375,5 +378,49 @@ describe("ingestRepos — B5.10 prunes File rows removed from the GitHub tree", 
     expect(
       (prisma.repository.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0].create.fullName,
     ).toBe("acme/c");
+  });
+
+  // ─── Post-ingest chain dispatch (load-bearing for the user's "newly-
+  //     synced repo gets matched against existing Confluence docs" flow) ──
+
+  it("dispatches EXTRACT_DEPENDENCIES at the end of an org-wide sync (the chain entrypoint)", async () => {
+    (listRepos as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: 1, name: "a", full_name: "acme/a", default_branch: "main", language: "TypeScript" },
+    ]);
+    (prisma.repository.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "row-a", orgId: "org-1", name: "a", fullName: "acme/a", defaultBranch: "main",
+    });
+    (getFileTree as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await processGitHubIngestion(makeJob({ orgId: "org-1", installationId: 1 }));
+
+    // The chain runs: linkDocsToCode + computeFreshness only fire because
+    // EXTRACT_DEPENDENCIES → BUILD_ARCHITECTURE → LINK_DOCS_TO_CODE chain
+    // starts here. If this dispatch ever silently regresses, the user's
+    // post-sync match-against-Confluence flow breaks.
+    const extractCall = mockQueueAdd.mock.calls.find((c) => c[0] === "extract-dependencies");
+    expect(extractCall).toBeDefined();
+    expect(extractCall![1]).toMatchObject({ orgId: "org-1" });
+  });
+
+  it("dispatches EXTRACT_DEPENDENCIES even when scoped to githubRepoIds (newly-added repos still kick off matching)", async () => {
+    // The user's "Done on GitHub? Sync now" flow lands here. It MUST
+    // dispatch the chain — otherwise the new repo gets ingested but
+    // never matched against Confluence and never appears in
+    // /freshness/undocumented.
+    (listRepos as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: 100, name: "old", full_name: "acme/old", default_branch: "main", language: "ts" },
+      { id: 200, name: "new", full_name: "acme/new", default_branch: "main", language: "ts" },
+    ]);
+    (prisma.repository.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "row-new", orgId: "org-1", name: "new", fullName: "acme/new", defaultBranch: "main",
+    });
+    (getFileTree as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await processGitHubIngestion(
+      makeJob({ orgId: "org-1", installationId: 1, githubRepoIds: ["200"] }),
+    );
+
+    expect(mockQueueAdd.mock.calls.some((c) => c[0] === "extract-dependencies")).toBe(true);
   });
 });
