@@ -277,4 +277,103 @@ describe("ingestRepos — B5.10 prunes File rows removed from the GitHub tree", 
     const backfilledNames = mockBackfill.mock.calls.map((c) => c[1].name);
     expect(backfilledNames).toEqual(["a", "b"]);
   });
+
+  // ─── githubRepoIds filter (924d940 — Manage access → Sync only new) ──
+
+  it("githubRepoIds filter narrows listRepos output to only the new repos (924d940)", async () => {
+    // Three repos in the GitHub installation; the API computed that only
+    // id 200 is brand-new (the others already have DB rows). Worker should
+    // ingest only the target.
+    (listRepos as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: 100, name: "old-a", full_name: "acme/old-a", default_branch: "main", language: "TypeScript" },
+      { id: 200, name: "new-target", full_name: "acme/new-target", default_branch: "main", language: "TypeScript" },
+      { id: 300, name: "old-c", full_name: "acme/old-c", default_branch: "main", language: "TypeScript" },
+    ]);
+    (prisma.repository.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "repo-new",
+      orgId: "org-1",
+      name: "new-target",
+      fullName: "acme/new-target",
+      defaultBranch: "main",
+    });
+    (getFileTree as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await processGitHubIngestion(
+      makeJob({
+        orgId: "org-1",
+        installationId: 1,
+        githubRepoIds: ["200"],
+      }),
+    );
+
+    expect(prisma.repository.upsert).toHaveBeenCalledTimes(1);
+    const upsertedFullName = (prisma.repository.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0]
+      .create.fullName;
+    expect(upsertedFullName).toBe("acme/new-target");
+    // No DB lookup needed for this filter — repo doesn't exist in DB yet.
+    expect(prisma.repository.findMany).not.toHaveBeenCalled();
+  });
+
+  it("empty githubRepoIds array does NOT filter (acts like undefined)", async () => {
+    // The worker's guard is `!!(githubRepoIds && githubRepoIds.length > 0)`
+    // — empty array should fall through to no filter.
+    (listRepos as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: 100, name: "a", full_name: "acme/a", default_branch: "main", language: "TypeScript" },
+      { id: 200, name: "b", full_name: "acme/b", default_branch: "main", language: "TypeScript" },
+    ]);
+    (prisma.repository.upsert as ReturnType<typeof vi.fn>).mockImplementation(
+      ({ create }: { create: { name: string; orgId: string; fullName: string } }) =>
+        Promise.resolve({
+          id: `row-${create.name}`,
+          orgId: create.orgId,
+          name: create.name,
+          fullName: create.fullName,
+          defaultBranch: "main",
+        }),
+    );
+    (getFileTree as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await processGitHubIngestion(
+      makeJob({ orgId: "org-1", installationId: 1, githubRepoIds: [] }),
+    );
+
+    // Both repos ingested, not zero — empty array isn't a "match nothing" filter.
+    expect(prisma.repository.upsert).toHaveBeenCalledTimes(2);
+  });
+
+  it("repoIds and githubRepoIds together: intersection (no current flow uses this; locked in for safety)", async () => {
+    // GitHub returns 3 repos. repoIds restricts to {200,300}; githubRepoIds
+    // restricts to {300}. Intersection: only 300 should be ingested.
+    (listRepos as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: 100, name: "a", full_name: "acme/a", default_branch: "main", language: "TypeScript" },
+      { id: 200, name: "b", full_name: "acme/b", default_branch: "main", language: "TypeScript" },
+      { id: 300, name: "c", full_name: "acme/c", default_branch: "main", language: "TypeScript" },
+    ]);
+    (prisma.repository.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { githubRepoId: BigInt(200) },
+      { githubRepoId: BigInt(300) },
+    ]);
+    (prisma.repository.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "repo-c",
+      orgId: "org-1",
+      name: "c",
+      fullName: "acme/c",
+      defaultBranch: "main",
+    });
+    (getFileTree as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await processGitHubIngestion(
+      makeJob({
+        orgId: "org-1",
+        installationId: 1,
+        repoIds: ["repo-200", "repo-300"],
+        githubRepoIds: ["300"],
+      }),
+    );
+
+    expect(prisma.repository.upsert).toHaveBeenCalledTimes(1);
+    expect(
+      (prisma.repository.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0].create.fullName,
+    ).toBe("acme/c");
+  });
 });
