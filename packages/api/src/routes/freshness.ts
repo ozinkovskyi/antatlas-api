@@ -4,8 +4,8 @@ import { z } from "zod";
 import {
   NotFoundError,
   JOBS,
-  isFreshnessEligible,
-  FRESHNESS_ELIGIBLE_STATUSES,
+  isDisplayTrusted,
+  DISPLAY_TRUSTED_STATUSES,
   STUCK_SYNC_AFTER_MS,
 } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
@@ -43,7 +43,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
                 matches: {
                   some: {
                     orgId: request.org.id,
-                    status: { in: [...FRESHNESS_ELIGIBLE_STATUSES] },
+                    status: { in: [...DISPLAY_TRUSTED_STATUSES] },
                   },
                 },
               },
@@ -88,7 +88,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
               matches: {
                 some: {
                   orgId: request.org.id,
-                  status: { in: [...FRESHNESS_ELIGIBLE_STATUSES] },
+                  status: { in: [...DISPLAY_TRUSTED_STATUSES] },
                 },
               },
             },
@@ -173,7 +173,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
             const match = item.page.docSourceId ? matchByDocSourceId.get(item.page.docSourceId) : undefined;
             // Trust gate: only auto_linked/confirmed matches surface a repo badge.
             const repoName =
-              match && isFreshnessEligible(match.status) ? match.repoName : null;
+              match && isDisplayTrusted(match.status) ? match.repoName : null;
             return {
               id: item.id,
               pageId: item.pageId,
@@ -320,7 +320,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
                 matches: {
                   some: {
                     orgId: request.org.id,
-                    status: { in: [...FRESHNESS_ELIGIBLE_STATUSES] },
+                    status: { in: [...DISPLAY_TRUSTED_STATUSES] },
                   },
                 },
               },
@@ -329,8 +329,13 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
             distinct: ["spaceId"],
           }),
           // Pending = engine attempted, reviewer hasn't ratified.
-          // Excludes terminal statuses (rejected/deferred) — those
-          // mean the reviewer actively decided not to link.
+          // Includes `auto_linked` (engine's high-confidence guess that
+          // still requires human Confirm — see queueBuckets.ts) so the
+          // coverage-gaps surface stays consistent with the stricter
+          // trust gate: a space whose only matches are auto_linked is
+          // not "covered" yet. Excludes terminal statuses (rejected /
+          // deferred) — those mean the reviewer actively decided not
+          // to link.
           //
           // Querying DocCodeMatch directly (vs. ConfluencePage with a
           // `some` filter) so the row count matches what the deeplink
@@ -338,7 +343,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
           prisma.docCodeMatch.findMany({
             where: {
               orgId: request.org.id,
-              status: { in: ["unmapped", "needs_review"] },
+              status: { in: ["unmapped", "needs_review", "auto_linked"] },
               docSource: {
                 confluencePage: {
                   space: { orgId: request.org.id },

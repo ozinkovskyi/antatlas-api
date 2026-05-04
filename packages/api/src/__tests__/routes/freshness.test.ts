@@ -248,14 +248,14 @@ describe("GET /api/v1/freshness/pages", () => {
 
   // T3 — auto_linked/confirmed matches expose both matchId and repoName. The matchId
   // is the load-bearing field the freshness UI uses to fetch evidence on row expand.
-  it("T3 — exposes matchId, matchStatus, and repoName for trusted (auto_linked) matches", async () => {
+  it("T3 — exposes matchId, matchStatus, and repoName for display-trusted (confirmed) matches", async () => {
     mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
     mockPrisma.freshnessScore.count.mockResolvedValue(1);
     mockPrisma.docFreshnessState.findMany.mockResolvedValue([
       { docSourceId: "ds-1", state: "fresh", reason: null },
     ]);
     mockPrisma.docCodeMatch.findMany.mockResolvedValue([
-      { id: "match-trusted", docSourceId: "ds-1", status: "auto_linked", repo: { name: "acme/api" } },
+      { id: "match-trusted", docSourceId: "ds-1", status: "confirmed", repo: { name: "acme/api" } },
     ]);
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
@@ -263,8 +263,30 @@ describe("GET /api/v1/freshness/pages", () => {
 
     const body = JSON.parse(res.body);
     expect(body.items[0].matchId).toBe("match-trusted");
-    expect(body.items[0].matchStatus).toBe("auto_linked");
+    expect(body.items[0].matchStatus).toBe("confirmed");
     expect(body.items[0].repoName).toBe("acme/api");
+    await app.close();
+  });
+
+  it("withholds the repo badge from auto_linked matches (still pending human Confirm — per DISPLAY_TRUSTED_STATUSES)", async () => {
+    // The pages endpoint exposes matchId so the evidence drawer can
+    // open, but doesn't surface the repo name until the reviewer has
+    // ratified the match. Auto_linked is the engine's guess, not a
+    // ratified link.
+    mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
+    mockPrisma.freshnessScore.count.mockResolvedValue(1);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValue([
+      { id: "match-pending", docSourceId: "ds-1", status: "auto_linked", repo: { name: "acme/api" } },
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/freshness/pages" });
+
+    const body = JSON.parse(res.body);
+    expect(body.items[0].matchId).toBe("match-pending");
+    expect(body.items[0].matchStatus).toBe("auto_linked");
+    // Repo badge withheld until human ratifies → confirmed.
+    expect(body.items[0].repoName).toBeNull();
     await app.close();
   });
 
@@ -273,7 +295,7 @@ describe("GET /api/v1/freshness/pages", () => {
   // never reach the Freshness page. computeFreshness deletes them on its own
   // pass but does not re-run on match-status edits — so the route filter is
   // the canonical guard. See auditFreshnessVsQueue.ts for the empirical case.
-  it("filters FreshnessScore rows to trusted matches only at read time", async () => {
+  it("filters FreshnessScore rows to display-trusted (confirmed only) matches at read time", async () => {
     mockPrisma.freshnessScore.findMany.mockResolvedValue([]);
     mockPrisma.freshnessScore.count.mockResolvedValue(0);
 
@@ -281,28 +303,27 @@ describe("GET /api/v1/freshness/pages", () => {
     await app.inject({ method: "GET", url: "/api/v1/freshness/pages" });
 
     const findManyCall = mockPrisma.freshnessScore.findMany.mock.calls[0]?.[0];
-    expect(findManyCall.where.page.docSource.matches.some.status.in).toEqual(
-      expect.arrayContaining(["auto_linked", "confirmed"]),
-    );
+    // Display gate is confirmed-only (DISPLAY_TRUSTED_STATUSES) — auto_linked
+    // matches feed the worker but don't surface on the freshness page until
+    // the reviewer ratifies them.
+    expect(findManyCall.where.page.docSource.matches.some.status.in).toEqual(["confirmed"]);
+    expect(findManyCall.where.page.docSource.matches.some.status.in).not.toContain("auto_linked");
     expect(findManyCall.where.page.docSource.matches.some.orgId).toBe("org-1");
 
     const countCall = mockPrisma.freshnessScore.count.mock.calls[0]?.[0];
-    expect(countCall.where.page.docSource.matches.some.status.in).toEqual(
-      expect.arrayContaining(["auto_linked", "confirmed"]),
-    );
+    expect(countCall.where.page.docSource.matches.some.status.in).toEqual(["confirmed"]);
     await app.close();
   });
 
-  it("trust gate also applies to /summary so health score isn't diluted by stale rows", async () => {
+  it("display-trust gate also applies to /summary so health score isn't diluted by unratified auto_linked rows", async () => {
     mockPrisma.freshnessScore.groupBy.mockResolvedValue([]);
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     await app.inject({ method: "GET", url: "/api/v1/freshness/summary" });
 
     const groupByCall = mockPrisma.freshnessScore.groupBy.mock.calls[0]?.[0];
-    expect(groupByCall.where.page.docSource.matches.some.status.in).toEqual(
-      expect.arrayContaining(["auto_linked", "confirmed"]),
-    );
+    expect(groupByCall.where.page.docSource.matches.some.status.in).toEqual(["confirmed"]);
+    expect(groupByCall.where.page.docSource.matches.some.status.in).not.toContain("auto_linked");
     await app.close();
   });
 
@@ -824,10 +845,12 @@ describe("GET /api/v1/freshness/undocumented", () => {
     expect(spaceRow.pendingMatchCount).toBe(2);
   });
 
-  it("the pending query is gated on status IN (unmapped, needs_review) only", async () => {
-    // Terminal statuses (rejected/deferred) and trusted ones don't
-    // contribute to triage_backlog — only unmapped + needs_review do,
-    // because those are the actionable ones in Review queue.
+  it("the pending query is gated on status IN (unmapped, needs_review, auto_linked) only", async () => {
+    // Terminal statuses (rejected/deferred) and confirmed ones don't
+    // contribute to triage_backlog. auto_linked DOES — it's the
+    // engine's high-confidence guess that still needs human Confirm,
+    // matching the DISPLAY_TRUSTED_STATUSES = [confirmed] gate used
+    // for the covered query.
     mockPrisma.confluenceSpace.findMany.mockResolvedValue([
       { id: "spc-1", confluenceSpaceId: "x", key: "K", name: "N" },
     ]);
@@ -843,10 +866,11 @@ describe("GET /api/v1/freshness/undocumented", () => {
       where?: { status?: { in?: string[] } };
     };
     expect(pendingCall?.where?.status?.in).toEqual(
-      expect.arrayContaining(["unmapped", "needs_review"]),
+      expect.arrayContaining(["unmapped", "needs_review", "auto_linked"]),
     );
     expect(pendingCall?.where?.status?.in).not.toContain("rejected");
     expect(pendingCall?.where?.status?.in).not.toContain("deferred");
+    expect(pendingCall?.where?.status?.in).not.toContain("confirmed");
   });
 
   it("the pending query is org-scoped at root AND through the docSource → page → space chain (cross-tenant guard)", async () => {
@@ -974,7 +998,7 @@ describe("GET /api/v1/freshness/undocumented", () => {
     expect(spaceRows).toHaveLength(0);
   });
 
-  it("the page query for trusted matches is properly scoped to org + FRESHNESS_ELIGIBLE_STATUSES", async () => {
+  it("the page query for trusted matches is properly scoped to org + DISPLAY_TRUSTED_STATUSES (confirmed only)", async () => {
     mockPrisma.confluenceSpace.findMany.mockResolvedValue([
       { id: "s1", confluenceSpaceId: "x", key: "K", name: "N" },
     ]);
@@ -983,14 +1007,15 @@ describe("GET /api/v1/freshness/undocumented", () => {
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     await app.inject({ method: "GET", url: "/api/v1/freshness/undocumented" });
 
-    // Cross-tenant guard + trust gate: the query that decides "covered"
-    // must filter on orgId AND match status (auto_linked/confirmed only).
+    // Cross-tenant guard + display-trust gate: the query that decides
+    // "covered" filters on orgId AND status=confirmed only. auto_linked
+    // doesn't count as covered until a human ratifies (queueBuckets.ts
+    // philosophy: auto_linked is action-required, not trusted).
     const findArg = mockPrisma.confluencePage.findMany.mock.calls[0]![0];
     expect(findArg.where.space.orgId).toBe("org-1");
     expect(findArg.where.docSource.matches.some.orgId).toBe("org-1");
-    expect(findArg.where.docSource.matches.some.status.in).toEqual(
-      expect.arrayContaining(["auto_linked", "confirmed"]),
-    );
+    expect(findArg.where.docSource.matches.some.status.in).toEqual(["confirmed"]);
+    expect(findArg.where.docSource.matches.some.status.in).not.toContain("auto_linked");
     expect(findArg.distinct).toEqual(["spaceId"]);
   });
 
