@@ -163,10 +163,24 @@ export async function githubRoutes(fastify: FastifyInstance) {
       const ghRepos = await listInstallationRepos(token);
       const activeIds = ghRepos.map((r) => BigInt(r.id));
 
-      // Remove repos no longer accessible
-      await prisma.repository.deleteMany({
-        where: { orgId: org.id, githubRepoId: { notIn: activeIds } },
+      // Pre-fix bug (May 2026): we used to deleteMany notIn activeIds
+      // here. That assumed listInstallationRepos always returns the
+      // *intent* set, but GitHub's "Manage access" UI lets a user
+      // accidentally restrict the App's access (toggle checkboxes vs.
+      // add) — when that happens, ghRepos shrinks and we'd wipe every
+      // previously-mapped repo without warning. Sync now's expected
+      // semantics are "add newly-accessible repos"; reconciling repos
+      // that lost access is a separate concern. We compute the
+      // candidate stale set so the response can surface it without
+      // taking destructive action server-side.
+      const allDbRepos = await prisma.repository.findMany({
+        where: { orgId: org.id },
+        select: { id: true, githubRepoId: true },
       });
+      const activeIdSet = new Set(activeIds.map((id) => id.toString()));
+      const staleRepoIds = allDbRepos
+        .filter((r) => !activeIdSet.has(r.githubRepoId.toString()))
+        .map((r) => r.id);
 
       // Find which GitHub repos are NEW (not yet in our DB). The user
       // clicked "Manage access on GitHub → Sync now" expecting the just-
@@ -212,6 +226,11 @@ export async function githubRoutes(fastify: FastifyInstance) {
         queued,
         syncJobId,
         newRepoCount: newGithubRepoIds.length,
+        // Repos in the DB whose GitHub access has been revoked. Surfaced
+        // so the dashboard can show a "review repos that lost access"
+        // banner; we never auto-delete here. Empty when nothing is
+        // stale.
+        staleRepoIds,
       });
     });
 

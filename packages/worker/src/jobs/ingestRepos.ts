@@ -352,10 +352,18 @@ async function doIngestion(job: Job<IngestReposPayload>) {
   }
 
   // Delete repos that are no longer accessible to this installation.
-  // P1.2d — skip when scoped: if we're only re-syncing one repo, the `repos`
-  // list contains exactly that one repo, and a notIn cleanup would wipe out
-  // every other repo in the org. The cleanup belongs to the org-wide path.
-  if (!scopedToRepoIds) {
+  // P1.2d — skip when scoped: if we're only re-syncing one repo (or only
+  // the newly-added subset from "Manage access on GitHub → Sync now"),
+  // the `repos` list contains a filtered subset, and a notIn cleanup
+  // would wipe out every other repo in the org. The cleanup belongs to
+  // the org-wide path only.
+  //
+  // Pre-fix bug (May 2026): scopedToRepoIds was honored but
+  // scopedToGithubRepoIds wasn't. The "Add new repo + Sync now" flow
+  // therefore filtered `repos` to ONLY the newly-added repo and then
+  // deleteMany'd every other repo in the org — a complete data wipe
+  // for users who clicked the obvious-looking button.
+  if (!scopedToRepoIds && !scopedToGithubRepoIds) {
     const activeGithubRepoIds = repos.map((r) => BigInt(r.id));
     const deleted = await prisma.repository.deleteMany({
       where: { orgId, githubRepoId: { notIn: activeGithubRepoIds } },

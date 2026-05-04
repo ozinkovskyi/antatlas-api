@@ -812,10 +812,15 @@ describe("POST /api/v1/github/sync-repos — only sync newly-added repos", () =>
       { id: 200, name: "old-b", full_name: "acme/old-b", default_branch: "main", language: "go" },
       { id: 300, name: "new-c", full_name: "acme/new-c", default_branch: "main", language: "py" },
     ]);
-    // First findMany call (the existence check) returns the two existing.
-    // Second findMany call (the response payload) returns whatever — not
-    // asserted here.
+    // findMany call sequence post-fix:
+    //   1) allDbRepos for stale-detection (id+githubRepoId)
+    //   2) existingDbRepos for new-vs-existing partition (githubRepoId)
+    //   3) final response payload (full repo shape)
     mockPrisma.repository.findMany
+      .mockResolvedValueOnce([
+        { id: "row-100", githubRepoId: BigInt(100) },
+        { id: "row-200", githubRepoId: BigInt(200) },
+      ])
       .mockResolvedValueOnce([
         { githubRepoId: BigInt(100) },
         { githubRepoId: BigInt(200) },
@@ -829,6 +834,8 @@ describe("POST /api/v1/github/sync-repos — only sync newly-added repos", () =>
     const body = JSON.parse(res.body);
     expect(body.queued).toBe(true);
     expect(body.newRepoCount).toBe(1);
+    // No stale repos when everything in DB is still accessible on GitHub.
+    expect(body.staleRepoIds).toEqual([]);
 
     const enqueued = mockQueueAdd.mock.calls.find((c) => c[0] === "ingest-repos");
     expect(enqueued).toBeDefined();
@@ -848,6 +855,7 @@ describe("POST /api/v1/github/sync-repos — only sync newly-added repos", () =>
       { id: 100, name: "old-a", full_name: "acme/old-a", default_branch: "main", language: "ts" },
     ]);
     mockPrisma.repository.findMany
+      .mockResolvedValueOnce([{ id: "row-100", githubRepoId: BigInt(100) }])
       .mockResolvedValueOnce([{ githubRepoId: BigInt(100) }])
       .mockResolvedValueOnce([]);
 
@@ -863,25 +871,84 @@ describe("POST /api/v1/github/sync-repos — only sync newly-added repos", () =>
     await app.close();
   });
 
-  it("still cleans up repos no longer accessible regardless of new-repo count", async () => {
+  // ─── Data-loss regression (May 2026 fix) ─────────────────────────
+  //
+  // Pre-fix: the route always called repository.deleteMany notIn (the
+  // current GitHub access set). When a user accidentally restricted
+  // access via GitHub's "Manage access" UI (clicked-checkboxes vs.
+  // add), the delete would wipe every previously-mapped repo. The
+  // user reported "saved just the latest repo without all them
+  // already was mapped" — confirmed via local DB inspection (1 repo
+  // remained, the other 4 silently gone).
+  //
+  // Post-fix: the route never deletes. Repos that lost access are
+  // returned as staleRepoIds so the dashboard can surface a banner
+  // (or a separate explicit "reconcile" action), but no destructive
+  // write happens here.
+
+  it("does NOT auto-delete repos when GitHub access shrinks (data-loss regression guard)", async () => {
+    // The catastrophe scenario: DB has 5 repos, GitHub now grants
+    // access to only 1 (the user added a new repo and inadvertently
+    // deselected the others on GitHub's UI).
     mockListInstallationRepos.mockResolvedValue([
-      { id: 100, name: "kept", full_name: "acme/kept", default_branch: "main", language: "ts" },
+      { id: 999, name: "new", full_name: "acme/new", default_branch: "main", language: "ts" },
     ]);
     mockPrisma.repository.findMany
-      .mockResolvedValueOnce([{ githubRepoId: BigInt(100) }])
+      .mockResolvedValueOnce([
+        { id: "row-100", githubRepoId: BigInt(100) },
+        { id: "row-200", githubRepoId: BigInt(200) },
+        { id: "row-300", githubRepoId: BigInt(300) },
+        { id: "row-400", githubRepoId: BigInt(400) },
+        { id: "row-500", githubRepoId: BigInt(500) },
+      ])
+      .mockResolvedValueOnce([])           // existingDbRepos for the new id 999 → none
+      .mockResolvedValueOnce([             // final response — pretend all 5 still in DB
+        { id: "row-100", name: "a", fullName: "acme/a", language: "ts", fileCount: 0, lastSyncedAt: null },
+        { id: "row-200", name: "b", fullName: "acme/b", language: "ts", fileCount: 0, lastSyncedAt: null },
+        { id: "row-300", name: "c", fullName: "acme/c", language: "ts", fileCount: 0, lastSyncedAt: null },
+        { id: "row-400", name: "d", fullName: "acme/d", language: "ts", fileCount: 0, lastSyncedAt: null },
+        { id: "row-500", name: "e", fullName: "acme/e", language: "ts", fileCount: 0, lastSyncedAt: null },
+      ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "POST", url: "/api/v1/github/sync-repos", payload: {} });
+
+    expect(res.statusCode).toBe(200);
+    // CRITICAL: no destructive write.
+    expect(mockPrisma.repository.deleteMany).not.toHaveBeenCalled();
+
+    const body = JSON.parse(res.body);
+    // The 5 repos that lost access surface as staleRepoIds so the UI
+    // can show a "review repos that lost access" banner — opt-in
+    // cleanup, never automatic.
+    expect(body.staleRepoIds).toEqual(
+      expect.arrayContaining(["row-100", "row-200", "row-300", "row-400", "row-500"]),
+    );
+    expect(body.staleRepoIds).toHaveLength(5);
+    await app.close();
+  });
+
+  it("staleRepoIds is empty when every DB repo is still accessible on GitHub", async () => {
+    mockListInstallationRepos.mockResolvedValue([
+      { id: 100, name: "a", full_name: "acme/a", default_branch: "main", language: "ts" },
+      { id: 200, name: "b", full_name: "acme/b", default_branch: "main", language: "ts" },
+    ]);
+    mockPrisma.repository.findMany
+      .mockResolvedValueOnce([
+        { id: "row-100", githubRepoId: BigInt(100) },
+        { id: "row-200", githubRepoId: BigInt(200) },
+      ])
+      .mockResolvedValueOnce([
+        { githubRepoId: BigInt(100) },
+        { githubRepoId: BigInt(200) },
+      ])
       .mockResolvedValueOnce([]);
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
-    await app.inject({ method: "POST", url: "/api/v1/github/sync-repos", payload: {} });
-
-    expect(mockPrisma.repository.deleteMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: expect.objectContaining({
-          orgId: "org-1",
-          githubRepoId: { notIn: [BigInt(100)] },
-        }),
-      }),
-    );
+    const res = await app.inject({ method: "POST", url: "/api/v1/github/sync-repos", payload: {} });
+    const body = JSON.parse(res.body);
+    expect(body.staleRepoIds).toEqual([]);
+    expect(mockPrisma.repository.deleteMany).not.toHaveBeenCalled();
     await app.close();
   });
 
