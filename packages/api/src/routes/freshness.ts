@@ -305,10 +305,14 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
       let coveredSpaceIds: Set<string> = new Set();
       // Map from spaceId → count of pending (unmapped/needs_review)
       // matches in the space. Triage-backlog spaces' UI shows this
-      // count as a "N to review" badge.
+      // count as a "N to review" badge that must equal the row count
+      // the user sees after the deeplink lands on the Review queue —
+      // i.e., we count DocCodeMatch rows, not pages. Counting pages
+      // (1 page × 3 matches → count=1) would surface a "Review 1"
+      // badge that takes the user to a 3-row queue.
       const pendingCountBySpaceId = new Map<string, number>();
       if (allSpaces.length > 0) {
-        const [coveredPages, pendingPages] = await Promise.all([
+        const [coveredPages, pendingMatches] = await Promise.all([
           prisma.confluencePage.findMany({
             where: {
               space: { orgId: request.org.id },
@@ -327,27 +331,38 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
           // Pending = engine attempted, reviewer hasn't ratified.
           // Excludes terminal statuses (rejected/deferred) — those
           // mean the reviewer actively decided not to link.
-          prisma.confluencePage.findMany({
+          //
+          // Querying DocCodeMatch directly (vs. ConfluencePage with a
+          // `some` filter) so the row count matches what the deeplink
+          // returns — see comment above on count semantics.
+          prisma.docCodeMatch.findMany({
             where: {
-              space: { orgId: request.org.id },
+              orgId: request.org.id,
+              status: { in: ["unmapped", "needs_review"] },
               docSource: {
-                matches: {
-                  some: {
-                    orgId: request.org.id,
-                    status: { in: ["unmapped", "needs_review"] },
-                  },
+                confluencePage: {
+                  space: { orgId: request.org.id },
                 },
               },
             },
-            select: { spaceId: true },
+            select: {
+              docSource: {
+                select: {
+                  confluencePage: { select: { spaceId: true } },
+                },
+              },
+            },
           }),
         ]);
         coveredSpaceIds = new Set(coveredPages.map((p) => p.spaceId));
-        for (const p of pendingPages) {
-          pendingCountBySpaceId.set(
-            p.spaceId,
-            (pendingCountBySpaceId.get(p.spaceId) ?? 0) + 1,
-          );
+        for (const m of pendingMatches) {
+          const sid = m.docSource?.confluencePage?.spaceId;
+          if (sid) {
+            pendingCountBySpaceId.set(
+              sid,
+              (pendingCountBySpaceId.get(sid) ?? 0) + 1,
+            );
+          }
         }
       }
       const uncoveredSpaces = allSpaces.filter(

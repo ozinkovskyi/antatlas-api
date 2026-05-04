@@ -766,6 +766,36 @@ describe("GET /api/v1/matches (review queue)", () => {
     await app.close();
   });
 
+  it("spaceId composes with status=archive (status IN [rejected, deferred] + space filter)", async () => {
+    // archive uses a different statusWhere shape (status: { in: [...] })
+    // than the simple-status branch (status: 'unmapped'). The
+    // composition pattern { ...statusWhere, ...spaceWhere } must
+    // hold across both shapes, otherwise spaceId would silently
+    // drop on the archive tab.
+    mockPrisma.docCodeMatch.count.mockResolvedValue(0);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValue([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({
+      method: "GET",
+      url: "/api/v1/matches?status=archive&spaceId=00000000-0000-0000-0000-000000000001",
+    });
+
+    const findArg = mockPrisma.docCodeMatch.findMany.mock.calls[0]![0] as {
+      where: {
+        status?: { in?: string[] };
+        docSource?: { is: { confluencePage: { is: { spaceId: string } } } };
+      };
+    };
+    expect(findArg.where.status?.in).toEqual(
+      expect.arrayContaining(["rejected", "deferred"]),
+    );
+    expect(findArg.where.docSource?.is.confluencePage.is.spaceId).toBe(
+      "00000000-0000-0000-0000-000000000001",
+    );
+    await app.close();
+  });
+
   it("paginates with skip/take and reports hasMore correctly", async () => {
     mockPrisma.docCodeMatch.count.mockResolvedValue(125);
     mockPrisma.docCodeMatch.findMany.mockResolvedValue(Array.from({ length: 50 }, (_, i) => ({

@@ -778,19 +778,19 @@ describe("GET /api/v1/freshness/undocumented", () => {
   // render so the rollup is honest about its relationship to the
   // queue (cross-link instead of duplicate).
 
-  it("space with pages whose matches are unmapped → flavor='triage_backlog' + pendingMatchCount", async () => {
+  it("space with pending matches → flavor='triage_backlog' + pendingMatchCount", async () => {
     mockPrisma.confluenceSpace.findMany.mockResolvedValue([
       { id: "spc-1", confluenceSpaceId: "cf-1", key: "TST", name: "test_space_1" },
     ]);
-    // Two findMany calls: covered (none) + pending (3 pages with
-    // unmapped/needs_review matches).
-    mockPrisma.confluencePage.findMany
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([
-        { spaceId: "spc-1" },
-        { spaceId: "spc-1" },
-        { spaceId: "spc-1" },
-      ]);
+    mockPrisma.confluencePage.findMany.mockResolvedValueOnce([]); // covered: none
+    // Pending query is on DocCodeMatch (one row per match) so the
+    // count surfaced to the UI matches the row count the user sees
+    // in the deeplinked queue.
+    mockPrisma.docCodeMatch.findMany.mockResolvedValueOnce([
+      { docSource: { confluencePage: { spaceId: "spc-1" } } },
+      { docSource: { confluencePage: { spaceId: "spc-1" } } },
+      { docSource: { confluencePage: { spaceId: "spc-1" } } },
+    ]);
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({ method: "GET", url: "/api/v1/freshness/undocumented" });
@@ -801,39 +801,60 @@ describe("GET /api/v1/freshness/undocumented", () => {
     expect(spaceRow.pendingMatchCount).toBe(3);
   });
 
-  it("the pending-pages query is gated on status IN (unmapped, needs_review) only", async () => {
+  it("pendingMatchCount counts matches not pages — 1 page × N matches → count=N", async () => {
+    // Bug guard: counting pages (via `confluencePage.findMany` with
+    // a `some` filter) would emit pendingMatchCount=1 for a space
+    // whose single page has 3 unmapped matches — but the deeplink
+    // returns 3 rows. The count must equal the queue size.
+    mockPrisma.confluenceSpace.findMany.mockResolvedValue([
+      { id: "spc-1", confluenceSpaceId: "x", key: "K", name: "N" },
+    ]);
+    mockPrisma.confluencePage.findMany.mockResolvedValueOnce([]); // covered: none
+    // Two matches, both on the same page (same spaceId). Page-count
+    // would yield 1; match-count yields 2 (correct).
+    mockPrisma.docCodeMatch.findMany.mockResolvedValueOnce([
+      { docSource: { confluencePage: { spaceId: "spc-1" } } },
+      { docSource: { confluencePage: { spaceId: "spc-1" } } },
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/freshness/undocumented" });
+    const body = JSON.parse(res.body);
+    const spaceRow = body.services.find((s: { kind: string }) => s.kind === "space");
+    expect(spaceRow.pendingMatchCount).toBe(2);
+  });
+
+  it("the pending query is gated on status IN (unmapped, needs_review) only", async () => {
     // Terminal statuses (rejected/deferred) and trusted ones don't
     // contribute to triage_backlog — only unmapped + needs_review do,
     // because those are the actionable ones in Review queue.
     mockPrisma.confluenceSpace.findMany.mockResolvedValue([
       { id: "spc-1", confluenceSpaceId: "x", key: "K", name: "N" },
     ]);
-    mockPrisma.confluencePage.findMany
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([]);
+    mockPrisma.confluencePage.findMany.mockResolvedValueOnce([]);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValueOnce([]);
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     await app.inject({ method: "GET", url: "/api/v1/freshness/undocumented" });
 
-    // The SECOND findMany call (after the covered query) is the
-    // pending one. Inspect its where clause for the status filter.
-    const pendingCall = mockPrisma.confluencePage.findMany.mock.calls[1]?.[0] as {
-      where?: { docSource?: { matches?: { some?: { status?: { in?: string[] } } } } };
+    // The pending query lives on docCodeMatch.findMany (covered is the
+    // only confluencePage.findMany call). Inspect its where.status.in.
+    const pendingCall = mockPrisma.docCodeMatch.findMany.mock.calls[0]?.[0] as {
+      where?: { status?: { in?: string[] } };
     };
-    expect(pendingCall?.where?.docSource?.matches?.some?.status?.in).toEqual(
+    expect(pendingCall?.where?.status?.in).toEqual(
       expect.arrayContaining(["unmapped", "needs_review"]),
     );
-    expect(pendingCall?.where?.docSource?.matches?.some?.status?.in).not.toContain("rejected");
-    expect(pendingCall?.where?.docSource?.matches?.some?.status?.in).not.toContain("deferred");
+    expect(pendingCall?.where?.status?.in).not.toContain("rejected");
+    expect(pendingCall?.where?.status?.in).not.toContain("deferred");
   });
 
   it("space with all-terminal matches (no pending) → flavor='structural' (engine attempted, reviewer rejected)", async () => {
     mockPrisma.confluenceSpace.findMany.mockResolvedValue([
       { id: "spc-1", confluenceSpaceId: "x", key: "K", name: "N" },
     ]);
-    mockPrisma.confluencePage.findMany
-      .mockResolvedValueOnce([])  // covered: none
-      .mockResolvedValueOnce([]); // pending: none (all matches are rejected/deferred)
+    mockPrisma.confluencePage.findMany.mockResolvedValueOnce([]); // covered: none
+    mockPrisma.docCodeMatch.findMany.mockResolvedValueOnce([]); // pending: none
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({ method: "GET", url: "/api/v1/freshness/undocumented" });
@@ -859,6 +880,30 @@ describe("GET /api/v1/freshness/undocumented", () => {
     // Only the orphan space surfaces — the covered one was filtered out.
     expect(spaceRows).toHaveLength(1);
     expect(spaceRows[0].id).toBe("spc-orphan");
+  });
+
+  it("covered space with both trusted AND pending matches is still excluded (covered wins over flavor)", async () => {
+    // Precedence guard: a space with at least one trusted match is
+    // "covered" and never surfaces — even if it also has unmapped
+    // matches that would otherwise mark it as triage_backlog. The
+    // pending work is visible in the Review queue regardless; the
+    // coverage-gaps page is for spaces with NO anchor at all.
+    mockPrisma.confluenceSpace.findMany.mockResolvedValue([
+      { id: "spc-mixed", confluenceSpaceId: "cf-m", key: "MIX", name: "Mixed" },
+    ]);
+    // Covered query yields the space (≥1 trusted match somewhere).
+    mockPrisma.confluencePage.findMany.mockResolvedValueOnce([{ spaceId: "spc-mixed" }]);
+    // Pending query also yields the space (unmapped matches exist
+    // too) — the precedence rule must drop the row regardless.
+    mockPrisma.docCodeMatch.findMany.mockResolvedValueOnce([
+      { docSource: { confluencePage: { spaceId: "spc-mixed" } } },
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/freshness/undocumented" });
+    const body = JSON.parse(res.body);
+    const spaceRows = body.services.filter((s: { kind: string }) => s.kind === "space");
+    expect(spaceRows).toHaveLength(0);
   });
 
   it("the page query for trusted matches is properly scoped to org + FRESHNESS_ELIGIBLE_STATUSES", async () => {
