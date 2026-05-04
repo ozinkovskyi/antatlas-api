@@ -696,6 +696,76 @@ describe("GET /api/v1/matches (review queue)", () => {
     await app.close();
   });
 
+  // ─── Phase 3.5 — Coverage gaps deeplink: spaceId filter ───────────
+  //
+  // Coverage gaps' triage_backlog rows deeplink to /dashboard/review
+  // with ?spaceId=:id. The route narrows the queue to matches whose
+  // ConfluencePage lives in that space, via the
+  // DocCodeMatch → DocSource → ConfluencePage → ConfluenceSpace chain.
+
+  it("?spaceId=… narrows the where clause to matches in that ConfluenceSpace", async () => {
+    mockPrisma.docCodeMatch.count.mockResolvedValue(0);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValue([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({
+      method: "GET",
+      url: "/api/v1/matches?status=unmapped&spaceId=00000000-0000-0000-0000-000000000001",
+    });
+
+    expect(mockPrisma.docCodeMatch.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          status: "unmapped",
+          docSource: {
+            is: {
+              confluencePage: {
+                is: { spaceId: "00000000-0000-0000-0000-000000000001" },
+              },
+            },
+          },
+        }),
+      }),
+    );
+    await app.close();
+  });
+
+  it("spaceId composes with q (both filters apply)", async () => {
+    mockPrisma.docCodeMatch.count.mockResolvedValue(0);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValue([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({
+      method: "GET",
+      url: "/api/v1/matches?status=unmapped&spaceId=00000000-0000-0000-0000-000000000001&q=payments",
+    });
+
+    const findArg = mockPrisma.docCodeMatch.findMany.mock.calls[0]![0] as {
+      where: {
+        docSource?: { is: { confluencePage: { is: { spaceId: string } } } };
+        OR?: unknown[];
+      };
+    };
+    // Both filters present.
+    expect(findArg.where.docSource?.is.confluencePage.is.spaceId).toBe(
+      "00000000-0000-0000-0000-000000000001",
+    );
+    expect(findArg.where.OR).toBeDefined();
+    expect(findArg.where.OR!.length).toBeGreaterThan(0);
+    await app.close();
+  });
+
+  it("rejects a non-uuid spaceId at Zod validation (defends against bad URLs)", async () => {
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/matches?spaceId=not-a-uuid",
+    });
+    expect(res.statusCode).toBe(400);
+    expect(mockPrisma.docCodeMatch.findMany).not.toHaveBeenCalled();
+    await app.close();
+  });
+
   it("paginates with skip/take and reports hasMore correctly", async () => {
     mockPrisma.docCodeMatch.count.mockResolvedValue(125);
     mockPrisma.docCodeMatch.findMany.mockResolvedValue(Array.from({ length: 50 }, (_, i) => ({

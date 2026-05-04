@@ -743,7 +743,7 @@ describe("GET /api/v1/freshness/undocumented", () => {
     mockPrisma.confluenceSpace.findMany.mockResolvedValue([
       { id: "spc-1", confluenceSpaceId: "cf-1", key: "API", name: "API Reference" },
     ]);
-    // No trusted pages in any space.
+    // No trusted pages in any space, no pending pages either → structural.
     mockPrisma.confluencePage.findMany.mockResolvedValue([]);
     mockPrisma.confluenceConnection.findUnique.mockResolvedValue({
       siteUrl: "https://acme.atlassian.net",
@@ -764,7 +764,83 @@ describe("GET /api/v1/freshness/undocumented", () => {
       siteUrl: "https://acme.atlassian.net",
       language: null,
       serviceNodeId: null,
+      // Phase 3.5 sub-typing: no matches at all in this space → structural.
+      flavor: "structural",
+      pendingMatchCount: 0,
     });
+  });
+
+  // ─── Phase 3.5 — space-row flavor sub-typing (test_space_1 fix) ──
+  //
+  // The collision a reviewer hit before this: a space with N pages all
+  // in unmapped state surfaced as a coverage gap AND showed N rows on
+  // Review queue. The flavor field tells the frontend which verb to
+  // render so the rollup is honest about its relationship to the
+  // queue (cross-link instead of duplicate).
+
+  it("space with pages whose matches are unmapped → flavor='triage_backlog' + pendingMatchCount", async () => {
+    mockPrisma.confluenceSpace.findMany.mockResolvedValue([
+      { id: "spc-1", confluenceSpaceId: "cf-1", key: "TST", name: "test_space_1" },
+    ]);
+    // Two findMany calls: covered (none) + pending (3 pages with
+    // unmapped/needs_review matches).
+    mockPrisma.confluencePage.findMany
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        { spaceId: "spc-1" },
+        { spaceId: "spc-1" },
+        { spaceId: "spc-1" },
+      ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/freshness/undocumented" });
+    const body = JSON.parse(res.body);
+    const spaceRow = body.services.find((s: { kind: string }) => s.kind === "space");
+    expect(spaceRow).toBeDefined();
+    expect(spaceRow.flavor).toBe("triage_backlog");
+    expect(spaceRow.pendingMatchCount).toBe(3);
+  });
+
+  it("the pending-pages query is gated on status IN (unmapped, needs_review) only", async () => {
+    // Terminal statuses (rejected/deferred) and trusted ones don't
+    // contribute to triage_backlog — only unmapped + needs_review do,
+    // because those are the actionable ones in Review queue.
+    mockPrisma.confluenceSpace.findMany.mockResolvedValue([
+      { id: "spc-1", confluenceSpaceId: "x", key: "K", name: "N" },
+    ]);
+    mockPrisma.confluencePage.findMany
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({ method: "GET", url: "/api/v1/freshness/undocumented" });
+
+    // The SECOND findMany call (after the covered query) is the
+    // pending one. Inspect its where clause for the status filter.
+    const pendingCall = mockPrisma.confluencePage.findMany.mock.calls[1]?.[0] as {
+      where?: { docSource?: { matches?: { some?: { status?: { in?: string[] } } } } };
+    };
+    expect(pendingCall?.where?.docSource?.matches?.some?.status?.in).toEqual(
+      expect.arrayContaining(["unmapped", "needs_review"]),
+    );
+    expect(pendingCall?.where?.docSource?.matches?.some?.status?.in).not.toContain("rejected");
+    expect(pendingCall?.where?.docSource?.matches?.some?.status?.in).not.toContain("deferred");
+  });
+
+  it("space with all-terminal matches (no pending) → flavor='structural' (engine attempted, reviewer rejected)", async () => {
+    mockPrisma.confluenceSpace.findMany.mockResolvedValue([
+      { id: "spc-1", confluenceSpaceId: "x", key: "K", name: "N" },
+    ]);
+    mockPrisma.confluencePage.findMany
+      .mockResolvedValueOnce([])  // covered: none
+      .mockResolvedValueOnce([]); // pending: none (all matches are rejected/deferred)
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/freshness/undocumented" });
+    const body = JSON.parse(res.body);
+    const spaceRow = body.services.find((s: { kind: string }) => s.kind === "space");
+    expect(spaceRow.flavor).toBe("structural");
+    expect(spaceRow.pendingMatchCount).toBe(0);
   });
 
   it("space WITH at least one trusted-match page is excluded (covered → not a gap)", async () => {

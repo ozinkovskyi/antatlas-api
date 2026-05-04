@@ -275,38 +275,80 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         }).filter(([k]) => k != null) as [string, string][]
       );
 
-      // P3 — Coverage gaps: `space` kind (Phase 3).
+      // P3 — Coverage gaps: `space` kind, with flavor sub-typing.
       //
-      // A Confluence space is a "coverage gap" when NO page in the space
-      // has a trusted DocCodeMatch via its DocSource — i.e., no code is
-      // referenced from anything in this space. The customer's question
-      // is "do we have spaces that don't connect to any of our code?"
+      // Two structurally distinct flavors of "uncovered space":
+      //   • `structural` — no DocCodeMatch rows at all on any page in
+      //     the space (or all matches are terminal: rejected/deferred).
+      //     The engine never had an anchor to triage. Operator's job:
+      //     dismiss as out-of-scope or generate/link manually.
+      //   • `triage_backlog` — at least one page has DocCodeMatch with
+      //     status='unmapped' or 'needs_review'. The engine attempted
+      //     anchors and the reviewer hasn't ratified yet — the actual
+      //     work lives on the Review queue. The space surface is a
+      //     macro rollup; clicking through deep-links to the queue
+      //     filtered to just this space.
       //
-      // Query shape: find every page whose docSource has at least one
-      // trusted match, take the distinct spaceIds — those are the
-      // *covered* spaces. Every other space is uncovered.
+      // A space with ≥1 trusted match (auto_linked/confirmed) is
+      // "covered" and doesn't surface at all — same as before.
+      //
+      // The two flavors fix the cognitive collision a reviewer would
+      // otherwise hit: same root problem (no trusted link) appearing
+      // on Coverage gaps AND Review queue with no relationship shown.
+      // Now the rollup row tells you what flavor of attention is
+      // needed, with cross-link metadata when triage applies.
       const allSpaces = await prisma.confluenceSpace.findMany({
         where: { orgId: request.org.id },
         select: { id: true, confluenceSpaceId: true, key: true, name: true },
       });
+
       let coveredSpaceIds: Set<string> = new Set();
+      // Map from spaceId → count of pending (unmapped/needs_review)
+      // matches in the space. Triage-backlog spaces' UI shows this
+      // count as a "N to review" badge.
+      const pendingCountBySpaceId = new Map<string, number>();
       if (allSpaces.length > 0) {
-        const coveredPages = await prisma.confluencePage.findMany({
-          where: {
-            space: { orgId: request.org.id },
-            docSource: {
-              matches: {
-                some: {
-                  orgId: request.org.id,
-                  status: { in: [...FRESHNESS_ELIGIBLE_STATUSES] },
+        const [coveredPages, pendingPages] = await Promise.all([
+          prisma.confluencePage.findMany({
+            where: {
+              space: { orgId: request.org.id },
+              docSource: {
+                matches: {
+                  some: {
+                    orgId: request.org.id,
+                    status: { in: [...FRESHNESS_ELIGIBLE_STATUSES] },
+                  },
                 },
               },
             },
-          },
-          select: { spaceId: true },
-          distinct: ["spaceId"],
-        });
+            select: { spaceId: true },
+            distinct: ["spaceId"],
+          }),
+          // Pending = engine attempted, reviewer hasn't ratified.
+          // Excludes terminal statuses (rejected/deferred) — those
+          // mean the reviewer actively decided not to link.
+          prisma.confluencePage.findMany({
+            where: {
+              space: { orgId: request.org.id },
+              docSource: {
+                matches: {
+                  some: {
+                    orgId: request.org.id,
+                    status: { in: ["unmapped", "needs_review"] },
+                  },
+                },
+              },
+            },
+            select: { spaceId: true },
+          }),
+        ]);
         coveredSpaceIds = new Set(coveredPages.map((p) => p.spaceId));
+        for (const p of pendingPages) {
+          pendingCountBySpaceId.set(
+            p.spaceId,
+            (pendingCountBySpaceId.get(p.spaceId) ?? 0) + 1,
+          );
+        }
       }
       const uncoveredSpaces = allSpaces.filter(
         (s) => !coveredSpaceIds.has(s.id) && !dismissedSpaceIds.has(s.id),
@@ -334,20 +376,31 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
           null,
       }));
 
-      const spaceItems = uncoveredSpaces.map((space) => ({
-        kind: "space" as const,
-        id: space.id,
-        // `name` is the human-readable space name; `fullName` follows
-        // the same convention as repo rows (more specific identifier).
-        name: space.name,
-        fullName: `${space.key} · ${space.name}`,
-        language: null,
-        serviceNodeId: null,
-        // space-specific: enough for the frontend to render a direct
-        // "Open in Confluence" link.
-        spaceKey: space.key,
-        siteUrl,
-      }));
+      const spaceItems = uncoveredSpaces.map((space) => {
+        const pendingCount = pendingCountBySpaceId.get(space.id) ?? 0;
+        const flavor: "structural" | "triage_backlog" =
+          pendingCount > 0 ? "triage_backlog" : "structural";
+        return {
+          kind: "space" as const,
+          id: space.id,
+          // `name` is the human-readable space name; `fullName` follows
+          // the same convention as repo rows (more specific identifier).
+          name: space.name,
+          fullName: `${space.key} · ${space.name}`,
+          language: null,
+          serviceNodeId: null,
+          // space-specific: enough for the frontend to render a direct
+          // "Open in Confluence" link or a Review-queue deep link.
+          spaceKey: space.key,
+          siteUrl,
+          // Flavor + pendingMatchCount drive the row's verb on the
+          // frontend: structural rows get "Open in Confluence";
+          // triage_backlog rows get "Review N matches" deeplinking
+          // to /dashboard/review?status=unmapped&spaceId=:id.
+          flavor,
+          pendingMatchCount: pendingCount,
+        };
+      });
 
       return reply.send({
         services: [...repoItems, ...spaceItems],
