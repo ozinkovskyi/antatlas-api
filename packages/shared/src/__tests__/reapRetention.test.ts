@@ -3,15 +3,27 @@ import { reapRetention, type ReaperPrisma } from "../sync/reapRetention.js";
 
 function fakePrisma() {
   return {
-    repoChangeEvent: { deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
-    trailEvent: { deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
-    sourceFetchAudit: { deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
-    matchDecisionLog: { deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
+    repoChangeEvent: {
+      deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
+      count: vi.fn().mockResolvedValue(0),
+    },
+    trailEvent: {
+      deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
+      count: vi.fn().mockResolvedValue(0),
+    },
+    sourceFetchAudit: {
+      deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
+      count: vi.fn().mockResolvedValue(0),
+    },
+    matchDecisionLog: {
+      deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
+      count: vi.fn().mockResolvedValue(0),
+    },
   } as unknown as ReaperPrisma & {
-    repoChangeEvent: { deleteMany: ReturnType<typeof vi.fn> };
-    trailEvent: { deleteMany: ReturnType<typeof vi.fn> };
-    sourceFetchAudit: { deleteMany: ReturnType<typeof vi.fn> };
-    matchDecisionLog: { deleteMany: ReturnType<typeof vi.fn> };
+    repoChangeEvent: { deleteMany: ReturnType<typeof vi.fn>; count: ReturnType<typeof vi.fn> };
+    trailEvent: { deleteMany: ReturnType<typeof vi.fn>; count: ReturnType<typeof vi.fn> };
+    sourceFetchAudit: { deleteMany: ReturnType<typeof vi.fn>; count: ReturnType<typeof vi.fn> };
+    matchDecisionLog: { deleteMany: ReturnType<typeof vi.fn>; count: ReturnType<typeof vi.fn> };
   };
 }
 
@@ -123,5 +135,62 @@ describe("reapRetention — overrides", () => {
       sourceFetchAuditDeleted: 99,
       matchDecisionLogDeleted: 1,
     });
+  });
+});
+
+describe("reapRetention — P3.C.3 dry-run", () => {
+  it("dryRun=true uses count() instead of deleteMany() with the same WHERE clauses", async () => {
+    const prisma = fakePrisma();
+    prisma.repoChangeEvent.count.mockResolvedValue(7);
+    prisma.trailEvent.count.mockResolvedValue(2);
+    prisma.sourceFetchAudit.count.mockResolvedValue(11);
+
+    const result = await reapRetention(prisma, ORG, null, NOW, { dryRun: true });
+
+    expect(prisma.repoChangeEvent.deleteMany).not.toHaveBeenCalled();
+    expect(prisma.trailEvent.deleteMany).not.toHaveBeenCalled();
+    expect(prisma.sourceFetchAudit.deleteMany).not.toHaveBeenCalled();
+    expect(prisma.matchDecisionLog.deleteMany).not.toHaveBeenCalled();
+
+    // Same WHERE shape — operators rely on this so the dry-run accurately
+    // simulates the real sweep's reach.
+    const repoCall = prisma.repoChangeEvent.count.mock.calls[0]![0];
+    expect(repoCall.where.orgId).toBe(ORG);
+    expect(repoCall.where.authoredAt.lt).toEqual(new Date("2025-05-02T00:00:00Z"));
+
+    expect(result).toEqual({
+      repoChangeEventDeleted: 7,
+      trailEventDeleted: 2,
+      sourceFetchAuditDeleted: 11,
+      matchDecisionLogDeleted: 0,
+    });
+  });
+
+  it("dryRun=true with finite MatchDecisionLog TTL: counts the log table too", async () => {
+    const prisma = fakePrisma();
+    prisma.matchDecisionLog.count.mockResolvedValue(4);
+
+    const result = await reapRetention(
+      prisma,
+      ORG,
+      { retainMatchDecisionLogDays: 365 },
+      NOW,
+      { dryRun: true },
+    );
+
+    expect(prisma.matchDecisionLog.count).toHaveBeenCalledTimes(1);
+    expect(prisma.matchDecisionLog.deleteMany).not.toHaveBeenCalled();
+    expect(result.matchDecisionLogDeleted).toBe(4);
+  });
+
+  it("dryRun defaults to false (omitted options behave as a real sweep)", async () => {
+    const prisma = fakePrisma();
+    prisma.repoChangeEvent.deleteMany.mockResolvedValue({ count: 5 });
+
+    const result = await reapRetention(prisma, ORG, null, NOW);
+
+    expect(prisma.repoChangeEvent.deleteMany).toHaveBeenCalledTimes(1);
+    expect(prisma.repoChangeEvent.count).not.toHaveBeenCalled();
+    expect(result.repoChangeEventDeleted).toBe(5);
   });
 });

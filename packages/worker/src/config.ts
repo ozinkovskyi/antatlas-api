@@ -16,6 +16,18 @@ const envSchema = z.object({
 
   ANTHROPIC_API_KEY: z.string(),
   ENCRYPTION_KEY: z.string().length(64),
+
+  // P3.C.3 — production-rollout safety net for the retention reaper.
+  // When RETENTION_DRY_RUN=true, the nightly sweep replaces every
+  // deleteMany with count() — same WHERE clauses, no destructive write.
+  // OPS_SLACK_WEBHOOK_URL (optional) receives a per-org summary while
+  // dry-run is active so operators can verify the would-be counts before
+  // flipping the flag off and enabling real deletes.
+  RETENTION_DRY_RUN: z
+    .union([z.literal("true"), z.literal("false"), z.literal("")])
+    .transform((v) => v === "true")
+    .default("false"),
+  OPS_SLACK_WEBHOOK_URL: z.string().url().optional(),
 });
 
 const result = envSchema.safeParse(process.env);

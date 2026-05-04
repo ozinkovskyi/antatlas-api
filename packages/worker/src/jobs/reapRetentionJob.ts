@@ -6,6 +6,8 @@ import {
   reapStuckSyncs,
   reapStuckSyncJobs,
 } from "@antatlas/shared";
+import { config } from "../config.js";
+import { sendRetentionSweepSummary } from "../integrations/slack.client.js";
 
 const prisma = new PrismaClient();
 const logger = pino({ name: "reapRetention" });
@@ -54,6 +56,12 @@ export async function processReapRetention(_job: Job): Promise<{
 
   const orgs = await prisma.organization.findMany({ select: { id: true } });
   const totals = { repoChangeEvent: 0, trailEvent: 0, sourceFetchAudit: 0, matchDecisionLog: 0 };
+  const dryRun = config.RETENTION_DRY_RUN;
+  if (dryRun) {
+    logger.warn(
+      "Retention reaper DRY-RUN active — count() instead of deleteMany; no rows will be deleted",
+    );
+  }
 
   for (const org of orgs) {
     const settings = await prisma.organizationSettings.findUnique({ where: { orgId: org.id } });
@@ -62,7 +70,7 @@ export async function processReapRetention(_job: Job): Promise<{
     // The Settings → Data retention panel reads the most recent row.
     const startedAt = new Date();
     try {
-      const r = await reapRetention(prisma, org.id, settings);
+      const r = await reapRetention(prisma, org.id, settings, undefined, { dryRun });
       totals.repoChangeEvent += r.repoChangeEventDeleted;
       totals.trailEvent += r.trailEventDeleted;
       totals.sourceFetchAudit += r.sourceFetchAuditDeleted;
@@ -74,54 +82,100 @@ export async function processReapRetention(_job: Job): Promise<{
           r.matchDecisionLogDeleted >
         0
       ) {
-        logger.info({ orgId: org.id, ...r }, "Retention sweep deleted rows");
+        logger.info(
+          { orgId: org.id, dryRun, ...r },
+          dryRun ? "Retention dry-run found candidate rows" : "Retention sweep deleted rows",
+        );
       }
       const finishedAt = new Date();
-      await prisma.retentionSweepRun
-        .create({
-          data: {
+      const durationMs = finishedAt.getTime() - startedAt.getTime();
+      // Skip RetentionSweepRun persistence in dry-run mode — those rows
+      // would be indistinguishable from real sweeps in the audit panel
+      // without a schema change. Slack + worker logs are the dry-run
+      // record; real sweeps still persist to the DB as before.
+      if (!dryRun) {
+        await prisma.retentionSweepRun
+          .create({
+            data: {
+              orgId: org.id,
+              startedAt,
+              finishedAt,
+              durationMs,
+              repoChangeEventDeleted: r.repoChangeEventDeleted,
+              trailEventDeleted: r.trailEventDeleted,
+              sourceFetchAuditDeleted: r.sourceFetchAuditDeleted,
+              matchDecisionLogDeleted: r.matchDecisionLogDeleted,
+            },
+          })
+          .catch((persistErr) => {
+            // Persistence failure must not impact the actual sweep result —
+            // the rows are already deleted. Log and continue.
+            logger.warn(
+              { err: persistErr instanceof Error ? persistErr.message : String(persistErr), orgId: org.id },
+              "Failed to persist RetentionSweepRun row — sweep itself succeeded",
+            );
+          });
+      }
+      // P3.C.3 — post a per-org summary to the ops Slack webhook when
+      // configured. Wrapped in try/catch so a Slack outage can't block
+      // the sweep loop. Only fires when at least one count is non-zero
+      // OR we're in dry-run mode (empty real sweeps are routine and
+      // would spam the channel).
+      if (
+        config.OPS_SLACK_WEBHOOK_URL &&
+        (dryRun ||
+          r.repoChangeEventDeleted +
+            r.trailEventDeleted +
+            r.sourceFetchAuditDeleted +
+            r.matchDecisionLogDeleted >
+            0)
+      ) {
+        try {
+          await sendRetentionSweepSummary(config.OPS_SLACK_WEBHOOK_URL, {
             orgId: org.id,
-            startedAt,
-            finishedAt,
-            durationMs: finishedAt.getTime() - startedAt.getTime(),
-            repoChangeEventDeleted: r.repoChangeEventDeleted,
-            trailEventDeleted: r.trailEventDeleted,
-            sourceFetchAuditDeleted: r.sourceFetchAuditDeleted,
-            matchDecisionLogDeleted: r.matchDecisionLogDeleted,
-          },
-        })
-        .catch((persistErr) => {
-          // Persistence failure must not impact the actual sweep result —
-          // the rows are already deleted. Log and continue.
+            dryRun,
+            durationMs,
+            counts: {
+              repoChangeEvent: r.repoChangeEventDeleted,
+              trailEvent: r.trailEventDeleted,
+              sourceFetchAudit: r.sourceFetchAuditDeleted,
+              matchDecisionLog: r.matchDecisionLogDeleted,
+            },
+          });
+        } catch (slackErr) {
           logger.warn(
-            { err: persistErr instanceof Error ? persistErr.message : String(persistErr), orgId: org.id },
-            "Failed to persist RetentionSweepRun row — sweep itself succeeded",
+            { err: slackErr instanceof Error ? slackErr.message : String(slackErr), orgId: org.id },
+            "Failed to post retention sweep summary to ops Slack — sweep itself succeeded",
           );
-        });
+        }
+      }
     } catch (err) {
       // Per-org failure must NOT block other orgs — log and continue.
       const message = err instanceof Error ? err.message : String(err);
-      logger.error({ err: message, orgId: org.id }, "Retention sweep failed for org");
-      await prisma.retentionSweepRun
-        .create({
-          data: {
-            orgId: org.id,
-            startedAt,
-            finishedAt: new Date(),
-            durationMs: Date.now() - startedAt.getTime(),
-            errorMessage: message.slice(0, 1000),
-          },
-        })
-        .catch(() => {
-          // Don't compound failures — the operator already saw the error
-          // log line; persistence falling over here would just spam.
-        });
+      logger.error({ err: message, orgId: org.id, dryRun }, "Retention sweep failed for org");
+      // Mirror the success path: dry-run leaves no persistence trail.
+      if (!dryRun) {
+        await prisma.retentionSweepRun
+          .create({
+            data: {
+              orgId: org.id,
+              startedAt,
+              finishedAt: new Date(),
+              durationMs: Date.now() - startedAt.getTime(),
+              errorMessage: message.slice(0, 1000),
+            },
+          })
+          .catch(() => {
+            // Don't compound failures — the operator already saw the error
+            // log line; persistence falling over here would just spam.
+          });
+      }
     }
   }
 
   logger.info(
-    { orgsSwept: orgs.length, totals, stuckSyncsReaped, stuckSyncJobsReaped },
-    "Retention sweep complete",
+    { orgsSwept: orgs.length, totals, stuckSyncsReaped, stuckSyncJobsReaped, dryRun },
+    dryRun ? "Retention dry-run complete" : "Retention sweep complete",
   );
   return {
     orgsSwept: orgs.length,
