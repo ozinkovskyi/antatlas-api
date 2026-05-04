@@ -53,6 +53,11 @@ const listQuerySchema = z.object({
   // Trim + cap length so a runaway URL can't blow out a Postgres ILIKE.
   // Whitespace-only is treated as no filter (handled in the route via truthiness).
   q: z.string().trim().max(200).optional(),
+  // P3 — Coverage-gaps deeplink. When set, narrows the queue to matches
+  // whose ConfluencePage lives in this space. The Coverage gaps page's
+  // "triage backlog" rows use this so a click lands on exactly the
+  // unmapped pages of one space — no scroll, no scan-by-title.
+  spaceId: z.string().uuid().optional(),
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(50),
 });
@@ -126,12 +131,28 @@ export async function matchesRoutes(fastify: FastifyInstance) {
                 ? { orgId: request.org.id, status: { in: ["rejected", "deferred"] } }
                 : { orgId: request.org.id, status };
 
+        // spaceId narrows to matches whose ConfluencePage lives in the
+        // given space — driven by the Coverage gaps "Review N matches"
+        // deeplink. The DocCodeMatch → DocSource → ConfluencePage →
+        // ConfluenceSpace chain is JOIN-able through Prisma's nested
+        // `is` clause. Composes cleanly with status + q filters.
+        const spaceWhere: Prisma.DocCodeMatchWhereInput = query.spaceId
+          ? {
+              docSource: {
+                is: {
+                  confluencePage: { is: { spaceId: query.spaceId } },
+                },
+              },
+            }
+          : {};
+
         // q is OR-ed across the same columns we render in the table so reviewers
         // can search by what they see (doc title, target name). Case-insensitive
         // ILIKE in Postgres.
         const where: Prisma.DocCodeMatchWhereInput = query.q
           ? {
               ...statusWhere,
+              ...spaceWhere,
               OR: [
                 { docSource: { title: { contains: query.q, mode: "insensitive" } } },
                 { repo: { name: { contains: query.q, mode: "insensitive" } } },
@@ -140,7 +161,7 @@ export async function matchesRoutes(fastify: FastifyInstance) {
                 { service: { name: { contains: query.q, mode: "insensitive" } } },
               ],
             }
-          : statusWhere;
+          : { ...statusWhere, ...spaceWhere };
         const [total, matches] = await Promise.all([
           prisma.docCodeMatch.count({ where }),
           prisma.docCodeMatch.findMany({

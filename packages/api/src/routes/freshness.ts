@@ -206,6 +206,20 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
 
     // GET /api/v1/freshness/undocumented — repos/services with no Confluence doc linked
     app.get("/api/v1/freshness/undocumented", async (request, reply) => {
+      // Item 2 — Coverage-gap dismissals exclude rows the reviewer has
+      // explicitly silenced. Fetch once at the top so every kind's
+      // listing can intersect against it without a second round-trip.
+      const dismissals = await prisma.coverageGapDismissal.findMany({
+        where: { orgId: request.org.id },
+        select: { kind: true, subjectId: true },
+      });
+      const dismissedRepoIds = new Set(
+        dismissals.filter((d) => d.kind === "repo").map((d) => d.subjectId),
+      );
+      const dismissedSpaceIds = new Set(
+        dismissals.filter((d) => d.kind === "space").map((d) => d.subjectId),
+      );
+
       // Fetch service nodes first — needed for both exclusion and response mapping
       const allServiceNodes = await prisma.serviceNode.findMany({
         where: { orgId: request.org.id },
@@ -236,7 +250,12 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         .filter((n) => n.repoId && activeServiceNodeIds.has(n.id))
         .map((n) => n.repoId as string);
 
-      const excludedRepoIds = [...new Set([...documentedRepoIds, ...generatingRepoIds, ...serviceNodeRepoIds])];
+      const excludedRepoIds = [...new Set([
+        ...documentedRepoIds,
+        ...generatingRepoIds,
+        ...serviceNodeRepoIds,
+        ...dismissedRepoIds,    // item 2 — explicitly silenced gaps
+      ])];
 
       // Find repos with no DocCodeRef and no active/created generation
       const undocumentedRepos = await prisma.repository.findMany({
@@ -256,24 +275,240 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         }).filter(([k]) => k != null) as [string, string][]
       );
 
+      // P3 — Coverage gaps: `space` kind, with flavor sub-typing.
+      //
+      // Two structurally distinct flavors of "uncovered space":
+      //   • `structural` — no DocCodeMatch rows at all on any page in
+      //     the space (or all matches are terminal: rejected/deferred).
+      //     The engine never had an anchor to triage. Operator's job:
+      //     dismiss as out-of-scope or generate/link manually.
+      //   • `triage_backlog` — at least one page has DocCodeMatch with
+      //     status='unmapped' or 'needs_review'. The engine attempted
+      //     anchors and the reviewer hasn't ratified yet — the actual
+      //     work lives on the Review queue. The space surface is a
+      //     macro rollup; clicking through deep-links to the queue
+      //     filtered to just this space.
+      //
+      // A space with ≥1 trusted match (auto_linked/confirmed) is
+      // "covered" and doesn't surface at all — same as before.
+      //
+      // The two flavors fix the cognitive collision a reviewer would
+      // otherwise hit: same root problem (no trusted link) appearing
+      // on Coverage gaps AND Review queue with no relationship shown.
+      // Now the rollup row tells you what flavor of attention is
+      // needed, with cross-link metadata when triage applies.
+      const allSpaces = await prisma.confluenceSpace.findMany({
+        where: { orgId: request.org.id },
+        select: { id: true, confluenceSpaceId: true, key: true, name: true },
+      });
+
+      let coveredSpaceIds: Set<string> = new Set();
+      // Map from spaceId → count of pending (unmapped/needs_review)
+      // matches in the space. Triage-backlog spaces' UI shows this
+      // count as a "N to review" badge that must equal the row count
+      // the user sees after the deeplink lands on the Review queue —
+      // i.e., we count DocCodeMatch rows, not pages. Counting pages
+      // (1 page × 3 matches → count=1) would surface a "Review 1"
+      // badge that takes the user to a 3-row queue.
+      const pendingCountBySpaceId = new Map<string, number>();
+      if (allSpaces.length > 0) {
+        const [coveredPages, pendingMatches] = await Promise.all([
+          prisma.confluencePage.findMany({
+            where: {
+              space: { orgId: request.org.id },
+              docSource: {
+                matches: {
+                  some: {
+                    orgId: request.org.id,
+                    status: { in: [...FRESHNESS_ELIGIBLE_STATUSES] },
+                  },
+                },
+              },
+            },
+            select: { spaceId: true },
+            distinct: ["spaceId"],
+          }),
+          // Pending = engine attempted, reviewer hasn't ratified.
+          // Excludes terminal statuses (rejected/deferred) — those
+          // mean the reviewer actively decided not to link.
+          //
+          // Querying DocCodeMatch directly (vs. ConfluencePage with a
+          // `some` filter) so the row count matches what the deeplink
+          // returns — see comment above on count semantics.
+          prisma.docCodeMatch.findMany({
+            where: {
+              orgId: request.org.id,
+              status: { in: ["unmapped", "needs_review"] },
+              docSource: {
+                confluencePage: {
+                  space: { orgId: request.org.id },
+                },
+              },
+            },
+            select: {
+              docSource: {
+                select: {
+                  confluencePage: { select: { spaceId: true } },
+                },
+              },
+            },
+          }),
+        ]);
+        coveredSpaceIds = new Set(coveredPages.map((p) => p.spaceId));
+        for (const m of pendingMatches) {
+          const sid = m.docSource?.confluencePage?.spaceId;
+          if (sid) {
+            pendingCountBySpaceId.set(
+              sid,
+              (pendingCountBySpaceId.get(sid) ?? 0) + 1,
+            );
+          }
+        }
+      }
+      // A space surfaces as a coverage gap whenever it has pending
+      // triage work, regardless of whether some unrelated page in the
+      // same space happens to have a trusted match. The earlier rule
+      // ("≥1 trusted match → covered → hidden") wrongly hid spaces
+      // where a single auto-generated technical doc anchored to one
+      // repo while 4 other pages still needed triage. The right rule:
+      //   • surface if pending > 0 (regardless of trusted) — the
+      //     reviewer has work to do here.
+      //   • surface if pending = 0 and trusted = 0 — truly empty
+      //     space, structural gap.
+      //   • hide only when pending = 0 and trusted ≥ 1 — fully
+      //     covered, no triage left.
+      // Dismissed spaces are always hidden (explicit user intent).
+      const gapSpaces = allSpaces.filter((s) => {
+        if (dismissedSpaceIds.has(s.id)) return false;
+        const pending = pendingCountBySpaceId.get(s.id) ?? 0;
+        if (pending > 0) return true;
+        return !coveredSpaceIds.has(s.id);
+      });
+
+      // Surface site URL on space rows so the frontend can render a
+      // direct "Open in Confluence" link without a second round-trip.
+      const confluenceConn = await prisma.confluenceConnection.findUnique({
+        where: { orgId: request.org.id },
+        select: { siteUrl: true },
+      });
+      const siteUrl = confluenceConn?.siteUrl ?? null;
+
+      const repoItems = undocumentedRepos.map((repo) => ({
+        // P3 — coverage gap discriminator. See coverage-gaps roadmap
+        // (`docs/backlog/coverage-gaps-pilot.md`).
+        kind: "repo" as const,
+        id: repo.id,
+        name: repo.name,
+        fullName: repo.fullName,
+        language: repo.language,
+        serviceNodeId:
+          repoIdToServiceNode.get(repo.id) ??
+          fullNameToServiceNode.get(repo.fullName) ??
+          null,
+      }));
+
+      const spaceItems = gapSpaces.map((space) => {
+        const pendingCount = pendingCountBySpaceId.get(space.id) ?? 0;
+        const flavor: "structural" | "triage_backlog" =
+          pendingCount > 0 ? "triage_backlog" : "structural";
+        return {
+          kind: "space" as const,
+          id: space.id,
+          // `name` is the human-readable space name; `fullName` follows
+          // the same convention as repo rows (more specific identifier).
+          name: space.name,
+          fullName: `${space.key} · ${space.name}`,
+          language: null,
+          serviceNodeId: null,
+          // space-specific: enough for the frontend to render a direct
+          // "Open in Confluence" link or a Review-queue deep link.
+          spaceKey: space.key,
+          siteUrl,
+          // Flavor + pendingMatchCount drive the row's verb on the
+          // frontend: structural rows get "Open in Confluence";
+          // triage_backlog rows get "Review N matches" deeplinking
+          // to /dashboard/review?status=unmapped&spaceId=:id.
+          flavor,
+          pendingMatchCount: pendingCount,
+        };
+      });
+
       return reply.send({
-        services: undocumentedRepos.map((repo) => ({
-          // P3 — coverage gap discriminator. Today every row is a `repo`;
-          // future kinds (`spec`, `space`, `service_node`) plug into the
-          // same shape. Frontend reads this to decide row CTAs once the
-          // page hosts more than one kind. See coverage-gaps roadmap.
-          kind: "repo" as const,
-          id: repo.id,
-          name: repo.name,
-          fullName: repo.fullName,
-          language: repo.language,
-          serviceNodeId:
-            repoIdToServiceNode.get(repo.id) ??
-            fullNameToServiceNode.get(repo.fullName) ??
-            null,
-        })),
+        services: [...repoItems, ...spaceItems],
       });
     });
+
+    // ─── Coverage-gap dismissals (item 2) ──────────────────────────
+    //
+    // POST: dismiss a coverage gap so it stops surfacing on the
+    // listing. The body's kind discriminator must match the API's
+    // CoverageGapKind enum. Idempotent: re-dismissing the same
+    // (kind, subjectId) is a no-op upsert.
+    //
+    // DELETE: undismiss a previously-dismissed gap so it surfaces
+    // again. Returns 200 even if no row existed (idempotent).
+    //
+    // No subject-existence validation here — a dismissal that points
+    // at a repo/space that was later deleted is harmless. The listing
+    // query never finds a match for an orphan dismissal so it costs
+    // nothing.
+
+    const dismissBodySchema = z.object({
+      kind: z.enum(["repo", "spec", "space", "service_node"]),
+      subjectId: z.string().min(1),
+      reason: z.string().max(500).optional(),
+    });
+
+    app.post<{ Body: z.infer<typeof dismissBodySchema> }>(
+      "/api/v1/freshness/coverage-gaps/dismiss",
+      async (request, reply) => {
+        const body = dismissBodySchema.parse(request.body);
+        const userId = (request as { userId?: string }).userId;
+        if (!userId) {
+          return reply.code(401).send({ error: "Unauthorized" });
+        }
+        await prisma.coverageGapDismissal.upsert({
+          where: {
+            orgId_kind_subjectId: {
+              orgId: request.org.id,
+              kind: body.kind,
+              subjectId: body.subjectId,
+            },
+          },
+          create: {
+            orgId: request.org.id,
+            kind: body.kind,
+            subjectId: body.subjectId,
+            reason: body.reason ?? null,
+            dismissedByClerkUserId: userId,
+          },
+          update: {
+            // Re-dismiss updates the actor + timestamp so the audit
+            // trail reflects the latest decision-maker, but doesn't
+            // overwrite the original reason unless a new one is given.
+            dismissedByClerkUserId: userId,
+            dismissedAt: new Date(),
+            ...(body.reason !== undefined ? { reason: body.reason } : {}),
+          },
+        });
+        return reply.code(202).send({ status: "dismissed" });
+      },
+    );
+
+    app.delete<{ Params: { kind: string; subjectId: string } }>(
+      "/api/v1/freshness/coverage-gaps/dismiss/:kind/:subjectId",
+      async (request, reply) => {
+        const { kind, subjectId } = request.params;
+        const parsed = dismissBodySchema.shape.kind.safeParse(kind);
+        if (!parsed.success) {
+          return reply.code(400).send({ error: "Invalid kind" });
+        }
+        await prisma.coverageGapDismissal.deleteMany({
+          where: { orgId: request.org.id, kind: parsed.data, subjectId },
+        });
+        return reply.code(200).send({ status: "undismissed" });
+      },
+    );
 
     // POST /api/v1/freshness/refresh — re-ingest Confluence and recompute freshness
     app.post("/api/v1/freshness/refresh", async (request, reply) => {
