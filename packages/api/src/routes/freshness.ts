@@ -258,6 +258,11 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
 
       return reply.send({
         services: undocumentedRepos.map((repo) => ({
+          // P3 — coverage gap discriminator. Today every row is a `repo`;
+          // future kinds (`spec`, `space`, `service_node`) plug into the
+          // same shape. Frontend reads this to decide row CTAs once the
+          // page hosts more than one kind. See coverage-gaps roadmap.
+          kind: "repo" as const,
           id: repo.id,
           name: repo.name,
           fullName: repo.fullName,

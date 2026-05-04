@@ -706,4 +706,24 @@ describe("GET /api/v1/freshness/undocumented", () => {
     expect(body.services[0].serviceNodeId).toBe("node-by-meta");
     await app.close();
   });
+
+  // P3 — coverage gap discriminator. Phase 1 only emits `repo`. Future
+  // phases add `spec`, `space`, `service_node`. Pinning the field shape
+  // now means subsequent phases extend the response without surprising
+  // existing consumers, and a regression that drops the field surfaces
+  // here instead of as a silently broken UI badge.
+  it("every row carries kind: 'repo' (Phase 1 of the coverage-gaps unification)", async () => {
+    mockPrisma.repository.findMany.mockResolvedValue([
+      { id: "r1", name: "a", fullName: "acme/a", language: "Go" },
+      { id: "r2", name: "b", fullName: "acme/b", language: "TypeScript" },
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/freshness/undocumented" });
+    const body = JSON.parse(res.body);
+    expect(body.services).toHaveLength(2);
+    for (const s of body.services) {
+      expect(s.kind).toBe("repo");
+    }
+  });
 });
