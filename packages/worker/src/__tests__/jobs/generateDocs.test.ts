@@ -158,6 +158,12 @@ describe("generateDocs — M3/N6 routes system_generated signal through persistM
       matchId: "match-99",
       decisionLogId: "log-99",
     });
+    // The noLLMMode test below overrides organizationSettings.findUnique to
+    // return { noLLMMode: true } and vi.clearAllMocks doesn't reset
+    // mockResolvedValue — so without this reset, every test that runs
+    // after noLLMMode silently inherits "LLM disabled" state and bails
+    // before writing anything. Explicit reset keeps tests independent.
+    (prisma.organizationSettings.findUnique as ReturnType<typeof vi.fn>).mockReset().mockResolvedValue(null);
   });
 
   afterEach(() => {
@@ -317,5 +323,174 @@ describe("generateDocs — M3/N6 routes system_generated signal through persistM
         create: expect.objectContaining({ status: "failed" }),
       }),
     );
+  });
+
+  // ─── dry-run void shape (the bug fixed in 5ae8f08) ──────────────────
+  //
+  // The void bug: dashboard click → API forwarded undefined dryRun → worker
+  // defaulted to dry-run → flipped DocGeneration.status='created' WHILE
+  // writing nothing else. UndocumentedPage hides on 'created' → row gone,
+  // doc absent everywhere. Tests below pin every silent half of that
+  // behaviour so a regression to the same shape is caught at this layer
+  // even if the API default is reverted.
+
+  it("dry-run: DocGeneration is still flipped to 'created' (the load-bearing fact that hid the row)", async () => {
+    await runGenerateDocs(
+      makeJob({
+        orgId: "org-1",
+        spaceId: "space-1",
+        parentPageId: null,
+        serviceNodeIds: ["svc-1"],
+        dryRun: true,
+      }),
+    );
+    // The "completion" update IS still issued in dry-run — that's why the
+    // Undocumented page hides the row. Pinning this so a test for "dry-run
+    // does nothing" doesn't accidentally claim the wrong thing.
+    const updateCalls = (prisma.docGeneration.update as ReturnType<typeof vi.fn>).mock.calls;
+    const completionCall = updateCalls.find((c) => c[0]?.data?.status === "created");
+    expect(completionCall).toBeDefined();
+    expect(completionCall![0].data.progress).toBe(100);
+  });
+
+  it("dry-run: confluencePageId is NOT set on the DocGeneration update (the orphan signature)", async () => {
+    await runGenerateDocs(
+      makeJob({
+        orgId: "org-1",
+        spaceId: "space-1",
+        parentPageId: null,
+        serviceNodeIds: ["svc-1"],
+        dryRun: true,
+      }),
+    );
+    const updateCalls = (prisma.docGeneration.update as ReturnType<typeof vi.fn>).mock.calls;
+    const completionCall = updateCalls.find((c) => c[0]?.data?.status === "created");
+    expect(completionCall).toBeDefined();
+    // The DB-level signature of a dry-run-tainted row: status=created with
+    // a NULL confluencePageId. A SELECT for these is the cleanup query.
+    expect(completionCall![0].data.confluencePageId).toBeUndefined();
+  });
+
+  it("dry-run: NONE of the artifact writes happen (ConfluencePage / DocSource / DocCodeRef / FreshnessScore)", async () => {
+    await runGenerateDocs(
+      makeJob({
+        orgId: "org-1",
+        spaceId: "space-1",
+        parentPageId: null,
+        serviceNodeIds: ["svc-1"],
+        dryRun: true,
+      }),
+    );
+    expect(prisma.confluencePage.upsert).not.toHaveBeenCalled();
+    expect(prisma.confluencePage.update).not.toHaveBeenCalled();
+    expect(prisma.docSource.upsert).not.toHaveBeenCalled();
+    expect(prisma.docCodeRef.upsert).not.toHaveBeenCalled();
+    expect(prisma.freshnessScore.create).not.toHaveBeenCalled();
+  });
+
+  it("publish path writes the full 6-step chain that makes the doc surface on Freshness", async () => {
+    await runGenerateDocs(
+      makeJob({
+        orgId: "org-1",
+        spaceId: "space-1",
+        parentPageId: null,
+        serviceNodeIds: ["svc-1"],
+        dryRun: false,
+      }),
+    );
+
+    // 1. Confluence-side draft
+    expect(createPage).toHaveBeenCalledTimes(1);
+    // 2. ConfluencePage row (with confluencePageId from createPage)
+    expect(prisma.confluencePage.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { spaceId_confluencePageId: { spaceId: "space-1", confluencePageId: "cf-page-99" } },
+        create: expect.objectContaining({ status: "draft", confluencePageId: "cf-page-99" }),
+      }),
+    );
+    // 3. DocSource backfill
+    expect(prisma.docSource.upsert).toHaveBeenCalledTimes(1);
+    // 4. ConfluencePage.docSourceId link-up
+    expect(prisma.confluencePage.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: { docSourceId: "ds-99" } }),
+    );
+    // 5. Legacy DocCodeRef carries the isAiGenerated flag
+    expect(prisma.docCodeRef.upsert).toHaveBeenCalledTimes(1);
+    // 6. Engine match (dual-writer with ref above)
+    expect(persistMatchDecision).toHaveBeenCalledTimes(1);
+    // 7. FreshnessScore so the doc surfaces with score='fresh' immediately
+    expect(prisma.freshnessScore.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ pageId: "page-99", score: "fresh", staleDays: 0 }),
+      }),
+    );
+    // 8. Final DocGeneration update carries confluencePageId — the fingerprint
+    //    of a real publish (vs the dry-run signature with confluencePageId=null).
+    const updateCalls = (prisma.docGeneration.update as ReturnType<typeof vi.fn>).mock.calls;
+    const completion = updateCalls.find((c) => c[0]?.data?.status === "created");
+    expect(completion).toBeDefined();
+    expect(completion![0].data.confluencePageId).toBe("cf-page-99");
+  });
+
+  // ─── recently-created skip trap ─────────────────────────────────────
+  //
+  // Worker line 209: if the existing DocGeneration is status='created' AND
+  // updatedAt within 7 days, the worker skips. That's correct caching for a
+  // real publish, but combined with a previous dry-run-tainted row it traps
+  // the user — they click again, the worker says "skipping — recently
+  // generated", nothing happens. The cleanup story for the void bug is to
+  // delete those rows; this test pins the skip so anyone debugging the
+  // trap sees the contract.
+
+  it("recently-generated skip: a previous status='created' within 7 days short-circuits a fresh attempt", async () => {
+    (prisma.docGeneration.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      orgId: "org-1",
+      title: "payments — Technical Documentation",
+      status: "created",
+      updatedAt: new Date(),
+      confluencePageId: null, // dry-run-tainted shape
+    });
+
+    await runGenerateDocs(
+      makeJob({
+        orgId: "org-1",
+        spaceId: "space-1",
+        parentPageId: null,
+        serviceNodeIds: ["svc-1"],
+        dryRun: false,
+      }),
+    );
+
+    // Worker bails before LLM / Confluence / engine work — the user's
+    // re-attempt does nothing until the orphan row is cleared.
+    expect(callClaudeExtended).not.toHaveBeenCalled();
+    expect(createPage).not.toHaveBeenCalled();
+    expect(persistMatchDecision).not.toHaveBeenCalled();
+    expect(prisma.confluencePage.upsert).not.toHaveBeenCalled();
+  });
+
+  it("8-day-old previous 'created' row does NOT trigger the skip (cache window respects freshness)", async () => {
+    const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    (prisma.docGeneration.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      orgId: "org-1",
+      title: "payments — Technical Documentation",
+      status: "created",
+      updatedAt: eightDaysAgo,
+      confluencePageId: "cf-old-1",
+    });
+
+    await runGenerateDocs(
+      makeJob({
+        orgId: "org-1",
+        spaceId: "space-1",
+        parentPageId: null,
+        serviceNodeIds: ["svc-1"],
+        dryRun: false,
+      }),
+    );
+
+    // Past the 7-day window → fresh publish runs.
+    expect(createPage).toHaveBeenCalledTimes(1);
+    expect(persistMatchDecision).toHaveBeenCalledTimes(1);
   });
 });
