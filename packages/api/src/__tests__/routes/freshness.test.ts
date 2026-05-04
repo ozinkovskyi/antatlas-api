@@ -930,22 +930,42 @@ describe("GET /api/v1/freshness/undocumented", () => {
     expect(spaceRows[0].id).toBe("spc-orphan");
   });
 
-  it("covered space with both trusted AND pending matches is still excluded (covered wins over flavor)", async () => {
-    // Precedence guard: a space with at least one trusted match is
-    // "covered" and never surfaces — even if it also has unmapped
-    // matches that would otherwise mark it as triage_backlog. The
-    // pending work is visible in the Review queue regardless; the
-    // coverage-gaps page is for spaces with NO anchor at all.
+  it("space with both trusted AND pending matches surfaces as triage_backlog (pending wins, not 'covered')", async () => {
+    // The right product rule: a space has triage work as long as it
+    // has ≥1 pending match — the presence of an unrelated trusted
+    // match (e.g. one auto-generated tech doc anchored to one repo)
+    // doesn't mean the space is "covered." Earlier behaviour hid
+    // these spaces and made every other page's unmapped work
+    // invisible from the Coverage gaps surface; that was wrong.
     mockPrisma.confluenceSpace.findMany.mockResolvedValue([
       { id: "spc-mixed", confluenceSpaceId: "cf-m", key: "MIX", name: "Mixed" },
     ]);
-    // Covered query yields the space (≥1 trusted match somewhere).
     mockPrisma.confluencePage.findMany.mockResolvedValueOnce([{ spaceId: "spc-mixed" }]);
-    // Pending query also yields the space (unmapped matches exist
-    // too) — the precedence rule must drop the row regardless.
     mockPrisma.docCodeMatch.findMany.mockResolvedValueOnce([
       { docSource: { confluencePage: { spaceId: "spc-mixed" } } },
+      { docSource: { confluencePage: { spaceId: "spc-mixed" } } },
     ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/freshness/undocumented" });
+    const body = JSON.parse(res.body);
+    const spaceRows = body.services.filter((s: { kind: string }) => s.kind === "space");
+    expect(spaceRows).toHaveLength(1);
+    expect(spaceRows[0].id).toBe("spc-mixed");
+    expect(spaceRows[0].flavor).toBe("triage_backlog");
+    expect(spaceRows[0].pendingMatchCount).toBe(2);
+  });
+
+  it("space with trusted matches and zero pending is hidden (fully covered, no triage left)", async () => {
+    // The genuine "covered" case: every page in the space has a
+    // trusted match, no unmapped/needs_review work remains. Hiding
+    // the row is right — the Coverage gaps surface is for spaces
+    // that need attention, not for celebrating the done ones.
+    mockPrisma.confluenceSpace.findMany.mockResolvedValue([
+      { id: "spc-done", confluenceSpaceId: "cf-d", key: "DONE", name: "Fully covered" },
+    ]);
+    mockPrisma.confluencePage.findMany.mockResolvedValueOnce([{ spaceId: "spc-done" }]); // covered
+    mockPrisma.docCodeMatch.findMany.mockResolvedValueOnce([]); // pending: none
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({ method: "GET", url: "/api/v1/freshness/undocumented" });

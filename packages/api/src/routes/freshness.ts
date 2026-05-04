@@ -365,9 +365,25 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
           }
         }
       }
-      const uncoveredSpaces = allSpaces.filter(
-        (s) => !coveredSpaceIds.has(s.id) && !dismissedSpaceIds.has(s.id),
-      );
+      // A space surfaces as a coverage gap whenever it has pending
+      // triage work, regardless of whether some unrelated page in the
+      // same space happens to have a trusted match. The earlier rule
+      // ("≥1 trusted match → covered → hidden") wrongly hid spaces
+      // where a single auto-generated technical doc anchored to one
+      // repo while 4 other pages still needed triage. The right rule:
+      //   • surface if pending > 0 (regardless of trusted) — the
+      //     reviewer has work to do here.
+      //   • surface if pending = 0 and trusted = 0 — truly empty
+      //     space, structural gap.
+      //   • hide only when pending = 0 and trusted ≥ 1 — fully
+      //     covered, no triage left.
+      // Dismissed spaces are always hidden (explicit user intent).
+      const gapSpaces = allSpaces.filter((s) => {
+        if (dismissedSpaceIds.has(s.id)) return false;
+        const pending = pendingCountBySpaceId.get(s.id) ?? 0;
+        if (pending > 0) return true;
+        return !coveredSpaceIds.has(s.id);
+      });
 
       // Surface site URL on space rows so the frontend can render a
       // direct "Open in Confluence" link without a second round-trip.
@@ -391,7 +407,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
           null,
       }));
 
-      const spaceItems = uncoveredSpaces.map((space) => {
+      const spaceItems = gapSpaces.map((space) => {
         const pendingCount = pendingCountBySpaceId.get(space.id) ?? 0;
         const flavor: "structural" | "triage_backlog" =
           pendingCount > 0 ? "triage_backlog" : "structural";
