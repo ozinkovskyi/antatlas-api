@@ -315,6 +315,40 @@ describe("ingestRepos — B5.10 prunes File rows removed from the GitHub tree", 
     expect(upsertedFullName).toBe("acme/new-target");
     // No DB lookup needed for this filter — repo doesn't exist in DB yet.
     expect(prisma.repository.findMany).not.toHaveBeenCalled();
+    // Regression guard (May 2026 data-loss bug): the "no longer
+    // accessible" cleanup must NOT fire when scoped to githubRepoIds.
+    // The bug pre-fix: filtered `repos` to just [200], then
+    // deleteMany'd every other repo in the org — full data wipe.
+    expect(prisma.repository.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("scopedToGithubRepoIds regression: existing repos NOT in the new-ids list survive the sync (data-loss fix, May 2026)", async () => {
+    // Reproduce the exact failure mode: GitHub returns the full set
+    // (old1, old2, new), the worker is asked to ingest only the new
+    // repo via githubRepoIds. Pre-fix the worker filtered repos to
+    // just [new], then deleted old1+old2 via deleteMany notIn [new].
+    (listRepos as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: 100, name: "old1", full_name: "acme/old1", default_branch: "main", language: "TypeScript" },
+      { id: 200, name: "old2", full_name: "acme/old2", default_branch: "main", language: "TypeScript" },
+      { id: 999, name: "new", full_name: "acme/new", default_branch: "main", language: "TypeScript" },
+    ]);
+    (prisma.repository.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "repo-new",
+      orgId: "org-1",
+      name: "new",
+      fullName: "acme/new",
+      defaultBranch: "main",
+    });
+    (getFileTree as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await processGitHubIngestion(
+      makeJob({ orgId: "org-1", installationId: 1, githubRepoIds: ["999"] }),
+    );
+
+    // Only the new repo upserts.
+    expect(prisma.repository.upsert).toHaveBeenCalledTimes(1);
+    // No deleteMany — old1 + old2 are preserved.
+    expect(prisma.repository.deleteMany).not.toHaveBeenCalled();
   });
 
   it("empty githubRepoIds array does NOT filter (acts like undefined)", async () => {
