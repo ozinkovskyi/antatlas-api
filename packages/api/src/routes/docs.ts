@@ -40,7 +40,14 @@ export async function docsRoutes(fastify: FastifyInstance) {
         spaceId: body.spaceId,
         parentPageId: body.parentPageId,
         serviceNodeIds: body.serviceNodeIds,
-        dryRun: body.dryRun,
+        // Default to publishing for real. The worker's own default is
+        // dry-run as a defensive safety net for internal/test callers,
+        // but a dashboard click is an explicit "publish" intent — without
+        // this default the user generates in dry-run, the worker marks
+        // DocGeneration as "created" (no Confluence page), the
+        // Undocumented row hides on `created`, and the doc disappears
+        // into a void. Callers can still pass dryRun:true explicitly.
+        dryRun: body.dryRun ?? false,
       });
 
       return reply.code(202).send({ status: "generation_started" });

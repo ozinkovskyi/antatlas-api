@@ -15,6 +15,7 @@ import { settingsRoutes } from "../../routes/settings.js";
 import { matchesRoutes } from "../../routes/matches.js";
 import { proposalsRoutes } from "../../routes/proposals.js";
 import { auditRoutes } from "../../routes/audit.js";
+import { docsRoutes } from "../../routes/docs.js";
 
 export type AuthMock = {
   getUserId: () => string | null;
@@ -52,6 +53,7 @@ export async function buildTestServer(auth: AuthMock = { getUserId: () => null }
   await fastify.register(matchesRoutes);
   await fastify.register(proposalsRoutes);
   await fastify.register(auditRoutes);
+  await fastify.register(docsRoutes);
 
   return fastify;
 }
