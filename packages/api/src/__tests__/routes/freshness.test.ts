@@ -822,6 +822,36 @@ describe("GET /api/v1/freshness/undocumented", () => {
     expect(spaceRow.pendingMatchCount).toBe(3);
   });
 
+  it("space with ONLY auto_linked matches (no human Confirm yet) surfaces as triage_backlog — the lystio-assignment 2/3 scenario", async () => {
+    // Real-world bug: a space whose only matches are engine-confidence
+    // (auto_linked) was being treated as "covered" by the old gate
+    // that included auto_linked in FRESHNESS_ELIGIBLE_STATUSES. The
+    // user reported lystio-assignment 2/3 (auto_linked, score 90) hid
+    // their parent spaces from coverage gaps even though no human had
+    // ratified the matches. After the fix:
+    //   • covered query uses DISPLAY_TRUSTED_STATUSES = [confirmed],
+    //     so auto_linked doesn't count as covered.
+    //   • pending query includes auto_linked, so the space surfaces
+    //     as triage_backlog with auto_linked in the badge count.
+    mockPrisma.confluenceSpace.findMany.mockResolvedValue([
+      { id: "spc-1", confluenceSpaceId: "cf-1", key: "TST", name: "test_space_2" },
+    ]);
+    // Covered query (confirmed only) finds nothing.
+    mockPrisma.confluencePage.findMany.mockResolvedValueOnce([]);
+    // Pending query finds the auto_linked match.
+    mockPrisma.docCodeMatch.findMany.mockResolvedValueOnce([
+      { docSource: { confluencePage: { spaceId: "spc-1" } } },
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/freshness/undocumented" });
+    const body = JSON.parse(res.body);
+    const spaceRow = body.services.find((s: { kind: string }) => s.kind === "space");
+    expect(spaceRow).toBeDefined();
+    expect(spaceRow.flavor).toBe("triage_backlog");
+    expect(spaceRow.pendingMatchCount).toBe(1);
+  });
+
   it("pendingMatchCount counts matches not pages — 1 page × N matches → count=N", async () => {
     // Bug guard: counting pages (via `confluencePage.findMany` with
     // a `some` filter) would emit pendingMatchCount=1 for a space
