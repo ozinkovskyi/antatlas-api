@@ -14,13 +14,27 @@ fails the test stays out of scope.
 
 | # | Title | Status | Effort | Pilot rationale |
 |---|---|---|---|---|
-| 1 | **`space` kind** (Phase 3 from the original roadmap) | TODO | M | Phase 1 plumbed `kind` but only one value ships today — the abstraction looks unused. Adding `space` validates the multi-kind story visually with a clean data shape (`ConfluenceSpace` is first-class) and a clean verb set (Open in Confluence, Dismiss). |
-| 2 | **Coverage-gap dismissibility** | TODO | M | Without dismiss, gap rows accumulate forever and the page becomes a permanent yellow flag the reviewer learns to ignore. Pilot reviewers explicitly look for this — it's table stakes for any "things that need attention" surface. |
-| 3 | **Rename "Undocumented" → "Coverage gaps"** | TODO | S | "Undocumented" is a category of one. With ≥2 kinds live the broader name fits the surface. Sets vocabulary so the customer reads the page the way the product means it. |
+| 1 | **`space` kind** (Phase 3 from the original roadmap) | DONE — api `296a5c8`, app `b7876da` | M | Phase 1 plumbed `kind` but only one value ships today — the abstraction looks unused. Adding `space` validates the multi-kind story visually with a clean data shape (`ConfluenceSpace` is first-class) and a clean verb set (Open in Confluence, Dismiss). |
+| 2 | **Coverage-gap dismissibility** | DONE — shared `8d7e649`, api `e5b6b7b`, app `6465d9c` | M | Without dismiss, gap rows accumulate forever and the page becomes a permanent yellow flag the reviewer learns to ignore. Pilot reviewers explicitly look for this — it's table stakes for any "things that need attention" surface. |
+| 3 | **Rename "Undocumented" → "Coverage gaps"** | DONE — app `ff55a24` (back-compat redirect lives at `App.tsx:107`) | S | "Undocumented" is a category of one. With ≥2 kinds live the broader name fits the surface. Sets vocabulary so the customer reads the page the way the product means it. |
 
-Items 1–3 ship together as one branch (`feat/coverage-gaps-pilot`) and
-merge to `main` only when all three are green. Each PR-equivalent commit
-is a stop-and-verify checkpoint.
+Items 1–3 shipped together on `feat/coverage-gaps-pilot`. Merge to
+`main` only after the manual smoke check below passes.
+
+## Scope additions during sprint (item 1 follow-ups)
+
+The original item 1 plan ("just add a space row with a kind badge")
+turned out to be insufficient mid-sprint — first pilot-shaped fixture
+revealed cognitive collisions between Coverage gaps and the Review
+queue. These were added under the same branch, all anchored to item 1:
+
+| Add | What | Commit |
+|---|---|---|
+| 1.a | **Flavor sub-typing** on space rows: `structural` (no anchor at all) vs `triage_backlog` (engine attempted, reviewer hasn't ratified) | api `9998690` + app `b96bfe1` |
+| 1.b | **Review-queue cross-link** — triage_backlog rows deeplink to `/dashboard/review?status=unmapped&spaceId=:id`; the queue shows a contextual banner with a Clear-filter escape hatch | api `9998690` + app `b96bfe1` |
+| 1.c | **`pendingMatchCount` counts matches, not pages** — earlier query returned per-page counts, off-by-N when one page held multiple unmapped matches; the badge now matches the deeplinked queue's row count exactly | api `a2e2beb` |
+| 1.d | **Pending-vs-covered rule fix** — earlier rule hid any space with ≥1 trusted match, even if 4 other pages held unmapped work; fix surfaces a space whenever pending > 0 regardless of trusted | api `929dca6` |
+| 1.e | **`spaceId` preservation across tab switches** — `handleStatusChange` previously dropped the space scope when a reviewer switched Open→Trusted; symmetry with q-preservation, banner-driven UX | app `168cde5` |
 
 ## Explicitly OUT of scope on this branch
 
@@ -42,10 +56,10 @@ is a stop-and-verify checkpoint.
 
 ## Acceptance — when this branch is mergeable
 
-- A space with no inbound trusted match shows up as a gap row with kind=space; a space with one trusted match does not. Confirmed in DB + UI.
+- A space with ≥1 pending (unmapped/needs_review) match surfaces as a gap row with kind=space, flavor=triage_backlog, and a Review-queue deeplink badge. A space with zero pending matches and ≥1 trusted match is hidden (fully covered, nothing left to triage). A space with no matches at all surfaces as kind=space, flavor=structural, with an Open-in-Confluence verb. Confirmed in DB + UI. (Note: an earlier acceptance criterion in this doc said "a space with one trusted match does not surface" — that rule was wrong; commit `929dca6` flipped it to the rule above.)
 - Click "Dismiss" on a row → row disappears, refresh confirms persistence, the dismissed row does NOT re-surface on next ingest cycle.
-- Sidebar nav reads "Coverage gaps"; the page header matches; old `/dashboard/undocumented` URL still resolves (back-compat alias).
-- All existing tests still green; new tests cover the three additions.
+- Sidebar nav reads "Coverage gaps"; the page header matches; old `/dashboard/undocumented` URL still resolves (back-compat alias at `App.tsx:107`).
+- All existing tests still green; new tests cover items 1–3 plus the 1.a–1.e follow-ups (api 230, app 396 at sprint close).
 - Manual smoke on a pilot-shaped fixture (≥1 repo gap + ≥1 space gap + ≥1 dismissed row) — the page reads coherently to a first-time viewer.
 
 ## Sequencing rule (small commits, one purpose each)
