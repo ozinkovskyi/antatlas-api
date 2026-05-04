@@ -43,6 +43,7 @@ model Organization {
   repoChangeEvents      RepoChangeEvent[]
   settings              OrganizationSettings?
   retentionSweepRuns    RetentionSweepRun[]
+  coverageGapDismissals CoverageGapDismissal[]
 
   @@map("organizations")
 }
@@ -969,4 +970,49 @@ model DocInRepoChangeSignal {
   @@unique([eventId, filePath])
   @@index([orgId, eventId])
   @@map("doc_in_repo_change_signals")
+}
+
+// ============================================================
+// COVERAGE GAP DISMISSALS  (item 2 — Coverage gaps pilot backlog)
+// ============================================================
+// A reviewer can mark a coverage gap as "intentionally uncovered" so
+// it stops surfacing on /freshness/undocumented. Without this, the
+// page accumulates rows the reviewer can't silence and trains them
+// to ignore the surface — which is exactly what the /review-product
+// review flagged as a pilot blocker.
+//
+// Identity: (orgId, kind, subjectId). The subjectId is whatever the
+// kind's natural key is on the listing endpoint — Repository.id for
+// kind='repo', ConfluenceSpace.id for kind='space', etc. We do NOT
+// add per-kind FKs because the dismissal table doesn't need to
+// cascade on the subject's deletion (a deleted repo's dismissal
+// just becomes orphaned and harmless).
+//
+// Reason is optional but encouraged: "internal-only repo" / "3rd-party
+// SaaS" / "archived space" — gives audit context. Trimmed to 500 chars
+// at the API layer to keep the column small.
+
+enum CoverageGapKind {
+  repo
+  spec
+  space
+  service_node
+}
+
+model CoverageGapDismissal {
+  id                      String          @id @default(uuid())
+  orgId                   String
+  kind                    CoverageGapKind
+  subjectId               String
+  reason                  String?
+  dismissedByClerkUserId  String
+  dismissedAt             DateTime        @default(now())
+
+  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  // One dismissal per (org, kind, subject) — re-dismissing is a no-op
+  // upsert on the API side; an "undismiss" is a delete.
+  @@unique([orgId, kind, subjectId])
+  @@index([orgId, dismissedAt])
+  @@map("coverage_gap_dismissals")
 }
