@@ -256,22 +256,80 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         }).filter(([k]) => k != null) as [string, string][]
       );
 
+      // P3 — Coverage gaps: `space` kind (Phase 3).
+      //
+      // A Confluence space is a "coverage gap" when NO page in the space
+      // has a trusted DocCodeMatch via its DocSource — i.e., no code is
+      // referenced from anything in this space. The customer's question
+      // is "do we have spaces that don't connect to any of our code?"
+      //
+      // Query shape: find every page whose docSource has at least one
+      // trusted match, take the distinct spaceIds — those are the
+      // *covered* spaces. Every other space is uncovered.
+      const allSpaces = await prisma.confluenceSpace.findMany({
+        where: { orgId: request.org.id },
+        select: { id: true, confluenceSpaceId: true, key: true, name: true },
+      });
+      let coveredSpaceIds: Set<string> = new Set();
+      if (allSpaces.length > 0) {
+        const coveredPages = await prisma.confluencePage.findMany({
+          where: {
+            space: { orgId: request.org.id },
+            docSource: {
+              matches: {
+                some: {
+                  orgId: request.org.id,
+                  status: { in: [...FRESHNESS_ELIGIBLE_STATUSES] },
+                },
+              },
+            },
+          },
+          select: { spaceId: true },
+          distinct: ["spaceId"],
+        });
+        coveredSpaceIds = new Set(coveredPages.map((p) => p.spaceId));
+      }
+      const uncoveredSpaces = allSpaces.filter((s) => !coveredSpaceIds.has(s.id));
+
+      // Surface site URL on space rows so the frontend can render a
+      // direct "Open in Confluence" link without a second round-trip.
+      const confluenceConn = await prisma.confluenceConnection.findUnique({
+        where: { orgId: request.org.id },
+        select: { siteUrl: true },
+      });
+      const siteUrl = confluenceConn?.siteUrl ?? null;
+
+      const repoItems = undocumentedRepos.map((repo) => ({
+        // P3 — coverage gap discriminator. See coverage-gaps roadmap
+        // (`docs/backlog/coverage-gaps-pilot.md`).
+        kind: "repo" as const,
+        id: repo.id,
+        name: repo.name,
+        fullName: repo.fullName,
+        language: repo.language,
+        serviceNodeId:
+          repoIdToServiceNode.get(repo.id) ??
+          fullNameToServiceNode.get(repo.fullName) ??
+          null,
+      }));
+
+      const spaceItems = uncoveredSpaces.map((space) => ({
+        kind: "space" as const,
+        id: space.id,
+        // `name` is the human-readable space name; `fullName` follows
+        // the same convention as repo rows (more specific identifier).
+        name: space.name,
+        fullName: `${space.key} · ${space.name}`,
+        language: null,
+        serviceNodeId: null,
+        // space-specific: enough for the frontend to render a direct
+        // "Open in Confluence" link.
+        spaceKey: space.key,
+        siteUrl,
+      }));
+
       return reply.send({
-        services: undocumentedRepos.map((repo) => ({
-          // P3 — coverage gap discriminator. Today every row is a `repo`;
-          // future kinds (`spec`, `space`, `service_node`) plug into the
-          // same shape. Frontend reads this to decide row CTAs once the
-          // page hosts more than one kind. See coverage-gaps roadmap.
-          kind: "repo" as const,
-          id: repo.id,
-          name: repo.name,
-          fullName: repo.fullName,
-          language: repo.language,
-          serviceNodeId:
-            repoIdToServiceNode.get(repo.id) ??
-            fullNameToServiceNode.get(repo.fullName) ??
-            null,
-        })),
+        services: [...repoItems, ...spaceItems],
       });
     });
 
