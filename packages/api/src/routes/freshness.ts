@@ -206,6 +206,20 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
 
     // GET /api/v1/freshness/undocumented — repos/services with no Confluence doc linked
     app.get("/api/v1/freshness/undocumented", async (request, reply) => {
+      // Item 2 — Coverage-gap dismissals exclude rows the reviewer has
+      // explicitly silenced. Fetch once at the top so every kind's
+      // listing can intersect against it without a second round-trip.
+      const dismissals = await prisma.coverageGapDismissal.findMany({
+        where: { orgId: request.org.id },
+        select: { kind: true, subjectId: true },
+      });
+      const dismissedRepoIds = new Set(
+        dismissals.filter((d) => d.kind === "repo").map((d) => d.subjectId),
+      );
+      const dismissedSpaceIds = new Set(
+        dismissals.filter((d) => d.kind === "space").map((d) => d.subjectId),
+      );
+
       // Fetch service nodes first — needed for both exclusion and response mapping
       const allServiceNodes = await prisma.serviceNode.findMany({
         where: { orgId: request.org.id },
@@ -236,7 +250,12 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         .filter((n) => n.repoId && activeServiceNodeIds.has(n.id))
         .map((n) => n.repoId as string);
 
-      const excludedRepoIds = [...new Set([...documentedRepoIds, ...generatingRepoIds, ...serviceNodeRepoIds])];
+      const excludedRepoIds = [...new Set([
+        ...documentedRepoIds,
+        ...generatingRepoIds,
+        ...serviceNodeRepoIds,
+        ...dismissedRepoIds,    // item 2 — explicitly silenced gaps
+      ])];
 
       // Find repos with no DocCodeRef and no active/created generation
       const undocumentedRepos = await prisma.repository.findMany({
@@ -289,7 +308,9 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         });
         coveredSpaceIds = new Set(coveredPages.map((p) => p.spaceId));
       }
-      const uncoveredSpaces = allSpaces.filter((s) => !coveredSpaceIds.has(s.id));
+      const uncoveredSpaces = allSpaces.filter(
+        (s) => !coveredSpaceIds.has(s.id) && !dismissedSpaceIds.has(s.id),
+      );
 
       // Surface site URL on space rows so the frontend can render a
       // direct "Open in Confluence" link without a second round-trip.
@@ -332,6 +353,78 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         services: [...repoItems, ...spaceItems],
       });
     });
+
+    // ─── Coverage-gap dismissals (item 2) ──────────────────────────
+    //
+    // POST: dismiss a coverage gap so it stops surfacing on the
+    // listing. The body's kind discriminator must match the API's
+    // CoverageGapKind enum. Idempotent: re-dismissing the same
+    // (kind, subjectId) is a no-op upsert.
+    //
+    // DELETE: undismiss a previously-dismissed gap so it surfaces
+    // again. Returns 200 even if no row existed (idempotent).
+    //
+    // No subject-existence validation here — a dismissal that points
+    // at a repo/space that was later deleted is harmless. The listing
+    // query never finds a match for an orphan dismissal so it costs
+    // nothing.
+
+    const dismissBodySchema = z.object({
+      kind: z.enum(["repo", "spec", "space", "service_node"]),
+      subjectId: z.string().min(1),
+      reason: z.string().max(500).optional(),
+    });
+
+    app.post<{ Body: z.infer<typeof dismissBodySchema> }>(
+      "/api/v1/freshness/coverage-gaps/dismiss",
+      async (request, reply) => {
+        const body = dismissBodySchema.parse(request.body);
+        const userId = (request as { userId?: string }).userId;
+        if (!userId) {
+          return reply.code(401).send({ error: "Unauthorized" });
+        }
+        await prisma.coverageGapDismissal.upsert({
+          where: {
+            orgId_kind_subjectId: {
+              orgId: request.org.id,
+              kind: body.kind,
+              subjectId: body.subjectId,
+            },
+          },
+          create: {
+            orgId: request.org.id,
+            kind: body.kind,
+            subjectId: body.subjectId,
+            reason: body.reason ?? null,
+            dismissedByClerkUserId: userId,
+          },
+          update: {
+            // Re-dismiss updates the actor + timestamp so the audit
+            // trail reflects the latest decision-maker, but doesn't
+            // overwrite the original reason unless a new one is given.
+            dismissedByClerkUserId: userId,
+            dismissedAt: new Date(),
+            ...(body.reason !== undefined ? { reason: body.reason } : {}),
+          },
+        });
+        return reply.code(202).send({ status: "dismissed" });
+      },
+    );
+
+    app.delete<{ Params: { kind: string; subjectId: string } }>(
+      "/api/v1/freshness/coverage-gaps/dismiss/:kind/:subjectId",
+      async (request, reply) => {
+        const { kind, subjectId } = request.params;
+        const parsed = dismissBodySchema.shape.kind.safeParse(kind);
+        if (!parsed.success) {
+          return reply.code(400).send({ error: "Invalid kind" });
+        }
+        await prisma.coverageGapDismissal.deleteMany({
+          where: { orgId: request.org.id, kind: parsed.data, subjectId },
+        });
+        return reply.code(200).send({ status: "undismissed" });
+      },
+    );
 
     // POST /api/v1/freshness/refresh — re-ingest Confluence and recompute freshness
     app.post("/api/v1/freshness/refresh", async (request, reply) => {
