@@ -849,6 +849,54 @@ describe("GET /api/v1/freshness/undocumented", () => {
     expect(pendingCall?.where?.status?.in).not.toContain("deferred");
   });
 
+  it("the pending query is org-scoped at root AND through the docSource → page → space chain (cross-tenant guard)", async () => {
+    // Multi-tenant isolation: a pending count is exposed in the
+    // response. If either the root orgId OR the nested space.orgId
+    // is dropped, we'd leak counts across orgs. Pin both layers.
+    mockPrisma.confluenceSpace.findMany.mockResolvedValue([
+      { id: "spc-1", confluenceSpaceId: "x", key: "K", name: "N" },
+    ]);
+    mockPrisma.confluencePage.findMany.mockResolvedValueOnce([]);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValueOnce([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({ method: "GET", url: "/api/v1/freshness/undocumented" });
+
+    const pendingCall = mockPrisma.docCodeMatch.findMany.mock.calls[0]?.[0] as {
+      where?: {
+        orgId?: string;
+        docSource?: { confluencePage?: { space?: { orgId?: string } } };
+      };
+    };
+    expect(pendingCall?.where?.orgId).toBe("org-1");
+    expect(pendingCall?.where?.docSource?.confluencePage?.space?.orgId).toBe("org-1");
+  });
+
+  it("pending matches whose docSource has no confluencePage are silently skipped (raw spec match defensive)", async () => {
+    // A DocCodeMatch may belong to a DocSource that is a raw spec,
+    // not a Confluence page. The where clause filters those out, but
+    // a defensive guard in the iteration (`if (sid)`) protects
+    // against any mock/test fixture or future schema change that
+    // yields a row without a spaceId. Pin the defensive behavior.
+    mockPrisma.confluenceSpace.findMany.mockResolvedValue([
+      { id: "spc-1", confluenceSpaceId: "x", key: "K", name: "N" },
+    ]);
+    mockPrisma.confluencePage.findMany.mockResolvedValueOnce([]);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValueOnce([
+      { docSource: { confluencePage: { spaceId: "spc-1" } } },
+      { docSource: { confluencePage: null } }, // raw spec match
+      { docSource: null }, // null guard
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/freshness/undocumented" });
+    const body = JSON.parse(res.body);
+    const spaceRow = body.services.find((s: { kind: string }) => s.kind === "space");
+    // Only the one with a real spaceId counts → 1, not 3.
+    expect(spaceRow.pendingMatchCount).toBe(1);
+    expect(spaceRow.flavor).toBe("triage_backlog");
+  });
+
   it("space with all-terminal matches (no pending) → flavor='structural' (engine attempted, reviewer rejected)", async () => {
     mockPrisma.confluenceSpace.findMany.mockResolvedValue([
       { id: "spc-1", confluenceSpaceId: "x", key: "K", name: "N" },
