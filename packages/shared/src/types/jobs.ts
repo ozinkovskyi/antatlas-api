@@ -2,7 +2,14 @@ export interface IngestReposPayload {
   orgId: string;
   installationId: number;
   syncJobId?: string;
+  /** Internal Repository.id[] — used by the per-repo "Re-sync" button. */
   repoIds?: string[];
+  /** GitHub-side numeric repo ids (as strings — BigInt doesn't JSON-serialize)
+   *  for repos that don't yet exist in the DB. Used by the "added new repos
+   *  on GitHub, sync just those" flow so the ingestion doesn't re-walk every
+   *  already-synced repo. Either filter or both can be set; the worker
+   *  intersects the listRepos output with whichever filters are present. */
+  githubRepoIds?: string[];
 }
 
 export interface IngestConfluencePayload {

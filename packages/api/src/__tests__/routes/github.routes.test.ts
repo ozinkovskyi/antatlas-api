@@ -45,6 +45,17 @@ vi.mock("ioredis", () => ({
   Redis: vi.fn(() => redisMock),
 }));
 
+const mockGetInstallationToken = vi.hoisted(() => vi.fn());
+const mockListInstallationRepos = vi.hoisted(() => vi.fn());
+vi.mock("../../services/github.service.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../../services/github.service.js")>();
+  return {
+    ...real,
+    getInstallationToken: mockGetInstallationToken,
+    listInstallationRepos: mockListInstallationRepos,
+  };
+});
+
 import { buildTestServer } from "../helpers/testServer.js";
 
 const MOCK_USER_ID = "user_test123";
@@ -774,6 +785,113 @@ describe("GET /api/v1/github/setup-callback", () => {
       expect(pathStr.startsWith("/tmp/")).toBe(false);
     }
 
+    await app.close();
+  });
+});
+
+// ─── Sync repos (Manage access → Sync now) ─────────────────────────────
+
+describe("POST /api/v1/github/sync-repos — only sync newly-added repos", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setupOrg();
+    mockPrisma.gitHubConnection.findUnique.mockResolvedValue(MOCK_CONNECTION);
+    mockPrisma.syncJob.findFirst.mockResolvedValue(null);
+    mockPrisma.syncJob.create.mockResolvedValue({ id: "sj-new" });
+    mockPrisma.repository.deleteMany.mockResolvedValue({ count: 0 });
+    mockPrisma.repository.findMany.mockResolvedValue([]);
+    mockGetInstallationToken.mockResolvedValue("ghs_token");
+  });
+
+  it("queues ingestion ONLY for repos new on GitHub but not yet in our DB", async () => {
+    // GitHub returns 3 repos; 2 of them already exist in our DB (existing
+    // repo ids 100, 200). Only repo 300 should make it into the worker
+    // payload's githubRepoIds filter.
+    mockListInstallationRepos.mockResolvedValue([
+      { id: 100, name: "old-a", full_name: "acme/old-a", default_branch: "main", language: "ts" },
+      { id: 200, name: "old-b", full_name: "acme/old-b", default_branch: "main", language: "go" },
+      { id: 300, name: "new-c", full_name: "acme/new-c", default_branch: "main", language: "py" },
+    ]);
+    // First findMany call (the existence check) returns the two existing.
+    // Second findMany call (the response payload) returns whatever — not
+    // asserted here.
+    mockPrisma.repository.findMany
+      .mockResolvedValueOnce([
+        { githubRepoId: BigInt(100) },
+        { githubRepoId: BigInt(200) },
+      ])
+      .mockResolvedValueOnce([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "POST", url: "/api/v1/github/sync-repos", payload: {} });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.queued).toBe(true);
+    expect(body.newRepoCount).toBe(1);
+
+    const enqueued = mockQueueAdd.mock.calls.find((c) => c[0] === "ingest-repos");
+    expect(enqueued).toBeDefined();
+    expect(enqueued![1]).toMatchObject({
+      orgId: "org-1",
+      installationId: 999,
+      githubRepoIds: ["300"],
+    });
+    // Existing repos must NOT be in the filter — that's the whole point.
+    expect((enqueued![1] as { githubRepoIds: string[] }).githubRepoIds).not.toContain("100");
+    expect((enqueued![1] as { githubRepoIds: string[] }).githubRepoIds).not.toContain("200");
+    await app.close();
+  });
+
+  it("returns queued:false and does NOT enqueue when no new repos were added (e.g. user only revoked access)", async () => {
+    mockListInstallationRepos.mockResolvedValue([
+      { id: 100, name: "old-a", full_name: "acme/old-a", default_branch: "main", language: "ts" },
+    ]);
+    mockPrisma.repository.findMany
+      .mockResolvedValueOnce([{ githubRepoId: BigInt(100) }])
+      .mockResolvedValueOnce([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "POST", url: "/api/v1/github/sync-repos", payload: {} });
+
+    const body = JSON.parse(res.body);
+    expect(body.queued).toBe(false);
+    expect(body.newRepoCount).toBe(0);
+    expect(body.syncJobId).toBeNull();
+    expect(mockQueueAdd.mock.calls.find((c) => c[0] === "ingest-repos")).toBeUndefined();
+    expect(mockPrisma.syncJob.create).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("still cleans up repos no longer accessible regardless of new-repo count", async () => {
+    mockListInstallationRepos.mockResolvedValue([
+      { id: 100, name: "kept", full_name: "acme/kept", default_branch: "main", language: "ts" },
+    ]);
+    mockPrisma.repository.findMany
+      .mockResolvedValueOnce([{ githubRepoId: BigInt(100) }])
+      .mockResolvedValueOnce([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({ method: "POST", url: "/api/v1/github/sync-repos", payload: {} });
+
+    expect(mockPrisma.repository.deleteMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          orgId: "org-1",
+          githubRepoId: { notIn: [BigInt(100)] },
+        }),
+      }),
+    );
+    await app.close();
+  });
+
+  it("returns 409 when an org-wide sync is already active (existing duplicate guard)", async () => {
+    mockPrisma.syncJob.findFirst.mockResolvedValue({ id: "in-flight" });
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "POST", url: "/api/v1/github/sync-repos", payload: {} });
+    expect(res.statusCode).toBe(409);
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+    expect(mockListInstallationRepos).not.toHaveBeenCalled();
     await app.close();
   });
 });

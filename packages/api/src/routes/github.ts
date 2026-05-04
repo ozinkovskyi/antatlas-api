@@ -168,9 +168,27 @@ export async function githubRoutes(fastify: FastifyInstance) {
         where: { orgId: org.id, githubRepoId: { notIn: activeIds } },
       });
 
-      // Create sync job row and queue ingestion
+      // Find which GitHub repos are NEW (not yet in our DB). The user
+      // clicked "Manage access on GitHub → Sync now" expecting the just-
+      // added repos to be ingested, not a full org-wide re-walk. We pass
+      // only the new githubRepoIds to the worker; existing repos are
+      // untouched.
+      const existingDbRepos = await prisma.repository.findMany({
+        where: { orgId: org.id, githubRepoId: { in: activeIds } },
+        select: { githubRepoId: true },
+      });
+      const existingSet = new Set(existingDbRepos.map((r) => r.githubRepoId.toString()));
+      const newGithubRepoIds = ghRepos
+        .filter((r) => !existingSet.has(BigInt(r.id).toString()))
+        .map((r) => String(r.id));
+
+      // Create sync job row and queue ingestion ONLY when there are new
+      // repos. If the user only revoked access to existing repos (the
+      // deleteMany above handled that) and added nothing new, we return
+      // queued:false so the dashboard doesn't spin without reason.
       let syncJobId: string | null = null;
-      if (ghRepos.length > 0) {
+      const queued = newGithubRepoIds.length > 0;
+      if (queued) {
         const syncJob = await prisma.syncJob.create({
           data: { orgId: org.id, scope: "org" },
         });
@@ -179,6 +197,7 @@ export async function githubRoutes(fastify: FastifyInstance) {
           orgId: org.id,
           installationId: Number(connection.installationId),
           syncJobId: syncJob.id,
+          githubRepoIds: newGithubRepoIds,
         });
       }
 
@@ -188,7 +207,12 @@ export async function githubRoutes(fastify: FastifyInstance) {
         select: { id: true, name: true, fullName: true, language: true, fileCount: true, lastSyncedAt: true },
       });
 
-      return reply.send({ repos, queued: ghRepos.length > 0, syncJobId });
+      return reply.send({
+        repos,
+        queued,
+        syncJobId,
+        newRepoCount: newGithubRepoIds.length,
+      });
     });
 
     // GET /api/v1/github/sync-status — active/recent sync jobs for the org

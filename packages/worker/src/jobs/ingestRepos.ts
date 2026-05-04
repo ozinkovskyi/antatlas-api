@@ -55,7 +55,7 @@ export async function processGitHubIngestion(job: Job<IngestReposPayload>) {
 }
 
 async function doIngestion(job: Job<IngestReposPayload>) {
-  const { orgId, installationId, syncJobId, repoIds } = job.data;
+  const { orgId, installationId, syncJobId, repoIds, githubRepoIds } = job.data;
 
   await updateSyncJob(syncJobId, { progress: 5 });
   const token = await getInstallationToken(installationId);
@@ -75,6 +75,22 @@ async function doIngestion(job: Job<IngestReposPayload>) {
     logger.info(
       { orgId, requestedCount: repoIds!.length, matchedCount: repos.length },
       "Filtered ingestion to requested repos",
+    );
+  }
+
+  // Newly-added-repos filter: caller (the "Manage access on GitHub → Sync"
+  // flow) hands us a list of GitHub-side ids that don't yet exist in our
+  // DB. We can't go via Repository.findMany the way the repoIds path does
+  // because there's no row to look up — so we filter listRepos output
+  // directly. Composes with the repoIds filter (intersection) when both
+  // are set, though no flow currently uses both at once.
+  const scopedToGithubRepoIds = !!(githubRepoIds && githubRepoIds.length > 0);
+  if (scopedToGithubRepoIds) {
+    const allowed = new Set(githubRepoIds!);
+    repos = repos.filter((r) => allowed.has(String(r.id)));
+    logger.info(
+      { orgId, requestedCount: githubRepoIds!.length, matchedCount: repos.length },
+      "Filtered ingestion to githubRepoIds",
     );
   }
 
