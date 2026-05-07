@@ -295,7 +295,7 @@ describe("GET /api/v1/freshness/pages", () => {
   // never reach the Freshness page. computeFreshness deletes them on its own
   // pass but does not re-run on match-status edits — so the route filter is
   // the canonical guard. See auditFreshnessVsQueue.ts for the empirical case.
-  it("filters FreshnessScore rows to display-trusted (confirmed only) matches at read time", async () => {
+  it("filters FreshnessScore rows to display-trusted (confirmed only) matches at read time, with a draft bypass", async () => {
     mockPrisma.freshnessScore.findMany.mockResolvedValue([]);
     mockPrisma.freshnessScore.count.mockResolvedValue(0);
 
@@ -303,15 +303,20 @@ describe("GET /api/v1/freshness/pages", () => {
     await app.inject({ method: "GET", url: "/api/v1/freshness/pages" });
 
     const findManyCall = mockPrisma.freshnessScore.findMany.mock.calls[0]?.[0];
-    // Display gate is confirmed-only (DISPLAY_TRUSTED_STATUSES) — auto_linked
-    // matches feed the worker but don't surface on the freshness page until
-    // the reviewer ratifies them.
-    expect(findManyCall.where.page.docSource.matches.some.status.in).toEqual(["confirmed"]);
-    expect(findManyCall.where.page.docSource.matches.some.status.in).not.toContain("auto_linked");
-    expect(findManyCall.where.page.docSource.matches.some.orgId).toBe("org-1");
+    // The page filter is now an OR: drafts always pass (so freshly AI-generated
+    // pages don't disappear before they're ratified), non-drafts must have a
+    // confirmed match. Display gate is confirmed-only (DISPLAY_TRUSTED_STATUSES);
+    // auto_linked feeds the worker but doesn't surface until human ratification.
+    const orBranches = findManyCall.where.page.OR;
+    expect(orBranches).toHaveLength(2);
+    expect(orBranches[0]).toEqual({ status: "draft" });
+    expect(orBranches[1].docSource.matches.some.status.in).toEqual(["confirmed"]);
+    expect(orBranches[1].docSource.matches.some.status.in).not.toContain("auto_linked");
+    expect(orBranches[1].docSource.matches.some.orgId).toBe("org-1");
 
     const countCall = mockPrisma.freshnessScore.count.mock.calls[0]?.[0];
-    expect(countCall.where.page.docSource.matches.some.status.in).toEqual(["confirmed"]);
+    expect(countCall.where.page.OR[0]).toEqual({ status: "draft" });
+    expect(countCall.where.page.OR[1].docSource.matches.some.status.in).toEqual(["confirmed"]);
     await app.close();
   });
 

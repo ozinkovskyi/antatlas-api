@@ -229,11 +229,33 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
     }
 
     const previousScore = page.freshnessScores[0]?.score as FreshnessScore | undefined;
+    const isDraftPage = page.status === "draft";
 
     if (!trusted) {
-      // Untrusted: do not produce any drift signal. Drop any legacy row so the
-      // dashboard cannot keep showing a stale/drifting score from before review.
+      // Untrusted non-draft: do not produce any drift signal. Drop any legacy
+      // row so the dashboard cannot keep showing a stale/drifting score from
+      // before review.
+      //
+      // Untrusted DRAFT exception: drafts are user-generated AI output — even
+      // without a usable trusted match (e.g. the target repo was deleted, leaving
+      // the match with repoId=null), the user must still see the doc on the
+      // Freshness page so they can finish reviewing it. Emit a placeholder row
+      // (score=fresh, no upstream timestamps) so the page query surfaces the
+      // page; the frontend renders it as a Draft pill via isDraft, ignoring
+      // the placeholder score.
       await prisma.freshnessScore.deleteMany({ where: { pageId: page.id } });
+      if (isDraftPage) {
+        await prisma.freshnessScore.create({
+          data: {
+            orgId,
+            pageId: page.id,
+            score: "fresh",
+            staleDays: 0,
+            codeLastChangedAt: null,
+            docLastUpdatedAt: docLastUpdatedAt,
+          },
+        });
+      }
       return;
     }
 

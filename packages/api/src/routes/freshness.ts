@@ -79,19 +79,32 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         // computeFreshness deletes untrusted rows on its own pass but does not
         // re-run when a reviewer changes match status, so legacy rows can leak.
         // Filtering here is the canonical guard — see auditFreshnessVsQueue.ts.
+        //
+        // Draft exception: AI-generated drafts (ConfluencePage.status === "draft")
+        // bypass the trust gate. They were just produced for the user; hiding them
+        // until a Confirm happens would make the generation flow appear silently
+        // broken ("I generated a doc, where did it go?"). The frontend tags them
+        // with `isDraft: true` (line ~192) so the table renders a Draft pill,
+        // and they're excluded from the summary buckets below — they're shown
+        // but not counted as fresh/drifting/stale.
         const where = {
           orgId: request.org.id,
           ...(query.score ? { score: query.score } : {}),
           page: {
             ...(query.spaceKey ? { space: { key: query.spaceKey } } : {}),
-            docSource: {
-              matches: {
-                some: {
-                  orgId: request.org.id,
-                  status: { in: [...DISPLAY_TRUSTED_STATUSES] },
+            OR: [
+              { status: "draft" as const },
+              {
+                docSource: {
+                  matches: {
+                    some: {
+                      orgId: request.org.id,
+                      status: { in: [...DISPLAY_TRUSTED_STATUSES] },
+                    },
+                  },
                 },
               },
-            },
+            ],
           },
         };
 
