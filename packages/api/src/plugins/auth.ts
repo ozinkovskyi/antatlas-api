@@ -9,6 +9,11 @@ declare module "fastify" {
   }
   interface FastifyRequest {
     userId: string;
+    // Sprint item 4 — capture the Clerk-active organisation id from the JWT
+    // so org resolution can target the org the user is *currently* viewing,
+    // not "first org owned by this user". NULL when the user is operating
+    // outside any organisation (personal context).
+    clerkOrgId: string | null;
   }
 }
 
@@ -23,6 +28,7 @@ export const authPlugin = fp(async function authPlugin(fastify: FastifyInstance)
         return reply.code(401).send({ error: "UNAUTHORIZED", message: "Unauthorized" });
       }
       request.userId = auth.userId;
+      request.clerkOrgId = auth.orgId ?? null;
     },
   );
 });

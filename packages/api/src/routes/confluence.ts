@@ -3,6 +3,7 @@ import { PrismaClient } from "@prisma/client";
 import { Redis } from "ioredis";
 import {
   encrypt,
+  decrypt,
   JOBS,
   type ConfluencePageEventType,
   type ProcessConfluencePageEventPayload,
@@ -16,7 +17,7 @@ import {
   verifyConfluenceWebhookSignature,
 } from "../services/confluence.service.js";
 import { confluenceQueue, webhookQueue } from "../services/queue.service.js";
-import { orgContext } from "../middleware/orgContext.js";
+import { orgContext, resolveOrg } from "../middleware/orgContext.js";
 
 // P2.2 — Atlassian REST-API webhook event names we react to. Anything else
 // is logged and dropped at the route boundary — keeping our trust surface
@@ -66,14 +67,125 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
       return reply.send({ spaces });
     });
 
+    // Sprint item 3 — diagnostic endpoint. Answers "is my deleted space
+    // really still in the local DB, and what does Confluence say right now?"
+    // without requiring the user to trigger a full refresh + wait for the
+    // toast. Returns a four-way classification (upstreamOnly / localOnly /
+    // renamed / matched) computed against a live `listSpaces` call.
+    //
+    // TODO: when `getValidToken` + `listSpaces` are extracted from the worker
+    // package into `@antatlas/shared` (planned alongside P2.6), replace the
+    // inline fetch and the expired-token short-circuit below.
+    app.get("/api/v1/confluence/spaces/diagnostic", async (request, reply) => {
+      const connection = await prisma.confluenceConnection.findUnique({
+        where: { orgId: request.org.id },
+        select: { cloudId: true, accessToken: true, tokenExpiresAt: true },
+      });
+      if (!connection) {
+        return reply.code(404).send({ error: "Confluence not connected" });
+      }
+
+      // Token-refresh flow lives in the worker (getValidToken). If we're
+      // already past expiry, hint the user to trigger a refresh rather than
+      // silently 401'ing on listSpaces. Generous 60s skew tolerates clock
+      // drift without forcing a needless redirect.
+      if (connection.tokenExpiresAt.getTime() < Date.now() - 60_000) {
+        return reply.code(503).send({
+          error: "TOKEN_EXPIRED",
+          message: "Confluence access token expired. Trigger a Refresh first.",
+        });
+      }
+
+      const accessToken = decrypt(connection.accessToken, config.ENCRYPTION_KEY);
+
+      // Inline single-page-of-results listSpaces. Mirrors worker's pagination
+      // for completeness — diagnostic is read-only so the cost is just N
+      // requests where N is small (≤ ceil(total/250)).
+      type UpstreamSpace = { id: string; key: string; name: string; type: string; status: string };
+      const upstream: UpstreamSpace[] = [];
+      let cursor: string | null = null;
+      do {
+        const url = new URL(`https://api.atlassian.com/ex/confluence/${connection.cloudId}/wiki/api/v2/spaces`);
+        url.searchParams.set("limit", "250");
+        url.searchParams.set("status", "current");
+        if (cursor) url.searchParams.set("cursor", cursor);
+        const resp = await fetch(url.toString(), {
+          headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" },
+        });
+        if (!resp.ok) {
+          return reply.code(502).send({
+            error: "ATLASSIAN_LIST_SPACES_FAILED",
+            status: resp.status,
+            message: `Atlassian returned ${resp.status} on listSpaces`,
+          });
+        }
+        const data = (await resp.json()) as { results: UpstreamSpace[]; _links: { next?: string } };
+        upstream.push(...data.results);
+        // Atlassian's cursor lives in the `next` URL's `cursor` query param.
+        const next = data._links.next;
+        cursor = next ? new URL(next, "https://api.atlassian.com").searchParams.get("cursor") : null;
+      } while (cursor);
+
+      const local = await prisma.confluenceSpace.findMany({
+        where: { orgId: request.org.id },
+        select: { id: true, confluenceSpaceId: true, key: true, name: true },
+        orderBy: { name: "asc" },
+      });
+
+      const localByCsid = new Map(local.map((s) => [s.confluenceSpaceId, s]));
+      const upstreamByCsid = new Map(upstream.map((s) => [s.id, s]));
+
+      const upstreamOnly = upstream
+        .filter((u) => !localByCsid.has(u.id))
+        .map((u) => ({ confluenceSpaceId: u.id, key: u.key, name: u.name }));
+
+      // localOnly = "what the next refresh's reconcile will DELETE". This is
+      // the answer to "my deleted space is still in the table" — if it's in
+      // this list, reconcile will remove it on next sync; if it's NOT, then
+      // Atlassian is still returning it as `status=current`.
+      const localOnly = local
+        .filter((l) => !upstreamByCsid.has(l.confluenceSpaceId))
+        .map((l) => ({ id: l.id, confluenceSpaceId: l.confluenceSpaceId, key: l.key, name: l.name }));
+
+      const renamed = local
+        .filter((l) => {
+          const u = upstreamByCsid.get(l.confluenceSpaceId);
+          return u && (u.key !== l.key || u.name !== l.name);
+        })
+        .map((l) => {
+          const u = upstreamByCsid.get(l.confluenceSpaceId)!;
+          return {
+            confluenceSpaceId: l.confluenceSpaceId,
+            local: { key: l.key, name: l.name },
+            upstream: { key: u.key, name: u.name },
+          };
+        });
+
+      return reply.send({
+        upstream: upstream.map((u) => ({ confluenceSpaceId: u.id, key: u.key, name: u.name })),
+        local: local.map((l) => ({
+          id: l.id,
+          confluenceSpaceId: l.confluenceSpaceId,
+          key: l.key,
+          name: l.name,
+        })),
+        upstreamOnly,
+        localOnly,
+        renamed,
+      });
+    });
+
   });
 
-  // GET /api/v1/confluence/status — auth only, no orgContext (returns connected:false if no org)
+  // GET /api/v1/confluence/status — auth only, no orgContext (returns
+  // connected:false if no org). Uses `resolveOrg` so a multi-org user
+  // (Clerk org switched in the dashboard) sees status for the ACTIVE org,
+  // not "first org owned by this Clerk user".
   fastify.register(async (app) => {
     app.addHook("onRequest", app.authenticate);
 
     app.get("/api/v1/confluence/status", async (request, reply) => {
-      const org = await prisma.organization.findFirst({ where: { createdByClerkUserId: request.userId } });
+      const org = await resolveOrg(request);
       if (!org) return reply.send({ connected: false });
 
       const connection = await prisma.confluenceConnection.findUnique({
@@ -86,6 +198,7 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
           syncStartedAt: true,
           syncFinishedAt: true,
           syncError: true,
+          syncErrorSummary: true,
         },
       });
 
@@ -99,6 +212,7 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
               syncStartedAt: connection.syncStartedAt,
               syncFinishedAt: connection.syncFinishedAt,
               syncError: connection.syncError,
+              syncErrorSummary: connection.syncErrorSummary,
             }
           : {}),
       });

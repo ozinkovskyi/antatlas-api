@@ -3,12 +3,16 @@ import { PrismaClient, Prisma } from "@prisma/client";
 import pino from "pino";
 import {
   JOBS,
+  decide,
   extractStructuralFingerprint,
   type IngestConfluencePayload,
+  type ConfluencePage as ConfluencePageMeta,
+  type ConfluenceSpace as ConfluenceSpaceMeta,
 } from "@antatlas/shared";
 import { getValidToken, listSpaces, listPages, getPageContent } from "../integrations/confluence.client.js";
 import { mapConfluencePageToDocSource } from "../integrations/docSource.mapper.js";
 import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
+import { persistMatchDecision } from "../matching/persistMatchDecision.js";
 import { createHash } from "node:crypto";
 
 const prisma = new PrismaClient();
@@ -26,18 +30,39 @@ interface PageDigest {
   fingerprint: ReturnType<typeof extractStructuralFingerprint>;
 }
 
+// Sprint item 1 — structured warnings collected during a sync that completes.
+// Persisted in ConfluenceConnection.syncErrorSummary so the frontend toast can
+// say "Refresh completed with N warnings" instead of lying about success.
+// `kind` discriminates the failure surface so the UI can render different
+// messaging per category without parsing free-form strings.
+type PartialError =
+  | { kind: "space_list_pages"; spaceKey: string; spaceId: string; message: string }
+  | { kind: "page_content_fetch"; pageId: string; spaceKey: string; message: string };
+
 export async function process(job: Job<IngestConfluencePayload>) {
   const { orgId } = job.data;
   logger.info({ orgId }, "Starting Confluence ingestion");
 
-  // Mark sync stage
+  // Owned by `process` (not `runIngest`) so the catch-block can still
+  // persist whatever was collected before the throw — partial errors are
+  // strictly more useful when the run also failed at the top level.
+  const partialErrors: PartialError[] = [];
+
+  // Mark sync stage. Clear BOTH syncError and syncErrorSummary so a clean
+  // run never inherits warnings from the previous attempt.
   await prisma.confluenceConnection.update({
     where: { orgId },
-    data: { syncStage: "ingesting", syncStartedAt: new Date(), syncFinishedAt: null, syncError: null },
+    data: {
+      syncStage: "ingesting",
+      syncStartedAt: new Date(),
+      syncFinishedAt: null,
+      syncError: null,
+      syncErrorSummary: Prisma.JsonNull,
+    },
   });
 
   try {
-    return await runIngest(job);
+    return await runIngest(job, partialErrors);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     // B5.5: if the connection row was deleted between dispatch and execution
@@ -47,32 +72,70 @@ export async function process(job: Job<IngestConfluencePayload>) {
     // so the original `err` is what surfaces.
     await prisma.confluenceConnection.update({
       where: { orgId },
-      data: { syncStage: "done", syncFinishedAt: new Date(), syncError: message },
+      data: {
+        syncStage: "done",
+        syncFinishedAt: new Date(),
+        syncError: message,
+        // Preserve any warnings collected before the throw — useful forensics
+        // alongside the top-level error.
+        syncErrorSummary: partialErrors.length
+          ? (partialErrors as unknown as Prisma.InputJsonValue)
+          : Prisma.JsonNull,
+      },
     }).catch(() => {});
     throw err;
   }
 }
 
-async function runIngest(job: Job<IngestConfluencePayload>) {
+async function runIngest(job: Job<IngestConfluencePayload>, partialErrors: PartialError[]) {
   const { orgId } = job.data;
   const { token, cloudId, siteUrl } = await getValidToken(orgId);
   const spaces = await listSpaces(cloudId, token);
   logger.info({ orgId, spaceCount: spaces.length }, "Fetched Confluence spaces");
 
+  // Phase 1: list pages per space so reconciliation has the full upstream
+  // picture before any writes. A page moved from space X → Y disappears from
+  // listPages(X) and appears in listPages(Y); we need both sides to decide
+  // what to delete locally. Skipping list errors per-space (same as before)
+  // — we then exclude that space from reconciliation so a transient API
+  // hiccup never deletes its local rows.
+  const pagesBySpaceId = new Map<string, ConfluencePageMeta[]>();
+  const listFailedSpaceIds = new Set<string>();
+  for (const space of spaces) {
+    try {
+      const pages = await listPages(cloudId, space.id, token);
+      pagesBySpaceId.set(space.id, pages);
+    } catch (err) {
+      logger.error({ err, spaceKey: space.key }, "Failed to list pages, skipping space");
+      listFailedSpaceIds.add(space.id);
+      partialErrors.push({
+        kind: "space_list_pages",
+        spaceId: space.id,
+        spaceKey: space.key,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  // Phase 2: reconcile deletions + moves before any upserts. Critical for
+  // the move case: ConfluencePage.docSourceId is @unique, so the new row in
+  // space Y cannot claim the docSourceId until the old row in space X
+  // releases it. Doing the cleanup here also handles space deletions and
+  // page deletions atomically.
+  await reconcileDeletions({ orgId, spaces, pagesBySpaceId, listFailedSpaceIds });
+
   for (const space of spaces) {
     const dbSpace = await prisma.confluenceSpace.upsert({
       where: { orgId_confluenceSpaceId: { orgId, confluenceSpaceId: space.id } },
       create: { orgId, confluenceSpaceId: space.id, key: space.key, name: space.name, type: space.type },
-      update: { name: space.name, type: space.type },
+      // `key` can change when an admin renames the space slug. Without
+      // updating it, local rows drift from Confluence and any spaceKey-
+      // filtered query (freshness pages, coverage gaps) silently misses.
+      update: { key: space.key, name: space.name, type: space.type },
     });
 
-    let pages;
-    try {
-      pages = await listPages(cloudId, space.id, token);
-    } catch (err) {
-      logger.error({ err, spaceKey: space.key }, "Failed to list pages, skipping space");
-      continue;
-    }
+    const pages = pagesBySpaceId.get(space.id);
+    if (!pages) continue; // listPages failed for this space; already logged
 
     logger.info({ spaceKey: space.key, pageCount: pages.length }, "Upserting pages");
 
@@ -133,6 +196,12 @@ async function runIngest(job: Job<IngestConfluencePayload>) {
               }
             } catch (err) {
               logger.warn({ err, pageId: page.id }, "Failed to fetch page content, skipping");
+              partialErrors.push({
+                kind: "page_content_fetch",
+                pageId: page.id,
+                spaceKey: space.key,
+                message: err instanceof Error ? err.message : String(err),
+              });
             }
           }
 
@@ -199,9 +268,27 @@ async function runIngest(job: Job<IngestConfluencePayload>) {
     }
   }
 
+  // Heal any system-generated linkage that was lost since the last sync
+  // (most commonly: ConfluencePage cascade-deleted by reconcile when
+  // listPages excluded drafts; Repository row recreated with a new UUID
+  // after a delete+re-add cycle, leaving DocCodeMatch.repoId set null).
+  // Idempotent — no-op when the chain is already intact.
+  await backfillGeneratedDocLinks({ orgId });
+
   await prisma.confluenceConnection.update({
     where: { orgId },
-    data: { lastSyncedAt: new Date(), syncStage: "linking" },
+    data: {
+      lastSyncedAt: new Date(),
+      syncStage: "linking",
+      // Persist accumulated warnings. NULL clears any leftover summary from
+      // the previous run (covers the "fixed it on retry" case). The
+      // stage-transition `useEffect` on the frontend reads this on the
+      // ingesting→linking edge — earlier than waiting for `done`, so warnings
+      // surface as soon as we know about them.
+      syncErrorSummary: partialErrors.length
+        ? (partialErrors as unknown as Prisma.InputJsonValue)
+        : Prisma.JsonNull,
+    },
   });
 
   // Dispatch link-docs-to-code job
@@ -214,4 +301,342 @@ async function runIngest(job: Job<IngestConfluencePayload>) {
   await llmQueue.close();
 
   logger.info({ orgId }, "Confluence ingestion complete");
+}
+
+/**
+ * Remove local rows that no longer match upstream state.
+ *
+ * Three reconciliations happen here, in dependency order:
+ *
+ *  1. **Page moves** — a ConfluencePage whose `confluencePageId` now lives in
+ *     a different upstream space. We delete the stale row in the old space so
+ *     its hold on `ConfluencePage.docSourceId` (a global @unique column) is
+ *     released before the new-space upsert tries to claim it. Without this,
+ *     the upsert fails with P2002 and the whole sync rolls over.
+ *
+ *  2. **Page deletions** — within each space whose listPages succeeded,
+ *     drop local pages whose `confluencePageId` is no longer in upstream.
+ *     We skip spaces whose listPages threw (listFailedSpaceIds) — a transient
+ *     API hiccup must never mass-delete local rows.
+ *
+ *  3. **Space deletions** — any local ConfluenceSpace whose
+ *     `confluenceSpaceId` is no longer in upstream is deleted, cascading its
+ *     pages. We only do this when listSpaces itself succeeded (caller guards
+ *     by virtue of having returned a list at all — listSpaces throws on
+ *     failure and bubbles up before we get here).
+ *
+ * DocSource rows are intentionally NOT deleted here. They live independently
+ * of ConfluencePage and may be re-attached on the very next upsert
+ * (e.g. page move) — deleting would cascade DocCodeMatch/FreshnessState/
+ * proposals, losing reviewer work. The orphan-DocSource case is handled
+ * downstream by retention reaping if it ever becomes a real issue.
+ */
+async function reconcileDeletions(args: {
+  orgId: string;
+  spaces: ConfluenceSpaceMeta[];
+  pagesBySpaceId: Map<string, ConfluencePageMeta[]>;
+  listFailedSpaceIds: Set<string>;
+}): Promise<void> {
+  const { orgId, spaces, pagesBySpaceId, listFailedSpaceIds } = args;
+
+  const upstreamSpaceIds = new Set(spaces.map((s) => s.id));
+
+  // Resolve upstream confluenceSpaceId → upstream pageIds, then translate to
+  // local UUIDs in one query. Avoids a per-space round-trip.
+  const localSpaces = await prisma.confluenceSpace.findMany({
+    where: { orgId },
+    select: { id: true, confluenceSpaceId: true },
+  });
+  const localSpaceIdByConfluenceId = new Map(
+    localSpaces.map((s) => [s.confluenceSpaceId, s.id]),
+  );
+
+  // Build a global view: upstream pageId → upstream confluenceSpaceId.
+  // Used by the move-detection query below.
+  const upstreamSpaceIdByPageId = new Map<string, string>();
+  for (const [confluenceSpaceId, pages] of pagesBySpaceId) {
+    for (const p of pages) {
+      upstreamSpaceIdByPageId.set(p.id, confluenceSpaceId);
+    }
+  }
+
+  // (1 + 2) — gather every local page in every space whose listPages
+  // succeeded, then categorize: kept / moved / deleted.
+  const reconciledLocalSpaceIds: string[] = [];
+  for (const space of spaces) {
+    if (listFailedSpaceIds.has(space.id)) continue;
+    const localSpaceId = localSpaceIdByConfluenceId.get(space.id);
+    if (!localSpaceId) continue; // brand-new space, nothing to reconcile
+    reconciledLocalSpaceIds.push(localSpaceId);
+  }
+
+  if (reconciledLocalSpaceIds.length > 0) {
+    // Pull `status` so we can keep AI-generated drafts. Confluence v2's bulk
+    // listing endpoints (BulkFetchAllowedPageStatus = ARCHIVED|CURRENT|
+    // DELETED|TRASHED) cannot return drafts at all — so a draft is ALWAYS
+    // "missing upstream" from the listPages perspective. Treating that as
+    // "delete locally" wipes out every doc the user generated through
+    // AntAtlas. Drafts are owned by us; we leave them alone here. If a user
+    // explicitly trashes a draft via Confluence's UI it'd come back as
+    // status=trashed via the bulk endpoint (or fall off entirely), which is
+    // handled by a future direct-fetch verification pass — out of scope here.
+    const localPages = await prisma.confluencePage.findMany({
+      where: { spaceId: { in: reconciledLocalSpaceIds } },
+      select: { id: true, spaceId: true, confluencePageId: true, status: true },
+    });
+
+    const idsToDelete: string[] = [];
+    for (const lp of localPages) {
+      if (lp.status === "draft") continue; // owned-by-us; bulk listing can't see it
+      const upstreamConfluenceSpaceId = upstreamSpaceIdByPageId.get(lp.confluencePageId);
+      if (upstreamConfluenceSpaceId === undefined) {
+        // Page deleted upstream (we know listPages succeeded for lp.spaceId
+        // because lp.spaceId ∈ reconciledLocalSpaceIds).
+        idsToDelete.push(lp.id);
+        continue;
+      }
+      const upstreamLocalSpaceId = localSpaceIdByConfluenceId.get(upstreamConfluenceSpaceId);
+      if (upstreamLocalSpaceId && upstreamLocalSpaceId !== lp.spaceId) {
+        // Page moved to a different space — drop the stale row so the new
+        // space's upsert can take ownership of the docSourceId.
+        idsToDelete.push(lp.id);
+      }
+    }
+
+    if (idsToDelete.length > 0) {
+      logger.info(
+        { orgId, count: idsToDelete.length },
+        "Reconciling: deleting moved/deleted Confluence pages",
+      );
+      await prisma.confluencePage.deleteMany({ where: { id: { in: idsToDelete } } });
+    }
+  }
+
+  // (3) Space deletions. Cascade drops pages, freshness scores, etc.
+  const staleSpaces = localSpaces.filter((s) => !upstreamSpaceIds.has(s.confluenceSpaceId));
+  if (staleSpaces.length > 0) {
+    logger.info(
+      { orgId, count: staleSpaces.length, ids: staleSpaces.map((s) => s.confluenceSpaceId) },
+      "Reconciling: deleting Confluence spaces no longer upstream",
+    );
+    await prisma.confluenceSpace.deleteMany({
+      where: { id: { in: staleSpaces.map((s) => s.id) } },
+    });
+  }
+}
+
+/**
+ * Restore the system-generated linkage chain (DocCodeRef + DocSource +
+ * DocCodeMatch) for every `DocGeneration(status='created')` whose
+ * underlying ConfluencePage now exists locally. Two failure modes this
+ * heals:
+ *
+ *  1. **Lost ConfluencePage** — the page was cascade-deleted from a
+ *     prior reconcile pass (e.g. before listPages was extended to include
+ *     drafts). The cascade also removed DocCodeRef + FreshnessScore.
+ *     `DocSource` and `DocCodeMatch` survived (they hang off the
+ *     `externalId`-keyed DocSource, which has no FK to ConfluencePage),
+ *     but the match's `repoId` was likely SetNull'd because the
+ *     Repository row was deleted-and-re-added elsewhere.
+ *
+ *  2. **Repository UUID drift** — `ingestRepos` deletes repos no longer
+ *     accessible via the GitHub App, then re-adds them on the next sync.
+ *     The new row gets a fresh UUID; every `DocCodeMatch.repoId` that
+ *     pointed at the old UUID is SetNull'd by Prisma's onDelete handler.
+ *     `DocGeneration.repoId` is NOT a FK so it carries the stale UUID,
+ *     but the title pattern (`<repoName> — Technical Documentation`)
+ *     gives us a recovery path: resolve `repoName` to the current
+ *     Repository row by `name`.
+ *
+ * Idempotent: re-running on an already-healed chain produces no writes
+ * beyond the `update: {}` upsert no-op (Prisma still emits an UPDATE in
+ * some cases, but the row data is unchanged).
+ */
+async function backfillGeneratedDocLinks(args: { orgId: string }): Promise<void> {
+  const { orgId } = args;
+
+  const gens = await prisma.docGeneration.findMany({
+    where: { orgId, status: "created", confluencePageId: { not: null } },
+    select: { id: true, repoId: true, confluencePageId: true, spaceId: true, title: true },
+  });
+  if (gens.length === 0) return;
+
+  let healed = 0;
+  for (const gen of gens) {
+    const confluencePageId = gen.confluencePageId!;
+    let page = await prisma.confluencePage.findFirst({
+      where: { confluencePageId, space: { orgId } },
+      select: { id: true, docSourceId: true },
+    });
+
+    if (!page) {
+      // ConfluencePage was cascade-deleted (the original symptom that
+      // started this whole investigation) AND Confluence v2's bulk listing
+      // refuses to surface drafts so the per-space upsert loop above
+      // can't bring it back either. Recreate the row directly from
+      // DocGeneration metadata. We DON'T need to hit Confluence at all
+      // here — generation already validated the page exists upstream
+      // when it set status='created', and the engine doesn't care about
+      // page body for the linkage decision (system_generated signal is
+      // metadata-only).
+      if (!gen.spaceId) continue; // no anchor to attach to; can't recreate
+      // Verify the destination space exists locally AND belongs to this
+      // org — the cross-tenant guard mirrors resolveRepoForGeneration.
+      const space = await prisma.confluenceSpace.findUnique({
+        where: { id: gen.spaceId },
+        select: { id: true, orgId: true },
+      });
+      if (!space || space.orgId !== orgId) continue;
+      page = await prisma.confluencePage.upsert({
+        where: {
+          spaceId_confluencePageId: { spaceId: gen.spaceId, confluencePageId },
+        },
+        create: {
+          spaceId: gen.spaceId,
+          confluencePageId,
+          title: gen.title,
+          status: "draft",
+          lastUpdatedAt: new Date(),
+        },
+        // The `upsert` is defensive — if a concurrent create raced us, we'd
+        // see the existing row here. Update its title/status to be consistent
+        // with the generation record so downstream queries stay sane.
+        update: { title: gen.title, status: "draft" },
+        select: { id: true, docSourceId: true },
+      });
+      logger.info(
+        { orgId, confluencePageId, title: gen.title },
+        "Backfill: recreated missing ConfluencePage for AI-drafted doc",
+      );
+    }
+
+    const repoId = await resolveRepoForGeneration(gen, orgId);
+    if (!repoId) continue; // no current repo to attribute the doc to
+
+    // ─── DocCodeRef (refType="generated") — surfaces isAiGenerated flag ──
+    const refId = `generated-${page.id}-${repoId}`;
+    await prisma.docCodeRef.upsert({
+      where: { id: refId },
+      create: {
+        id: refId,
+        pageId: page.id,
+        repoId,
+        refType: "generated",
+        refValue: gen.title,
+        confidence: 1.0,
+      },
+      update: {},
+    });
+
+    // ─── DocSource — the externalId-keyed parent of any match row ────────
+    const docSource = await prisma.docSource.upsert({
+      where: {
+        orgId_provider_externalId: {
+          orgId,
+          provider: "confluence",
+          externalId: confluencePageId,
+        },
+      },
+      create: {
+        orgId,
+        provider: "confluence",
+        externalId: confluencePageId,
+        title: gen.title,
+        lastSyncedAt: new Date(),
+      },
+      update: { title: gen.title, lastSyncedAt: new Date() },
+    });
+    if (!page.docSourceId) {
+      await prisma.confluencePage.update({
+        where: { id: page.id },
+        data: { docSourceId: docSource.id },
+      });
+    }
+
+    // ─── DocCodeMatch — `system_generated` is the strongest signal type;
+    //     decide() yields status='confirmed' with primaryRepoId set.
+    //     persistMatchDecision has a demotion guard that skips the upsert
+    //     when an existing row is already in HUMAN_LOCKED_STATUSES (confirmed
+    //     / rejected / deferred). That's correct for routine system re-
+    //     decisions but it ALSO blocks a benign repoId-rescue update when the
+    //     existing match was set to confirmed by an earlier system_generated
+    //     decision and then had its repoId SetNull'd by a Repository delete.
+    //
+    //     Split the work in two:
+    //       1. If a match already exists, do a targeted repoId update — no
+    //          status change, no MatchSignal rewrite. This rescues the very
+    //          common case (the MFE scenario) without touching trust.
+    //       2. Otherwise call persistMatchDecision normally to create the
+    //          full chain (match + signals + decision log).
+    const existingMatch = await prisma.docCodeMatch.findUnique({
+      where: { orgId_docSourceId: { orgId, docSourceId: docSource.id } },
+      select: { id: true, repoId: true },
+    });
+
+    if (existingMatch) {
+      if (existingMatch.repoId !== repoId) {
+        await prisma.docCodeMatch.update({
+          where: { id: existingMatch.id },
+          data: { repoId },
+        });
+      }
+    } else {
+      const signals = [
+        {
+          type: "system_generated" as const,
+          source: "doc-generator",
+          value: gen.title,
+          weight: 1.0,
+          repoId,
+          evidenceText: `AI-generated doc for ${gen.title}`,
+          evidenceLocation: "backfillGeneratedDocLinks",
+        },
+      ];
+      const decision = decide(signals);
+      await persistMatchDecision(prisma, {
+        orgId,
+        docSourceId: docSource.id,
+        signals,
+        decision,
+        reason: "backfill: re-establishing system_generated link after upstream/repo churn",
+      });
+    }
+    healed++;
+  }
+
+  if (healed > 0) {
+    logger.info({ orgId, count: healed }, "Backfilled generated-doc linkage");
+  }
+}
+
+/**
+ * Resolve the current Repository.id for a DocGeneration. Two-step
+ * fallback chain:
+ *   1. DocGeneration.repoId still points at an existing Repository → use it.
+ *   2. Title pattern `<repoName> — *` resolves a Repository by name in this org.
+ * Returns null when neither succeeds; the caller skips the heal.
+ */
+async function resolveRepoForGeneration(
+  gen: { repoId: string | null; title: string },
+  orgId: string,
+): Promise<string | null> {
+  if (gen.repoId) {
+    const repo = await prisma.repository.findUnique({ where: { id: gen.repoId } });
+    if (repo && repo.orgId === orgId) return repo.id;
+  }
+  // Title format produced by generateDocs: "${repo.name} — Technical Documentation".
+  // Use the EM-DASH (U+2014) as the delimiter — matches what generateDocs writes
+  // and avoids false-positive matches on titles that happen to contain " - ".
+  const idx = gen.title.indexOf(" — ");
+  if (idx > 0) {
+    const repoName = gen.title.slice(0, idx).trim();
+    if (repoName) {
+      const repo = await prisma.repository.findFirst({
+        where: { orgId, name: repoName },
+        select: { id: true },
+      });
+      if (repo) return repo.id;
+    }
+  }
+  return null;
 }

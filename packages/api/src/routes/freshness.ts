@@ -13,6 +13,43 @@ import { confluenceQueue } from "../services/queue.service.js";
 
 const prisma = new PrismaClient();
 
+// S4.1 — server-built one-liner the dashboard row renders verbatim. Keep the
+// wording centralised here so the frontend doesn't have to re-derive it (and
+// so we can adjust phrasing later without a frontend release). Returns null
+// when there's nothing meaningful to surface.
+function buildTriggerSummary(
+  events: Array<{ commitHeadline: string | null; repo: { name: string }; authoredAt: Date }>,
+  signals: Array<{ changeType: string; pointer: string }>,
+): string | null {
+  if (signals.length === 0 && events.length === 0) return null;
+  const ago = (when: Date): string => {
+    const ms = Date.now() - when.getTime();
+    const days = Math.floor(ms / (24 * 60 * 60 * 1000));
+    if (days <= 0) return "today";
+    if (days === 1) return "1d ago";
+    return `${days}d ago`;
+  };
+
+  // Spec signals are the more specific surface — prefer them when present.
+  if (signals.length > 0) {
+    const top = signals[0]!;
+    if (signals.length === 1) {
+      return `${top.changeType} at ${top.pointer}`;
+    }
+    return `${top.changeType} at ${top.pointer} (+${signals.length - 1} more)`;
+  }
+
+  // Otherwise fall back to commit headlines.
+  const top = events[0]!;
+  const headline = top.commitHeadline ?? "code change";
+  const where = top.repo.name;
+  const when = ago(top.authoredAt);
+  if (events.length === 1) {
+    return `${headline} in ${where} (${when})`;
+  }
+  return `${events.length} commits in ${where} (latest: ${when})`;
+}
+
 const pagesQuerySchema = z.object({
   score: z.enum(["fresh", "drifting", "stale", "dead"]).optional(),
   spaceKey: z.string().optional(),
@@ -147,36 +184,111 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         // Fetch ALL matches (any status) so we can expose matchId for the evidence panel,
         // then enforce the trust gate in-memory when deriving repoName. Doing both in one
         // query saves a round-trip vs. splitting trusted-only and matchId queries.
-        const [freshnessStates, matches] = docSourceIds.length
+        //
+        // S4.1 — also pull DocFreshnessStateTransition rows for these docSources so the
+        // dashboard's "stale since" badge can read the actual state-flip timestamp
+        // (FreshnessScore.createdAt lies whenever a re-compute happens without a
+        // state change). The transitions table is append-only; for the dashboard
+        // list we want the MOST RECENT transition per docSource.
+        const [freshnessStates, matches, transitions] = docSourceIds.length
           ? await Promise.all([
               prisma.docFreshnessState.findMany({
                 where: { orgId: request.org.id, docSourceId: { in: docSourceIds } },
-                select: { docSourceId: true, state: true, reason: true },
+                select: {
+                  docSourceId: true,
+                  state: true,
+                  reason: true,
+                  // S4.1 — evidence pointer arrays for the trigger summary + hover preview
+                  evidenceEventIds: true,
+                  evidenceSignalIds: true,
+                },
               }),
               prisma.docCodeMatch.findMany({
                 where: {
                   orgId: request.org.id,
                   docSourceId: { in: docSourceIds },
                 },
-                select: { id: true, docSourceId: true, status: true, repo: { select: { name: true } } },
+                // S4.1 — surface score (0-100) as matchConfidence on the response;
+                // the dashboard chip needs it to render `auto-link 0.62 ⚠`.
+                select: {
+                  id: true,
+                  docSourceId: true,
+                  status: true,
+                  score: true,
+                  repo: { select: { name: true } },
+                },
+              }),
+              prisma.docFreshnessStateTransition.findMany({
+                where: { orgId: request.org.id, docSourceId: { in: docSourceIds } },
+                orderBy: { transitionedAt: "desc" },
+                select: { docSourceId: true, toState: true, transitionedAt: true },
               }),
             ])
-          : [[], []];
+          : [[], [], []];
         const stateByDocSourceId = new Map(
-          freshnessStates.map((s) => [s.docSourceId, { state: s.state, reason: s.reason }]),
+          freshnessStates.map((s) => [
+            s.docSourceId,
+            { state: s.state, reason: s.reason, evidenceEventIds: s.evidenceEventIds, evidenceSignalIds: s.evidenceSignalIds },
+          ]),
         );
         // The (orgId, docSourceId) compound unique on DocCodeMatch already
         // makes this a 1:1 mapping; the dedupe-on-insert is defensive only
         // (cheaper than a second round-trip if a duplicate ever leaks in).
-        const matchByDocSourceId = new Map<string, { id: string; status: MatchStatus; repoName: string | null }>();
+        const matchByDocSourceId = new Map<string, { id: string; status: MatchStatus; score: number | null; repoName: string | null }>();
         for (const m of matches) {
           if (matchByDocSourceId.has(m.docSourceId)) continue;
           matchByDocSourceId.set(m.docSourceId, {
             id: m.id,
             status: m.status,
+            score: m.score,
             repoName: m.repo?.name ?? null,
           });
         }
+        // The transitions are pre-sorted DESC; keep only the first hit per docSource.
+        const latestTransitionByDocSourceId = new Map<string, { toState: string; transitionedAt: Date }>();
+        for (const t of transitions) {
+          if (latestTransitionByDocSourceId.has(t.docSourceId)) continue;
+          latestTransitionByDocSourceId.set(t.docSourceId, {
+            toState: t.toState,
+            transitionedAt: t.transitionedAt,
+          });
+        }
+
+        // S4.1 — resolve top-N evidence rows for triggerSummary + hover preview.
+        // We cap per docSource and globally to keep the payload bounded.
+        const TOP_EVIDENCE_PER_DOC = 3;
+        const allEventIds: string[] = [];
+        const allSignalIds: string[] = [];
+        for (const dfs of freshnessStates) {
+          for (const id of (dfs.evidenceEventIds ?? []).slice(0, TOP_EVIDENCE_PER_DOC)) allEventIds.push(id);
+          for (const id of (dfs.evidenceSignalIds ?? []).slice(0, TOP_EVIDENCE_PER_DOC)) allSignalIds.push(id);
+        }
+        const [evidenceEvents, evidenceSignals] = await Promise.all([
+          allEventIds.length > 0
+            ? prisma.repoChangeEvent.findMany({
+                where: { id: { in: allEventIds }, orgId: request.org.id },
+                select: {
+                  id: true,
+                  commitSha: true,
+                  commitHeadline: true,
+                  authorLogin: true,
+                  authoredAt: true,
+                  repo: { select: { name: true } },
+                },
+              })
+            : Promise.resolve([] as Array<{
+                id: string; commitSha: string; commitHeadline: string | null;
+                authorLogin: string | null; authoredAt: Date; repo: { name: string };
+              }>),
+          allSignalIds.length > 0
+            ? prisma.specChangeSignal.findMany({
+                where: { id: { in: allSignalIds }, orgId: request.org.id },
+                select: { id: true, changeType: true, pointer: true },
+              })
+            : Promise.resolve([] as Array<{ id: string; changeType: MatchStatus | string; pointer: string }>),
+        ]);
+        const eventById = new Map(evidenceEvents.map((e) => [e.id, e]));
+        const signalById = new Map(evidenceSignals.map((s) => [s.id, s]));
 
         const siteUrl = confluenceConn?.siteUrl ?? "";
 
@@ -184,9 +296,24 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
           items: items.map((item) => {
             const dfs = item.page.docSourceId ? stateByDocSourceId.get(item.page.docSourceId) : undefined;
             const match = item.page.docSourceId ? matchByDocSourceId.get(item.page.docSourceId) : undefined;
+            const latestTransition = item.page.docSourceId ? latestTransitionByDocSourceId.get(item.page.docSourceId) : undefined;
             // Trust gate: only auto_linked/confirmed matches surface a repo badge.
             const repoName =
               match && isDisplayTrusted(match.status) ? match.repoName : null;
+
+            // S4.1 — resolve this row's top evidence + build a server-side
+            // triggerSummary one-liner. The frontend renders the string
+            // verbatim so the wording is centralised here.
+            const topEventIds = (dfs?.evidenceEventIds ?? []).slice(0, 3);
+            const topSignalIds = (dfs?.evidenceSignalIds ?? []).slice(0, 3);
+            const topEvents = topEventIds
+              .map((id) => eventById.get(id))
+              .filter((e): e is NonNullable<typeof e> => Boolean(e));
+            const topSignals = topSignalIds
+              .map((id) => signalById.get(id))
+              .filter((s): s is NonNullable<typeof s> => Boolean(s));
+            const triggerSummary = buildTriggerSummary(topEvents, topSignals);
+
             return {
               id: item.id,
               pageId: item.pageId,
@@ -200,6 +327,10 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
               spaceName: item.page.space.name,
               matchId: match?.id ?? null,
               matchStatus: match?.status ?? null,
+              // S4.1 — matchConfidence is DocCodeMatch.score on a 0-100
+              // scale. Frontend renders the chip ("auto-link 0.62 ⚠") by
+              // dividing by 100. null when no match is attached.
+              matchConfidence: match?.score ?? null,
               repoName,
               isAiGenerated: item.page.docCodeRefs.some((r) => r.refType === "generated"),
               isDraft: item.page.status === "draft",
@@ -207,6 +338,25 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
               docLastUpdatedAt: item.docLastUpdatedAt?.toISOString() ?? null,
               codeLastChangedAt: item.codeLastChangedAt?.toISOString() ?? null,
               computedAt: item.computedAt.toISOString(),
+              // S4.1 — accurate "stale since" timestamp sourced from the
+              // append-only transition log, not from FreshnessScore.createdAt.
+              transitionedAt: latestTransition?.transitionedAt.toISOString() ?? null,
+              triggerSummary,
+              topEvidence: {
+                events: topEvents.map((e) => ({
+                  id: e.id,
+                  commitSha: e.commitSha,
+                  commitHeadline: e.commitHeadline,
+                  authorLogin: e.authorLogin,
+                  authoredAt: e.authoredAt.toISOString(),
+                  repoName: e.repo.name,
+                })),
+                signals: topSignals.map((s) => ({
+                  id: s.id,
+                  changeType: s.changeType,
+                  pointer: s.pointer,
+                })),
+              },
             };
           }),
           total,

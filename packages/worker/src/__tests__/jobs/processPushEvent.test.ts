@@ -61,6 +61,8 @@ describe("processPushEvent (P1.2b)", () => {
           parentSha: "before123",
           authorLogin: "alice",
           authoredAt: "2026-05-01T12:00:00Z",
+          commitKind: null,
+          commitHeadline: null,
           addedPaths: ["src/a.ts"],
           removedPaths: [],
           modifiedPaths: [],
@@ -70,6 +72,8 @@ describe("processPushEvent (P1.2b)", () => {
           parentSha: "c1",
           authorLogin: "alice",
           authoredAt: "2026-05-01T12:05:00Z",
+          commitKind: null,
+          commitHeadline: null,
           addedPaths: [],
           removedPaths: [],
           modifiedPaths: ["src/b.ts"],
@@ -294,18 +298,21 @@ describe("processPushEvent (P1.2b)", () => {
           sha: "c1", parentSha: null, authorLogin: null,
           authoredAt: "2026-05-01T12:00:00Z",
           commitKind: "feat",
+          commitHeadline: null,
           addedPaths: ["src/a.ts"], removedPaths: [], modifiedPaths: [],
         },
         {
           sha: "c2", parentSha: "c1", authorLogin: null,
           authoredAt: "2026-05-01T12:01:00Z",
           commitKind: "refactor",
+          commitHeadline: null,
           addedPaths: [], removedPaths: [], modifiedPaths: ["src/b.ts"],
         },
         {
           sha: "c3", parentSha: "c2", authorLogin: null,
           authoredAt: "2026-05-01T12:02:00Z",
           commitKind: null,                                  // unparseable / missing
+          commitHeadline: null,
           addedPaths: [], removedPaths: [], modifiedPaths: ["src/c.ts"],
         },
       ],
@@ -318,6 +325,42 @@ describe("processPushEvent (P1.2b)", () => {
       { sha: "c1", kind: "feat" },
       { sha: "c2", kind: "refactor" },
       { sha: "c3", kind: null },
+    ]);
+  });
+
+  // S1.1 — RepoChangeEvent.commitHeadline is persisted from PushCommit.commitHeadline
+  // (extracted at the route boundary via truncateCommitHeadline). The worker is a
+  // pass-through; the headline is the writer-side input for the freshness LLM summary.
+  it("persists commitHeadline from each PushCommit on the RepoChangeEvent row (S1.1)", async () => {
+    const prisma = getMockPrisma();
+    const job = makeJob({
+      ...BASE,
+      commits: [
+        {
+          sha: "c1", parentSha: null, authorLogin: null,
+          authoredAt: "2026-05-01T12:00:00Z",
+          commitKind: "feat",
+          commitHeadline: "feat: add /widgets endpoint",
+          addedPaths: ["src/a.ts"], removedPaths: [], modifiedPaths: [],
+        },
+        {
+          sha: "c2", parentSha: "c1", authorLogin: null,
+          authoredAt: "2026-05-01T12:01:00Z",
+          commitKind: null,
+          commitHeadline: null,                              // missing message
+          addedPaths: [], removedPaths: [], modifiedPaths: ["src/b.ts"],
+        },
+      ],
+    });
+
+    await processPushEvent(job);
+
+    const calls = prisma.repoChangeEvent.upsert.mock.calls.map((c) => c[0]);
+    expect(
+      calls.map((c) => ({ sha: c.create.commitSha, headline: c.create.commitHeadline })),
+    ).toEqual([
+      { sha: "c1", headline: "feat: add /widgets endpoint" },
+      { sha: "c2", headline: null },
     ]);
   });
 });

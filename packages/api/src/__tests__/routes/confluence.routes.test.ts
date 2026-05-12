@@ -1,8 +1,9 @@
 import { vi, describe, it, expect, beforeEach } from "vitest";
 
 const mockPrisma = vi.hoisted(() => ({
-  organization: { findFirst: vi.fn(), create: vi.fn() },
+  organization: { findFirst: vi.fn(), findUnique: vi.fn(), create: vi.fn() },
   confluenceConnection: { findFirst: vi.fn(), findUnique: vi.fn(), upsert: vi.fn() },
+  confluenceSpace: { findMany: vi.fn() },
   // stubs for other routes
   repository: { findMany: vi.fn(), findFirst: vi.fn() },
   gitHubConnection: { findFirst: vi.fn(), upsert: vi.fn(), findUnique: vi.fn() },
@@ -149,6 +150,237 @@ describe("GET /api/v1/confluence/status", () => {
     expect(body.connected).toBe(true);
     expect(body.siteUrl).toBe("https://acme.atlassian.net");
     expect(body.lastSyncedAt).toBeDefined();
+    await app.close();
+  });
+
+  // Sprint item 4 — multi-org: when Clerk reports an active org id, the
+  // status endpoint must resolve THAT org, not the first one owned by the
+  // Clerk user. Regression suite for the silent wrong-org payload that
+  // multi-org Clerk users could otherwise hit.
+  it("multi-org: resolves by Clerk-active orgId, not 'first org owned by user'", async () => {
+    const CLERK_ORG_B = "clerk_org_B";
+    const ORG_B = {
+      ...MOCK_ORG,
+      id: "org-B",
+      name: "Beta Corp",
+      clerkOrgId: CLERK_ORG_B,
+    };
+    const CONNECTION_B = {
+      ...MOCK_CONNECTION,
+      orgId: "org-B",
+      siteUrl: "https://beta.atlassian.net",
+    };
+    // findFirst (the legacy fallback) would return ORG_A. The fix must
+    // NOT call findFirst when clerkOrgId is set — it must go straight to
+    // findUnique({ clerkOrgId }).
+    mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
+    mockPrisma.organization.findUnique.mockResolvedValue(ORG_B);
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue(CONNECTION_B);
+
+    const app = await buildTestServer({
+      getUserId: () => MOCK_USER_ID,
+      getClerkOrgId: () => CLERK_ORG_B,
+    });
+    const res = await app.inject({ method: "GET", url: "/api/v1/confluence/status" });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.connected).toBe(true);
+    expect(body.siteUrl).toBe("https://beta.atlassian.net");
+    // Hard guarantee: the wrong-org code path (findFirst by user) was not used.
+    expect(mockPrisma.organization.findFirst).not.toHaveBeenCalled();
+    expect(mockPrisma.organization.findUnique).toHaveBeenCalledWith({
+      where: { clerkOrgId: CLERK_ORG_B },
+    });
+    expect(mockPrisma.confluenceConnection.findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { orgId: "org-B" } }),
+    );
+    await app.close();
+  });
+
+  // Sprint item 3 — diagnostic endpoint. Verifies the four-way diff
+  // classification against a stubbed Atlassian response, so the user can
+  // verify "is my deleted space really still in the local DB" without SQL.
+  describe("GET /api/v1/confluence/spaces/diagnostic", () => {
+    let realFetch: typeof globalThis.fetch;
+    beforeEach(() => {
+      realFetch = globalThis.fetch;
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    function withFetchMock(handler: (url: string) => { ok: boolean; status?: number; body: unknown }) {
+      globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const r = handler(url);
+        return {
+          ok: r.ok,
+          status: r.status ?? (r.ok ? 200 : 500),
+          json: async () => r.body,
+        } as Response;
+      }) as typeof fetch;
+    }
+    const restoreFetch = () => { globalThis.fetch = realFetch; };
+
+    // Auth + org guards. The diagnostic endpoint sits behind both
+    // `authenticate` and `orgContext`, mirroring every other inside-this-block
+    // route. Without these guards an unauthenticated caller could probe DB
+    // shape via the response, and an unmapped-org caller could 500 on a null
+    // request.org. Both are easy regressions; both are blocked by these tests.
+    it("returns 401 without auth", async () => {
+      const app = await buildTestServer({ getUserId: () => null });
+      const res = await app.inject({ method: "GET", url: "/api/v1/confluence/spaces/diagnostic" });
+      expect(res.statusCode).toBe(401);
+      await app.close();
+    });
+
+    it("returns 404 ORG_NOT_FOUND when the user has no Organization (orgContext miss)", async () => {
+      // No clerkOrgId → falls through to findFirst → returns null → orgContext 404s.
+      mockPrisma.organization.findFirst.mockResolvedValue(null);
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({ method: "GET", url: "/api/v1/confluence/spaces/diagnostic" });
+      expect(res.statusCode).toBe(404);
+      expect(JSON.parse(res.body).error).toBe("ORG_NOT_FOUND");
+      // CRITICAL: must not have proceeded to the connection lookup or Atlassian.
+      expect(mockPrisma.confluenceConnection.findUnique).not.toHaveBeenCalled();
+      await app.close();
+    });
+
+    it("returns 404 when there is no Confluence connection for the org", async () => {
+      setupOrg();
+      mockPrisma.confluenceConnection.findUnique.mockResolvedValue(null);
+
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({
+        method: "GET",
+        url: "/api/v1/confluence/spaces/diagnostic",
+      });
+      expect(res.statusCode).toBe(404);
+      await app.close();
+    });
+
+    it("returns 503 TOKEN_EXPIRED instead of hitting Atlassian when the token is past expiry", async () => {
+      setupOrg();
+      mockPrisma.confluenceConnection.findUnique.mockResolvedValue({
+        cloudId: "cloud-x",
+        accessToken: "irrelevant",
+        tokenExpiresAt: new Date(Date.now() - 5 * 60_000), // 5min in the past
+      });
+
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({
+        method: "GET",
+        url: "/api/v1/confluence/spaces/diagnostic",
+      });
+      expect(res.statusCode).toBe(503);
+      expect(JSON.parse(res.body).error).toBe("TOKEN_EXPIRED");
+      await app.close();
+    });
+
+    it("classifies spaces into upstreamOnly / localOnly / renamed correctly", async () => {
+      setupOrg();
+      // Use a real encrypted token so decrypt() succeeds — the test setup
+      // sets ENCRYPTION_KEY to 64 hex chars so encrypt() works synchronously.
+      const { encrypt } = await import("@antatlas/shared");
+      const ENC_KEY = "a".repeat(64);
+      mockPrisma.confluenceConnection.findUnique.mockResolvedValue({
+        cloudId: "cloud-x",
+        accessToken: encrypt("real-token", ENC_KEY),
+        tokenExpiresAt: new Date(Date.now() + 60 * 60_000),
+      });
+      // Local has: sp-match (matches upstream), sp-renamed (upstream renamed it),
+      // sp-localonly (deleted upstream — this is the case the user keeps hitting).
+      mockPrisma.confluenceSpace.findMany.mockResolvedValue([
+        { id: "db-1", confluenceSpaceId: "sp-match", key: "ENG", name: "Engineering" },
+        { id: "db-2", confluenceSpaceId: "sp-renamed", key: "OLD", name: "Old Name" },
+        { id: "db-3", confluenceSpaceId: "sp-localonly", key: "GONE", name: "Vladislav Ozinkovsky" },
+      ]);
+      // Upstream has: sp-match (same), sp-renamed (new key+name), sp-upstreamonly (brand new).
+      withFetchMock(() => ({
+        ok: true,
+        body: {
+          results: [
+            { id: "sp-match", key: "ENG", name: "Engineering", type: "global", status: "current" },
+            { id: "sp-renamed", key: "PLATFORM", name: "Platform Eng", type: "global", status: "current" },
+            { id: "sp-upstreamonly", key: "NEW", name: "New space", type: "global", status: "current" },
+          ],
+          _links: {},
+        },
+      }));
+
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({
+        method: "GET",
+        url: "/api/v1/confluence/spaces/diagnostic",
+      });
+      restoreFetch();
+
+      expect(res.statusCode).toBe(200);
+      const body = JSON.parse(res.body);
+
+      // upstreamOnly: present upstream, missing locally — would be CREATED on next refresh.
+      expect(body.upstreamOnly).toEqual([
+        { confluenceSpaceId: "sp-upstreamonly", key: "NEW", name: "New space" },
+      ]);
+      // localOnly: present locally, missing upstream — would be DELETED on next refresh.
+      // This is the exact bucket that answers "my deleted space is still in the table".
+      expect(body.localOnly).toEqual([
+        { id: "db-3", confluenceSpaceId: "sp-localonly", key: "GONE", name: "Vladislav Ozinkovsky" },
+      ]);
+      // renamed: same id, different key/name — would be UPDATED on next refresh.
+      expect(body.renamed).toEqual([
+        {
+          confluenceSpaceId: "sp-renamed",
+          local: { key: "OLD", name: "Old Name" },
+          upstream: { key: "PLATFORM", name: "Platform Eng" },
+        },
+      ]);
+      // upstream/local: complete listings (smoke-check shape).
+      expect(body.upstream).toHaveLength(3);
+      expect(body.local).toHaveLength(3);
+
+      await app.close();
+    });
+
+    it("surfaces Atlassian errors as 502 instead of failing opaquely", async () => {
+      setupOrg();
+      const { encrypt } = await import("@antatlas/shared");
+      mockPrisma.confluenceConnection.findUnique.mockResolvedValue({
+        cloudId: "cloud-x",
+        accessToken: encrypt("real-token", "a".repeat(64)),
+        tokenExpiresAt: new Date(Date.now() + 60 * 60_000),
+      });
+      mockPrisma.confluenceSpace.findMany.mockResolvedValue([]);
+      withFetchMock(() => ({ ok: false, status: 503, body: {} }));
+
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({
+        method: "GET",
+        url: "/api/v1/confluence/spaces/diagnostic",
+      });
+      restoreFetch();
+
+      expect(res.statusCode).toBe(502);
+      expect(JSON.parse(res.body).error).toBe("ATLASSIAN_LIST_SPACES_FAILED");
+      await app.close();
+    });
+  });
+
+  it("multi-org: returns connected:false (not a fallback to another org) when active Clerk org has no local mapping", async () => {
+    // A user just switched to a Clerk org we have no local Organization for.
+    // The previous "first org owned by user" fallback would silently leak
+    // org A's payload here. Correct behaviour: connected:false.
+    mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
+    mockPrisma.organization.findUnique.mockResolvedValue(null);
+
+    const app = await buildTestServer({
+      getUserId: () => MOCK_USER_ID,
+      getClerkOrgId: () => "clerk_org_unmapped",
+    });
+    const res = await app.inject({ method: "GET", url: "/api/v1/confluence/status" });
+
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body).connected).toBe(false);
+    // Must NOT fall through to the wrong org.
+    expect(mockPrisma.organization.findFirst).not.toHaveBeenCalled();
     await app.close();
   });
 });

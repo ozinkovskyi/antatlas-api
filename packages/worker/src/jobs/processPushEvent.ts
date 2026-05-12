@@ -78,6 +78,10 @@ export async function processPushEvent(job: Job<ProcessPushEventPayload>) {
         // P2.8 — commitKind is parsed at the route boundary; nullable so
         // pre-P2.8 payloads still upsert cleanly.
         commitKind: commit.commitKind ?? null,
+        // S1.1 — commitHeadline is the trimmed (≤200 char) first line of
+        // the original commit message, captured at the route boundary.
+        // Read by computeFreshness when building the LLM summary input.
+        commitHeadline: commit.commitHeadline ?? null,
       },
       update: {},
       select: { id: true },

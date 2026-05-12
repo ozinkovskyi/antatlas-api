@@ -8,7 +8,7 @@ vi.mock("fs/promises", () => ({
 }));
 
 const mockPrisma = vi.hoisted(() => ({
-  organization: { findFirst: vi.fn(), create: vi.fn() },
+  organization: { findFirst: vi.fn(), findUnique: vi.fn(), create: vi.fn() },
   repository: { findFirst: vi.fn(), findMany: vi.fn(), deleteMany: vi.fn() },
   gitHubConnection: { findFirst: vi.fn(), upsert: vi.fn(), findUnique: vi.fn() },
   // required stubs for other routes
@@ -151,6 +151,39 @@ describe("GET /api/v1/github/status", () => {
     expect(body.accountLogin).toBe("acme");
     await app.close();
   });
+
+  // Sprint item 4 — multi-org: GitHub status must resolve the Clerk-active
+  // org via `resolveOrg`, not "first org owned by this Clerk user". A user
+  // with two orgs (one with GH connected, one without) would otherwise see
+  // the wrong connection status when switching orgs.
+  it("multi-org: resolves by Clerk-active orgId, not 'first org owned by user'", async () => {
+    const CLERK_ORG_B = "clerk_org_B";
+    const ORG_B = { ...MOCK_ORG, id: "org-B", name: "Beta Corp", clerkOrgId: CLERK_ORG_B };
+    const CONNECTION_B = { ...MOCK_CONNECTION, orgId: "org-B", accountLogin: "beta-corp" };
+    mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
+    mockPrisma.organization.findUnique.mockResolvedValue(ORG_B);
+    mockPrisma.gitHubConnection.findUnique.mockResolvedValue(CONNECTION_B);
+
+    const app = await buildTestServer({
+      getUserId: () => MOCK_USER_ID,
+      getClerkOrgId: () => CLERK_ORG_B,
+    });
+    const res = await app.inject({ method: "GET", url: "/api/v1/github/status" });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.connected).toBe(true);
+    expect(body.accountLogin).toBe("beta-corp");
+    // Hard guarantee: the wrong-org code path (findFirst by user) was not used.
+    expect(mockPrisma.organization.findFirst).not.toHaveBeenCalled();
+    expect(mockPrisma.organization.findUnique).toHaveBeenCalledWith({
+      where: { clerkOrgId: CLERK_ORG_B },
+    });
+    expect(mockPrisma.gitHubConnection.findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { orgId: "org-B" } }),
+    );
+    await app.close();
+  });
 });
 
 // ─── Manage URL ──────────────────────────────────────────────────────────────
@@ -192,6 +225,51 @@ describe("GET /api/v1/github/manage-url", () => {
     expect(res.statusCode).toBe(200);
     const { url } = JSON.parse(res.body);
     expect(url).toContain("github.com/settings/installations/999");
+    await app.close();
+  });
+
+  // Sprint item 4 — multi-org: this endpoint sits behind `orgContext`, so it
+  // must resolve the Clerk-active org via `findUnique({clerkOrgId})`. The
+  // GitHubConnection lookup must use THAT org's id, not the wrong one.
+  it("multi-org: uses Clerk-active org's GitHub connection, not 'first org owned by user'", async () => {
+    const CLERK_ORG_B = "clerk_org_B";
+    const ORG_B = { ...MOCK_ORG, id: "org-B", clerkOrgId: CLERK_ORG_B };
+    const CONNECTION_B = { ...MOCK_CONNECTION, orgId: "org-B", installationId: BigInt(42) };
+    mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG); // would be wrong
+    mockPrisma.organization.findUnique.mockResolvedValue(ORG_B);
+    mockPrisma.gitHubConnection.findUnique.mockResolvedValue(CONNECTION_B);
+
+    const app = await buildTestServer({
+      getUserId: () => MOCK_USER_ID,
+      getClerkOrgId: () => CLERK_ORG_B,
+    });
+    const res = await app.inject({ method: "GET", url: "/api/v1/github/manage-url" });
+
+    expect(res.statusCode).toBe(200);
+    const { url } = JSON.parse(res.body);
+    // installationId comes from CONNECTION_B (42), not MOCK_CONNECTION (999).
+    expect(url).toContain("github.com/settings/installations/42");
+    expect(mockPrisma.organization.findFirst).not.toHaveBeenCalled();
+    expect(mockPrisma.gitHubConnection.findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { orgId: "org-B" } }),
+    );
+    await app.close();
+  });
+
+  it("multi-org: returns 404 when active Clerk org has no local mapping (NO silent fallback to another org)", async () => {
+    mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG); // would leak wrong org
+    mockPrisma.organization.findUnique.mockResolvedValue(null);
+
+    const app = await buildTestServer({
+      getUserId: () => MOCK_USER_ID,
+      getClerkOrgId: () => "clerk_org_unmapped",
+    });
+    const res = await app.inject({ method: "GET", url: "/api/v1/github/manage-url" });
+
+    expect(res.statusCode).toBe(404);
+    expect(mockPrisma.organization.findFirst).not.toHaveBeenCalled();
+    // Must NOT have hit the GitHub connection of any other org.
+    expect(mockPrisma.gitHubConnection.findUnique).not.toHaveBeenCalled();
     await app.close();
   });
 });
@@ -469,12 +547,80 @@ describe("POST /api/v1/webhooks/github", () => {
       { sha: "c2sha", commitKind: "refactor" },
       { sha: "c3sha", commitKind: null },
     ]);
-    // Trust note: the full commit message is NOT forwarded — the route
-    // trims it to the parsed kind only. Spot-check that the body of c2
-    // ("Long body that must be ignored") doesn't show up anywhere.
+    // Trust note: the body of c2 ("Long body that must be ignored") must
+    // never appear in the enqueued payload. S1.1 forwards the trimmed
+    // headline (≤200 chars) only, not the body.
     const enqueuedJson = JSON.stringify(enqueued);
     expect(enqueuedJson).not.toContain("Long body");
     expect(enqueuedJson).not.toContain("ignored");
+    await app.close();
+  });
+
+  // S1.1 — the trimmed commit headline is forwarded alongside commitKind
+  // so the freshness LLM summary has real intent instead of "(see GitHub
+  // for message)". Body is still dropped.
+  it("forwards trimmed commitHeadline (≤200 chars, first line only) to the worker (S1.1)", async () => {
+    const repo = { id: "repo-1", orgId: "org-1", githubRepoId: BigInt(555) };
+    mockPrisma.repository.findFirst.mockResolvedValue(repo);
+
+    const longHeadline = "fix: " + "x".repeat(300);          // 305 chars total
+    const payload = JSON.stringify({
+      ref: "refs/heads/main",
+      before: "before",
+      after: "c3sha",
+      commits: [
+        {
+          id: "c1sha",
+          message: "feat: add /widgets endpoint\n\nBody that must be dropped",
+          timestamp: "2026-05-01T12:00:00Z",
+          author: { name: "Alice", username: "alice" },
+          added: ["src/a.ts"], removed: [], modified: [],
+        },
+        {
+          id: "c2sha",
+          // missing `message` — must produce null headline
+          timestamp: "2026-05-01T12:01:00Z",
+          author: { name: "Alice", username: "alice" },
+          added: [], removed: [], modified: ["src/b.ts"],
+        },
+        {
+          id: "c3sha",
+          message: longHeadline,
+          timestamp: "2026-05-01T12:02:00Z",
+          author: { name: "Alice", username: "alice" },
+          added: [], removed: [], modified: ["src/c.ts"],
+        },
+      ],
+      head_commit: null,
+      repository: { id: 555, name: "api-service", full_name: "acme/api-service" },
+    });
+
+    const app = await buildTestServer();
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/webhooks/github",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": "push",
+        "x-hub-signature-256": sign(payload),
+      },
+      payload,
+    });
+
+    expect(res.statusCode).toBe(200);
+    const enqueued = mockQueueAdd.mock.calls.find((c) => c[0] === "process-push-event")![1] as {
+      commits: Array<{ sha: string; commitHeadline: string | null }>;
+    };
+    expect(
+      enqueued.commits.map((c) => ({ sha: c.sha, headline: c.commitHeadline })),
+    ).toEqual([
+      { sha: "c1sha", headline: "feat: add /widgets endpoint" },
+      { sha: "c2sha", headline: null },
+      { sha: "c3sha", headline: longHeadline.slice(0, 200) },
+    ]);
+    // Body never leaks.
+    const enqueuedJson = JSON.stringify(enqueued);
+    expect(enqueuedJson).not.toContain("Body that must be dropped");
     await app.close();
   });
 
@@ -959,6 +1105,130 @@ describe("POST /api/v1/github/sync-repos — only sync newly-added repos", () =>
     expect(res.statusCode).toBe(409);
     expect(mockQueueAdd).not.toHaveBeenCalled();
     expect(mockListInstallationRepos).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  // Sprint item 4 — sync-repos sits behind `orgContext`. A multi-org user
+  // switched to Clerk org B must trigger ingestion for org B's installation,
+  // not for the first-org-they-created. This is the tightest case because
+  // sync-repos has the most downstream effects (creates SyncJob, enqueues
+  // worker job with `orgId` payload — a wrong orgId would silently scribble
+  // someone else's repos).
+  it("multi-org: scopes every Prisma write + queue payload to the Clerk-active org", async () => {
+    const CLERK_ORG_B = "clerk_org_B";
+    const ORG_B = { ...MOCK_ORG, id: "org-B", clerkOrgId: CLERK_ORG_B };
+    const CONNECTION_B = { ...MOCK_CONNECTION, orgId: "org-B", installationId: BigInt(42) };
+    mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG); // would be WRONG
+    mockPrisma.organization.findUnique.mockResolvedValue(ORG_B);
+    mockPrisma.gitHubConnection.findUnique.mockResolvedValue(CONNECTION_B);
+    mockPrisma.syncJob.findFirst.mockResolvedValue(null);
+    mockPrisma.syncJob.create.mockResolvedValue({ id: "sj-B" });
+    mockListInstallationRepos.mockResolvedValue([
+      { id: 777, name: "n", full_name: "beta/n", default_branch: "main", language: "rs" },
+    ]);
+    mockPrisma.repository.findMany
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([]);
+    mockGetInstallationToken.mockResolvedValue("ghs_token_B");
+
+    const app = await buildTestServer({
+      getUserId: () => MOCK_USER_ID,
+      getClerkOrgId: () => CLERK_ORG_B,
+    });
+    const res = await app.inject({ method: "POST", url: "/api/v1/github/sync-repos", payload: {} });
+
+    expect(res.statusCode).toBe(200);
+    // Every DB read+write tied to the run must carry org-B's id, not org-A's.
+    expect(mockPrisma.organization.findFirst).not.toHaveBeenCalled();
+    expect(mockPrisma.gitHubConnection.findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { orgId: "org-B" } }),
+    );
+    expect(mockPrisma.syncJob.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ orgId: "org-B" }) }),
+    );
+    expect(mockPrisma.syncJob.create).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ orgId: "org-B", scope: "org" }) }),
+    );
+    // The worker payload must carry org-B's orgId (cross-tenant data corruption
+    // would happen if it carried "org-1" here).
+    const enqueued = mockQueueAdd.mock.calls.find((c) => c[0] === "ingest-repos");
+    expect(enqueued).toBeDefined();
+    expect(enqueued![1]).toMatchObject({
+      orgId: "org-B",
+      installationId: 42,
+      githubRepoIds: ["777"],
+    });
+    await app.close();
+  });
+
+  it("multi-org: returns 404 (NO worker enqueue, NO SyncJob row) when active Clerk org has no local mapping", async () => {
+    mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
+    mockPrisma.organization.findUnique.mockResolvedValue(null);
+
+    const app = await buildTestServer({
+      getUserId: () => MOCK_USER_ID,
+      getClerkOrgId: () => "clerk_org_unmapped",
+    });
+    const res = await app.inject({ method: "POST", url: "/api/v1/github/sync-repos", payload: {} });
+
+    expect(res.statusCode).toBe(404);
+    // Critical: must not silently enqueue against the wrong org.
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+    expect(mockPrisma.syncJob.create).not.toHaveBeenCalled();
+    expect(mockPrisma.gitHubConnection.findUnique).not.toHaveBeenCalled();
+    await app.close();
+  });
+});
+
+// ─── sync-status (behind orgContext after item 4 fix) ────────────────────────
+
+describe("GET /api/v1/github/sync-status", () => {
+  beforeEach(() => { vi.clearAllMocks(); });
+
+  it("multi-org: scopes the stale-job sweep AND the recent-jobs read to the Clerk-active org", async () => {
+    const CLERK_ORG_B = "clerk_org_B";
+    const ORG_B = { ...MOCK_ORG, id: "org-B", clerkOrgId: CLERK_ORG_B };
+    mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG); // would be WRONG
+    mockPrisma.organization.findUnique.mockResolvedValue(ORG_B);
+    mockPrisma.syncJob.updateMany.mockResolvedValue({ count: 0 });
+    mockPrisma.syncJob.findMany.mockResolvedValue([
+      { id: "sj-B-1", scope: "org", repoId: null, status: "completed", progress: null, error: null, startedAt: new Date(), completedAt: new Date() },
+    ]);
+
+    const app = await buildTestServer({
+      getUserId: () => MOCK_USER_ID,
+      getClerkOrgId: () => CLERK_ORG_B,
+    });
+    const res = await app.inject({ method: "GET", url: "/api/v1/github/sync-status" });
+
+    expect(res.statusCode).toBe(200);
+    expect(mockPrisma.organization.findFirst).not.toHaveBeenCalled();
+    // The stale-sweep updateMany must scope by org-B. Cross-tenant impact
+    // here is the worst kind: failing the wrong org's in-flight jobs.
+    expect(mockPrisma.syncJob.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ orgId: "org-B" }) }),
+    );
+    expect(mockPrisma.syncJob.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ orgId: "org-B" }) }),
+    );
+    await app.close();
+  });
+
+  it("multi-org: returns 404 (NO stale-job sweep) when active Clerk org has no local mapping", async () => {
+    mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
+    mockPrisma.organization.findUnique.mockResolvedValue(null);
+
+    const app = await buildTestServer({
+      getUserId: () => MOCK_USER_ID,
+      getClerkOrgId: () => "clerk_org_unmapped",
+    });
+    const res = await app.inject({ method: "GET", url: "/api/v1/github/sync-status" });
+
+    expect(res.statusCode).toBe(404);
+    // CRITICAL: a 404 must not accidentally sweep another org's jobs first.
+    expect(mockPrisma.syncJob.updateMany).not.toHaveBeenCalled();
+    expect(mockPrisma.syncJob.findMany).not.toHaveBeenCalled();
     await app.close();
   });
 });

@@ -1,10 +1,16 @@
 import type { FastifyInstance } from "fastify";
 import { PrismaClient } from "@prisma/client";
 import { z } from "zod";
-import { JOBS, SYNC_STATUS, SYNC_STALE_MINUTES, parseCommitKind } from "@antatlas/shared";
+import {
+  JOBS,
+  SYNC_STATUS,
+  SYNC_STALE_MINUTES,
+  parseCommitKind,
+  truncateCommitHeadline,
+} from "@antatlas/shared";
 import { generateInstallUrl, verifyWebhookSignature, getInstallationToken, getInstallation, listInstallationRepos } from "../services/github.service.js";
 import { githubQueue, webhookQueue } from "../services/queue.service.js";
-import { orgContext } from "../middleware/orgContext.js";
+import { orgContext, resolveOrg } from "../middleware/orgContext.js";
 import type {
   GitHubInstallationPayload,
   GitHubInstallationRepositoriesPayload,
@@ -129,18 +135,27 @@ export async function githubRoutes(fastify: FastifyInstance) {
       return reply.send({ url });
     });
 
+    // Sprint item 4 — `/github/status` uses `resolveOrg` (soft miss → returns
+    // {connected:false}) so a Clerk-multi-org user sees the *active* org's
+    // GitHub status, not "first org owned by this user".
     app.get("/api/v1/github/status", async (request, reply) => {
-      const org = await prisma.organization.findFirst({ where: { createdByClerkUserId: request.userId } });
+      const org = await resolveOrg(request);
       if (!org) return reply.send({ connected: false });
       const connection = await prisma.gitHubConnection.findUnique({ where: { orgId: org.id } });
       return reply.send({ connected: !!connection, accountLogin: connection?.accountLogin ?? null });
     });
+  });
+
+  // Sprint item 4 — the three endpoints below all 404 when there is no org,
+  // so they can safely sit behind `orgContext` (which does the same lookup
+  // and 404, but via the canonical multi-org-aware resolver).
+  fastify.register(async (app) => {
+    app.addHook("onRequest", app.authenticate);
+    app.addHook("onRequest", orgContext);
 
     // GET /api/v1/github/manage-url — URL to manage repo access on GitHub (opens in new tab)
     app.get("/api/v1/github/manage-url", async (request, reply) => {
-      const org = await prisma.organization.findFirst({ where: { createdByClerkUserId: request.userId } });
-      if (!org) return reply.code(404).send({ error: "Org not found" });
-      const connection = await prisma.gitHubConnection.findUnique({ where: { orgId: org.id } });
+      const connection = await prisma.gitHubConnection.findUnique({ where: { orgId: request.org.id } });
       if (!connection) return reply.code(404).send({ error: "GitHub not connected" });
       const url = `https://github.com/settings/installations/${connection.installationId}`;
       return reply.send({ url });
@@ -148,14 +163,12 @@ export async function githubRoutes(fastify: FastifyInstance) {
 
     // POST /api/v1/github/sync-repos — reconcile DB repos with current GitHub installation access
     app.post("/api/v1/github/sync-repos", async (request, reply) => {
-      const org = await prisma.organization.findFirst({ where: { createdByClerkUserId: request.userId } });
-      if (!org) return reply.code(404).send({ error: "Org not found" });
-      const connection = await prisma.gitHubConnection.findUnique({ where: { orgId: org.id } });
+      const connection = await prisma.gitHubConnection.findUnique({ where: { orgId: request.org.id } });
       if (!connection) return reply.code(400).send({ error: "GitHub not connected" });
 
       // Duplicate guard — reject if an org-wide sync is already active
       const existing = await prisma.syncJob.findFirst({
-        where: { orgId: org.id, scope: "org", status: SYNC_STATUS.ACTIVE },
+        where: { orgId: request.org.id, scope: "org", status: SYNC_STATUS.ACTIVE },
       });
       if (existing) return reply.code(409).send({ error: "Sync already in progress" });
 
@@ -174,7 +187,7 @@ export async function githubRoutes(fastify: FastifyInstance) {
       // candidate stale set so the response can surface it without
       // taking destructive action server-side.
       const allDbRepos = await prisma.repository.findMany({
-        where: { orgId: org.id },
+        where: { orgId: request.org.id },
         select: { id: true, githubRepoId: true },
       });
       const activeIdSet = new Set(activeIds.map((id) => id.toString()));
@@ -188,7 +201,7 @@ export async function githubRoutes(fastify: FastifyInstance) {
       // only the new githubRepoIds to the worker; existing repos are
       // untouched.
       const existingDbRepos = await prisma.repository.findMany({
-        where: { orgId: org.id, githubRepoId: { in: activeIds } },
+        where: { orgId: request.org.id, githubRepoId: { in: activeIds } },
         select: { githubRepoId: true },
       });
       const existingSet = new Set(existingDbRepos.map((r) => r.githubRepoId.toString()));
@@ -204,11 +217,11 @@ export async function githubRoutes(fastify: FastifyInstance) {
       const queued = newGithubRepoIds.length > 0;
       if (queued) {
         const syncJob = await prisma.syncJob.create({
-          data: { orgId: org.id, scope: "org" },
+          data: { orgId: request.org.id, scope: "org" },
         });
         syncJobId = syncJob.id;
         await githubQueue.add(JOBS.INGEST_REPOS, {
-          orgId: org.id,
+          orgId: request.org.id,
           installationId: Number(connection.installationId),
           syncJobId: syncJob.id,
           githubRepoIds: newGithubRepoIds,
@@ -216,7 +229,7 @@ export async function githubRoutes(fastify: FastifyInstance) {
       }
 
       const repos = await prisma.repository.findMany({
-        where: { orgId: org.id },
+        where: { orgId: request.org.id },
         orderBy: { updatedAt: "desc" },
         select: { id: true, name: true, fullName: true, language: true, fileCount: true, lastSyncedAt: true },
       });
@@ -236,18 +249,15 @@ export async function githubRoutes(fastify: FastifyInstance) {
 
     // GET /api/v1/github/sync-status — active/recent sync jobs for the org
     app.get("/api/v1/github/sync-status", async (request, reply) => {
-      const org = await prisma.organization.findFirst({ where: { createdByClerkUserId: request.userId } });
-      if (!org) return reply.code(404).send({ error: "Org not found" });
-
       // Mark stale active jobs (>10 min) as failed
       const staleThreshold = new Date(Date.now() - SYNC_STALE_MINUTES * 60_000);
       await prisma.syncJob.updateMany({
-        where: { orgId: org.id, status: SYNC_STATUS.ACTIVE, startedAt: { lt: staleThreshold } },
+        where: { orgId: request.org.id, status: SYNC_STATUS.ACTIVE, startedAt: { lt: staleThreshold } },
         data: { status: SYNC_STATUS.FAILED, error: "Timed out", completedAt: new Date() },
       });
 
       const jobs = await prisma.syncJob.findMany({
-        where: { orgId: org.id, startedAt: { gt: new Date(Date.now() - 24 * 60 * 60_000) } },
+        where: { orgId: request.org.id, startedAt: { gt: new Date(Date.now() - 24 * 60 * 60_000) } },
         orderBy: { startedAt: "desc" },
         take: 10,
         select: {
@@ -407,9 +417,11 @@ export async function githubRoutes(fastify: FastifyInstance) {
         parentSha: i === 0 ? beforeSha : pushPayload.commits[i - 1]!.id,
         authorLogin: c.author.username ?? null,
         authoredAt: c.timestamp,
-        // P2.8 — parse commit-kind from the headline only and discard
-        // the rest of the message at the route boundary.
+        // P2.8 — parse commit-kind from the headline.
         commitKind: parseCommitKind(c.message),
+        // S1.1 — keep the trimmed headline (≤200 chars). Body is dropped
+        // at the route boundary so we never enqueue source-content text.
+        commitHeadline: truncateCommitHeadline(c.message),
         addedPaths: c.added ?? [],
         removedPaths: c.removed ?? [],
         modifiedPaths: c.modified ?? [],

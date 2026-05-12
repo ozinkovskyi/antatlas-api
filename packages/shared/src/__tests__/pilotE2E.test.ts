@@ -153,9 +153,11 @@ describe("pilot end-to-end — ingest → link → freshness → proposal → re
       previousState: "fresh",
       newState: "drifting",
       changeSummary: "Code moved 5 days ahead of doc",
-      relatedCommits: [
-        { sha: "deadbeef1", message: "rename endpoint", author: "alice", date: "2026-01-06", repoName: "payments" },
-      ],
+      // S1.2 — relatedEventIds is a pointer array into RepoChangeEvent. In a
+      // real flow these would come from DocFreshnessState.evidenceEventIds.
+      // For the pilot E2E we don't need to wire actual events; an empty array
+      // is the normal "no event evidence" case and exercises the same code path.
+      relatedEventIds: [],
     });
     expect(firstProposal.reason).toBe("created");
     expect(firstProposal.created?.triggeringState).toBe("drifting");

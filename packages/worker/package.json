@@ -5,7 +5,7 @@
   "main": "./dist/index.js",
   "scripts": {
     "build": "tsc",
-    "dev": "node --watch dist/index.js",
+    "dev": "node --env-file=../../.env --watch dist/index.js",
     "dev:ts": "tsc --watch",
     "start": "node --env-file=../../.env dist/index.js",
     "backfill:confluence-fingerprint": "node --env-file=../../.env dist/scripts/backfillConfluencePageFingerprint.js",

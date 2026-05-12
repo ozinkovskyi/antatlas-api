@@ -3,12 +3,32 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 vi.mock("@prisma/client", () => {
   const mockPrisma = {
     confluenceConnection: { update: vi.fn() },
-    confluenceSpace: { upsert: vi.fn() },
-    confluencePage: { findMany: vi.fn(), upsert: vi.fn(), update: vi.fn() },
+    confluenceSpace: { upsert: vi.fn(), findMany: vi.fn(), findUnique: vi.fn(), deleteMany: vi.fn() },
+    confluencePage: { findMany: vi.fn(), findFirst: vi.fn(), upsert: vi.fn(), update: vi.fn(), deleteMany: vi.fn() },
     docSource: { upsert: vi.fn() },
+    // Backfill helper (sprint item 21) probes these. Defaulted to empty so
+    // legacy tests are no-ops on the backfill path.
+    docGeneration: { findMany: vi.fn() },
+    repository: { findUnique: vi.fn(), findFirst: vi.fn() },
+    docCodeRef: { upsert: vi.fn() },
+    docCodeMatch: { findUnique: vi.fn(), update: vi.fn() },
   };
-  return { PrismaClient: vi.fn(() => mockPrisma) };
+  // `Prisma` is the namespace; the job code uses `Prisma.JsonNull` and
+  // `Prisma.InputJsonValue`. We only need the runtime values — types are
+  // erased at test time.
+  const Prisma = {
+    JsonNull: Symbol("Prisma.JsonNull") as unknown as null,
+  };
+  return { PrismaClient: vi.fn(() => mockPrisma), Prisma };
 });
+
+// persistMatchDecision is the shared helper that writes DocCodeMatch +
+// signals + decision log. Backfill calls it but legacy tests don't care
+// about the internals — stub it so the backfill loop is observable but
+// nothing crashes.
+vi.mock("../../matching/persistMatchDecision.js", () => ({
+  persistMatchDecision: vi.fn().mockResolvedValue({ matchId: "m-stub", status: "confirmed" }),
+}));
 
 vi.mock("../../integrations/confluence.client.js", () => ({
   getValidToken: vi.fn(),
@@ -74,6 +94,12 @@ describe("ingestConfluence job — DocSource dual-write", () => {
       name: "Engineering",
     });
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    // Backfill (sprint item 21) probes these in every flow — default to no-op
+    // so legacy tests don't have to know about the new pass.
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.confluenceSpace.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.confluencePage.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.confluenceSpace.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
     (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
       id: "db-page-1",
       docSourceId: null,
@@ -232,6 +258,9 @@ describe("ingestConfluence — version-changed short-circuit (bug #1)", () => {
       },
     ]);
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    // Backfill (sprint item 21) probes these in every flow — default to no-op
+    // so legacy tests don't have to know about the new pass.
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
 
     await process(makeJob({ orgId: "org-1" }));
 
@@ -253,6 +282,9 @@ describe("ingestConfluence — version-changed short-circuit (bug #1)", () => {
       },
     ]);
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    // Backfill (sprint item 21) probes these in every flow — default to no-op
+    // so legacy tests don't have to know about the new pass.
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
     (getPageContent as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("Confluence 503"));
     // The first update (syncStage="ingesting" at job start) succeeds; the
     // catch-block update fails as if the row was deleted mid-sync.
@@ -339,6 +371,12 @@ describe("ingestConfluence — P2.1 structural fingerprint, no raw body persiste
       name: "Engineering",
     });
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    // Backfill (sprint item 21) probes these in every flow — default to no-op
+    // so legacy tests don't have to know about the new pass.
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.confluenceSpace.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.confluencePage.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.confluenceSpace.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
     (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
       id: "db-page-1",
       docSourceId: null,
@@ -392,5 +430,1228 @@ describe("ingestConfluence — P2.1 structural fingerprint, no raw body persiste
     };
     expect(upsertArg.create.structuralFingerprint).toBeUndefined();
     expect(upsertArg.create.contentHash).toBeUndefined();
+  });
+});
+
+// ──────────────────────────────────────────────────────────────────
+// Reconciliation: space renames, deletions, page moves.
+// Regression suite for the refresh-sync failure that the per-space
+// upsert-only loop produced when an admin reorganises Confluence.
+// ──────────────────────────────────────────────────────────────────
+describe("ingestConfluence — reconcile space renames / deletions / page moves", () => {
+  let prisma: ReturnType<typeof makePrisma>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma = makePrisma();
+
+    (getValidToken as ReturnType<typeof vi.fn>).mockResolvedValue({
+      token: "tok",
+      cloudId: "cloud-1",
+      siteUrl: "https://acme.atlassian.net",
+    });
+    (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    // Backfill (sprint item 21) probes these in every flow — default to no-op
+    // so legacy tests don't have to know about the new pass.
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "db-page-1",
+      docSourceId: null,
+      contentHash: "hash-1",
+    });
+    (prisma.docSource.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "ds-1" });
+    (prisma.confluencePage.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
+    (prisma.confluencePage.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.confluenceSpace.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (getPageContent as ReturnType<typeof vi.fn>).mockResolvedValue("body");
+  });
+
+  it("updates ConfluenceSpace.key on rename (not just name+type)", async () => {
+    // Upstream renamed the space slug from ENG → PLATFORM. Prior code only
+    // updated name+type, leaving the local key stale and breaking any
+    // spaceKey-filtered query.
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "sp-1", key: "PLATFORM", name: "Platform Eng", type: "global" },
+    ]);
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.confluenceSpace.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "db-space-1",
+      orgId: "org-1",
+      confluenceSpaceId: "sp-1",
+      key: "PLATFORM",
+      name: "Platform Eng",
+    });
+    (prisma.confluenceSpace.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "db-space-1", confluenceSpaceId: "sp-1" },
+    ]);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const upsertCall = (prisma.confluenceSpace.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(upsertCall.update).toMatchObject({
+      key: "PLATFORM",
+      name: "Platform Eng",
+      type: "global",
+    });
+  });
+
+  it("deletes local ConfluenceSpace rows whose confluenceSpaceId no longer appears upstream", async () => {
+    // Upstream returns only sp-1 — sp-2 was deleted in Confluence.
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "sp-1", key: "ENG", name: "Engineering", type: "global" },
+    ]);
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.confluenceSpace.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "db-space-1",
+      orgId: "org-1",
+      confluenceSpaceId: "sp-1",
+      key: "ENG",
+      name: "Engineering",
+    });
+    // Local DB has both sp-1 and the now-deleted sp-2.
+    (prisma.confluenceSpace.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "db-space-1", confluenceSpaceId: "sp-1" },
+      { id: "db-space-2", confluenceSpaceId: "sp-2" },
+    ]);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.confluenceSpace.deleteMany).toHaveBeenCalledWith({
+      where: { id: { in: ["db-space-2"] } },
+    });
+  });
+
+  it("deletes local ConfluencePage rows whose page-id is no longer in upstream listPages for that space", async () => {
+    // Page p-old was removed in Confluence; p-keep stays.
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "sp-1", key: "ENG", name: "Engineering", type: "global" },
+    ]);
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "p-keep",
+        title: "Keep",
+        status: "current",
+        version: { number: 1, createdAt: "2026-04-20T00:00:00.000Z" },
+        _links: { webui: "/spaces/ENG/pages/p-keep" },
+      },
+    ]);
+    (prisma.confluenceSpace.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "db-space-1",
+      orgId: "org-1",
+      confluenceSpaceId: "sp-1",
+      key: "ENG",
+      name: "Engineering",
+    });
+    (prisma.confluenceSpace.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "db-space-1", confluenceSpaceId: "sp-1" },
+    ]);
+    // Local DB has p-keep + p-old in space db-space-1.
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockImplementation(
+      async (args: { select?: Record<string, true>; where?: Record<string, unknown> }) => {
+        // Reconcile pass asks for {id, spaceId, confluencePageId}; the per-space
+        // pass later asks for {confluencePageId, contentHash, lastUpdatedAt}.
+        // We discriminate by the `select` shape.
+        if (args.select?.spaceId && args.select?.confluencePageId) {
+          return [
+            { id: "db-page-keep", spaceId: "db-space-1", confluencePageId: "p-keep" },
+            { id: "db-page-old", spaceId: "db-space-1", confluencePageId: "p-old" },
+          ];
+        }
+        return [];
+      },
+    );
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.confluencePage.deleteMany).toHaveBeenCalledWith({
+      where: { id: { in: ["db-page-old"] } },
+    });
+  });
+
+  it("page moved between spaces: deletes the old-space row BEFORE upserting in the new space (releases @unique docSourceId)", async () => {
+    // The bug we're fixing: page p-1 moved from sp-old → sp-new. The new
+    // upsert tries to claim DocSource(externalId=p-1).id via
+    // ConfluencePage.docSourceId — but the OLD row still holds it (column is
+    // @unique). Without reconcile-then-upsert, Prisma throws P2002.
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "sp-old", key: "OLD", name: "Old", type: "global" },
+      { id: "sp-new", key: "NEW", name: "New", type: "global" },
+    ]);
+    (listPages as ReturnType<typeof vi.fn>).mockImplementation(async (_c: string, spaceId: string) => {
+      // Upstream: sp-old is empty (page moved out); sp-new has p-1.
+      if (spaceId === "sp-new") {
+        return [
+          {
+            id: "p-1",
+            title: "Moved",
+            status: "current",
+            version: { number: 2, createdAt: "2026-04-25T00:00:00.000Z" },
+            _links: { webui: "/spaces/NEW/pages/p-1" },
+          },
+        ];
+      }
+      return [];
+    });
+    (prisma.confluenceSpace.upsert as ReturnType<typeof vi.fn>).mockImplementation(
+      async (args: { where: { orgId_confluenceSpaceId: { confluenceSpaceId: string } } }) => {
+        const csid = args.where.orgId_confluenceSpaceId.confluenceSpaceId;
+        return { id: `db-${csid}`, orgId: "org-1", confluenceSpaceId: csid, key: csid, name: csid };
+      },
+    );
+    (prisma.confluenceSpace.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "db-sp-old", confluenceSpaceId: "sp-old" },
+      { id: "db-sp-new", confluenceSpaceId: "sp-new" },
+    ]);
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockImplementation(
+      async (args: { select?: Record<string, true> }) => {
+        if (args.select?.spaceId && args.select?.confluencePageId) {
+          // Reconcile pass: p-1 still in old space locally.
+          return [
+            { id: "db-page-old", spaceId: "db-sp-old", confluencePageId: "p-1" },
+          ];
+        }
+        return [];
+      },
+    );
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // 1) Stale row was deleted.
+    expect(prisma.confluencePage.deleteMany).toHaveBeenCalledWith({
+      where: { id: { in: ["db-page-old"] } },
+    });
+    // 2) Order matters: deleteMany ran before any confluencePage.upsert.
+    const deleteOrder = (prisma.confluencePage.deleteMany as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0]!;
+    const upsertOrder = (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0]!;
+    expect(deleteOrder).toBeLessThan(upsertOrder);
+  });
+
+  it("does NOT delete local pages when listPages failed for their space (transient API error must not mass-delete)", async () => {
+    // listPages throws for sp-1. Local has a page in sp-1 — must NOT be
+    // collateral-damaged.
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "sp-1", key: "ENG", name: "Engineering", type: "global" },
+    ]);
+    (listPages as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("Confluence 503"));
+    (prisma.confluenceSpace.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "db-space-1",
+      orgId: "org-1",
+      confluenceSpaceId: "sp-1",
+      key: "ENG",
+      name: "Engineering",
+    });
+    (prisma.confluenceSpace.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "db-space-1", confluenceSpaceId: "sp-1" },
+    ]);
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockImplementation(
+      async (args: { select?: Record<string, true> }) => {
+        if (args.select?.spaceId && args.select?.confluencePageId) {
+          return [{ id: "db-page-1", spaceId: "db-space-1", confluencePageId: "p-1" }];
+        }
+        return [];
+      },
+    );
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.confluencePage.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("does not call deleteMany at all on a clean sync (no moves, no deletes)", async () => {
+    // Steady-state: upstream matches local. Reconcile must be a no-op so
+    // refresh stays cheap in the common case.
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "sp-1", key: "ENG", name: "Engineering", type: "global" },
+    ]);
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "p-1",
+        title: "Onboarding",
+        status: "current",
+        version: { number: 1, createdAt: "2026-04-20T00:00:00.000Z" },
+        _links: { webui: "/spaces/ENG/pages/p-1" },
+      },
+    ]);
+    (prisma.confluenceSpace.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "db-space-1",
+      orgId: "org-1",
+      confluenceSpaceId: "sp-1",
+      key: "ENG",
+      name: "Engineering",
+    });
+    (prisma.confluenceSpace.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "db-space-1", confluenceSpaceId: "sp-1" },
+    ]);
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockImplementation(
+      async (args: { select?: Record<string, true> }) => {
+        if (args.select?.spaceId && args.select?.confluencePageId) {
+          return [{ id: "db-page-1", spaceId: "db-space-1", confluencePageId: "p-1" }];
+        }
+        return [];
+      },
+    );
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.confluencePage.deleteMany).not.toHaveBeenCalled();
+    expect(prisma.confluenceSpace.deleteMany).not.toHaveBeenCalled();
+  });
+
+  // Sprint item 24 — Confluence v2's BulkFetchAllowedPageStatus enum is
+  // {ARCHIVED, CURRENT, DELETED, TRASHED}. Drafts can NEVER come back via
+  // listPages. So a local row with status='draft' will ALWAYS appear
+  // "missing upstream" from the bulk-listing diff. Reconcile must
+  // recognise draft as owned-by-us and skip — without this skip every
+  // AI-generated doc gets cascade-purged on the very next sync.
+  it("mixed reconcile: status='draft' rows survive while status='current' rows missing upstream are deleted (same run)", async () => {
+    // Stronger version of the draft-skip guard. The earlier shape ("no
+    // deleteMany call at all when there's a draft to keep") would pass
+    // even if the draft AND a genuine deletion-target both got skipped.
+    // This setup proves the discrimination is on `status`, not on
+    // "anything-goes-just-don't-touch-the-table":
+    //   • db-page-published — in upstream → keep
+    //   • db-page-old      — NOT in upstream, status='current' → DELETE
+    //   • db-page-draft    — NOT in upstream, status='draft'   → KEEP
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "sp-1", key: "ENG", name: "Engineering", type: "global" },
+    ]);
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "p-published",
+        title: "Published Page",
+        status: "current",
+        version: { number: 1, createdAt: "2026-04-20T00:00:00.000Z" },
+        _links: { webui: "/spaces/ENG/pages/p-published" },
+      },
+    ]);
+    (prisma.confluenceSpace.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "db-space-1",
+      orgId: "org-1",
+      confluenceSpaceId: "sp-1",
+      key: "ENG",
+      name: "Engineering",
+    });
+    (prisma.confluenceSpace.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "db-space-1", confluenceSpaceId: "sp-1" },
+    ]);
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockImplementation(
+      async (args: { select?: Record<string, true> }) => {
+        if (args.select?.status) {
+          return [
+            { id: "db-page-published", spaceId: "db-space-1", confluencePageId: "p-published", status: "current" },
+            { id: "db-page-old", spaceId: "db-space-1", confluencePageId: "p-deleted-upstream", status: "current" },
+            { id: "db-page-draft", spaceId: "db-space-1", confluencePageId: "10354689", status: "draft" },
+          ];
+        }
+        return [];
+      },
+    );
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // deleteMany fired with the genuine deletion (db-page-old) but NOT
+    // the draft. Asserting against the exact arg shape — anything else
+    // would be a regression in either direction (over-zealous deletion
+    // or no deletion at all).
+    expect(prisma.confluencePage.deleteMany).toHaveBeenCalledTimes(1);
+    expect(prisma.confluencePage.deleteMany).toHaveBeenCalledWith({
+      where: { id: { in: ["db-page-old"] } },
+    });
+  });
+
+  // Contract-level lock-in: the reconcile findMany must read `status`. If
+  // a refactor drops that field from the select, the draft-skip becomes
+  // `undefined !== "draft"` → falls through → DELETE. The test that
+  // checks behavior catches the regression downstream, but this one
+  // catches it AT the query.
+  it("reconcile reads `status` in the per-space ConfluencePage.findMany select (lock-in)", async () => {
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "sp-1", key: "ENG", name: "Engineering", type: "global" },
+    ]);
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.confluenceSpace.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "db-space-1",
+      orgId: "org-1",
+      confluenceSpaceId: "sp-1",
+      key: "ENG",
+      name: "Engineering",
+    });
+    (prisma.confluenceSpace.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "db-space-1", confluenceSpaceId: "sp-1" },
+    ]);
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // Find the reconcile-pass call: select-shape signature includes both
+    // `spaceId` and `confluencePageId` (the per-space-content-fetch call
+    // has a different select shape — confluencePageId+contentHash+lastUpdatedAt).
+    const reconcileCalls = (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mock.calls.filter(
+      (c: unknown[]) => {
+        const select = (c[0] as { select?: Record<string, true> }).select;
+        return select?.spaceId === true && select?.confluencePageId === true;
+      },
+    );
+    expect(reconcileCalls.length).toBeGreaterThan(0);
+    // Every reconcile-shape call MUST request status.
+    for (const call of reconcileCalls) {
+      expect((call[0] as { select: Record<string, true> }).select.status).toBe(true);
+    }
+  });
+});
+
+// ──────────────────────────────────────────────────────────────────
+// Sprint item 1: partial failures must be persisted to
+// ConfluenceConnection.syncErrorSummary so the toast can stop lying.
+// ──────────────────────────────────────────────────────────────────
+describe("ingestConfluence — partial failures → syncErrorSummary", () => {
+  let prisma: ReturnType<typeof makePrisma>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma = makePrisma();
+
+    (getValidToken as ReturnType<typeof vi.fn>).mockResolvedValue({
+      token: "tok",
+      cloudId: "cloud-1",
+      siteUrl: "https://acme.atlassian.net",
+    });
+    (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    // Backfill (sprint item 21) probes these in every flow — default to no-op
+    // so legacy tests don't have to know about the new pass.
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.confluenceSpace.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.confluencePage.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.confluenceSpace.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "db-page-1",
+      docSourceId: null,
+      contentHash: "hash-1",
+    });
+    (prisma.docSource.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "ds-1" });
+    (prisma.confluencePage.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
+  });
+
+  it("persists syncErrorSummary entry when listPages throws for one space (the other space still ingests)", async () => {
+    // Two upstream spaces; listPages fails for ENG, succeeds (empty) for OPS.
+    // Run completes overall — but the warning must reach the user.
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "sp-eng", key: "ENG", name: "Engineering", type: "global" },
+      { id: "sp-ops", key: "OPS", name: "Operations", type: "global" },
+    ]);
+    (listPages as ReturnType<typeof vi.fn>).mockImplementation(async (_c: string, spaceId: string) => {
+      if (spaceId === "sp-eng") throw new Error("Confluence 503");
+      return [];
+    });
+    (prisma.confluenceSpace.upsert as ReturnType<typeof vi.fn>).mockImplementation(
+      async (args: { where: { orgId_confluenceSpaceId: { confluenceSpaceId: string } } }) => {
+        const csid = args.where.orgId_confluenceSpaceId.confluenceSpaceId;
+        return { id: `db-${csid}`, orgId: "org-1", confluenceSpaceId: csid, key: csid, name: csid };
+      },
+    );
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // The final connection.update (ingesting → linking) carries the summary.
+    // Earlier updates may also fire (sync-stage-init, etc.) — find the one
+    // that contains lastSyncedAt, that's the end-of-runIngest write.
+    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
+    const finalize = updateCalls.find(
+      (c: { 0: { data: Record<string, unknown> } }[]) =>
+        (c[0] as { data: Record<string, unknown> }).data.lastSyncedAt !== undefined,
+    );
+    expect(finalize).toBeDefined();
+    const summary = (finalize![0] as { data: { syncErrorSummary: unknown } }).data.syncErrorSummary;
+    expect(Array.isArray(summary)).toBe(true);
+    expect(summary).toHaveLength(1);
+    expect((summary as Array<Record<string, unknown>>)[0]).toMatchObject({
+      kind: "space_list_pages",
+      spaceKey: "ENG",
+      spaceId: "sp-eng",
+    });
+    expect(((summary as Array<Record<string, string>>)[0]).message).toMatch(/503/);
+  });
+
+  it("writes syncErrorSummary as Prisma.JsonNull on a clean run (so prior warnings don't bleed)", async () => {
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "sp-1", key: "ENG", name: "Engineering", type: "global" },
+    ]);
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.confluenceSpace.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "db-sp-1",
+      orgId: "org-1",
+      confluenceSpaceId: "sp-1",
+      key: "ENG",
+      name: "Engineering",
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
+    const finalize = updateCalls.find(
+      (c: { 0: { data: Record<string, unknown> } }[]) =>
+        (c[0] as { data: Record<string, unknown> }).data.lastSyncedAt !== undefined,
+    );
+    expect(finalize).toBeDefined();
+    // Mock's Prisma.JsonNull is the Symbol we installed in vi.mock.
+    // We don't compare against the real enum (test mock is intentionally light)
+    // — what matters is the value is not an array of warnings.
+    const summary = (finalize![0] as { data: { syncErrorSummary: unknown } }).data.syncErrorSummary;
+    expect(Array.isArray(summary)).toBe(false);
+  });
+
+  it("accumulates getPageContent failures with kind='page_content_fetch'", async () => {
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "sp-1", key: "ENG", name: "Engineering", type: "global" },
+    ]);
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "p-1",
+        title: "Onboarding",
+        status: "current",
+        version: { number: 2, createdAt: "2026-04-20T00:00:00.000Z" },
+        _links: { webui: "/spaces/ENG/pages/p-1" },
+      },
+    ]);
+    (prisma.confluenceSpace.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "db-sp-1",
+      orgId: "org-1",
+      confluenceSpaceId: "sp-1",
+      key: "ENG",
+      name: "Engineering",
+    });
+    (getPageContent as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("Confluence 503"));
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
+    const finalize = updateCalls.find(
+      (c: { 0: { data: Record<string, unknown> } }[]) =>
+        (c[0] as { data: Record<string, unknown> }).data.lastSyncedAt !== undefined,
+    );
+    const summary = (finalize![0] as { data: { syncErrorSummary: unknown } }).data.syncErrorSummary as Array<Record<string, string>>;
+    expect(summary).toHaveLength(1);
+    expect(summary[0]).toMatchObject({
+      kind: "page_content_fetch",
+      pageId: "p-1",
+      spaceKey: "ENG",
+    });
+  });
+
+  // Sprint item 1 — catch-block forensics: if runIngest throws AFTER pushing
+  // at least one entry to partialErrors[], the top-level catch must STILL
+  // persist them to syncErrorSummary alongside the top-level syncError. Loss
+  // of this would erase the only signal that "yeah, also these N spaces had
+  // problems before the whole thing fell over" — which is exactly the data
+  // an operator wants when triaging a failed sync.
+  it("catch-block preserves partial errors when runIngest throws after they were collected", async () => {
+    // First space's listPages fails (pushes a partial error). Then the
+    // second space's upsert throws — that bubbles out of runIngest into
+    // the top-level catch. The catch-block update must carry BOTH the
+    // top-level error AND the previously-collected partial error.
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "sp-fail", key: "FAIL", name: "Fail", type: "global" },
+      { id: "sp-crash", key: "CRASH", name: "Crash", type: "global" },
+    ]);
+    (listPages as ReturnType<typeof vi.fn>).mockImplementation(async (_c: string, spaceId: string) => {
+      if (spaceId === "sp-fail") throw new Error("Confluence 503 on listPages");
+      return [];
+    });
+    // After Phase-1 listing succeeds for sp-crash (returns []) and reconcile
+    // runs, the per-space loop's confluenceSpace.upsert call for sp-crash
+    // throws — forcing the top-level catch to fire.
+    (prisma.confluenceSpace.upsert as ReturnType<typeof vi.fn>).mockImplementation(
+      async (args: { where: { orgId_confluenceSpaceId: { confluenceSpaceId: string } } }) => {
+        const csid = args.where.orgId_confluenceSpaceId.confluenceSpaceId;
+        if (csid === "sp-crash") throw new Error("DB connection lost mid-sync");
+        return { id: `db-${csid}`, orgId: "org-1", confluenceSpaceId: csid, key: csid, name: csid };
+      },
+    );
+
+    await expect(process(makeJob({ orgId: "org-1" }))).rejects.toThrow("DB connection lost mid-sync");
+
+    // Find the catch-block update — it's the one where syncStage="done"
+    // AND syncError is non-null (the initial pre-runIngest update sets
+    // syncStage="ingesting", not "done").
+    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
+    const catchBlock = updateCalls.find(
+      (c: unknown[]) =>
+        (c[0] as { data: Record<string, unknown> }).data.syncStage === "done" &&
+        (c[0] as { data: Record<string, unknown> }).data.syncError != null,
+    );
+    expect(catchBlock).toBeDefined();
+    const data = (catchBlock![0] as { data: Record<string, unknown> }).data;
+    // Top-level error is the one that bubbled (the upsert crash).
+    expect(data.syncError).toMatch(/DB connection lost/);
+    // Partial error from the earlier listPages failure SURVIVED — this is
+    // the regression guard. Without it the operator only sees the crash
+    // and never learns "also, this space's listPages was timing out".
+    const summary = data.syncErrorSummary as Array<Record<string, string>>;
+    expect(Array.isArray(summary)).toBe(true);
+    expect(summary).toHaveLength(1);
+    expect(summary[0]).toMatchObject({
+      kind: "space_list_pages",
+      spaceKey: "FAIL",
+      spaceId: "sp-fail",
+    });
+  });
+
+  it("catch-block writes syncErrorSummary as Prisma.JsonNull when nothing was collected before the throw", async () => {
+    // Mirror of the previous test, but the throw happens BEFORE any partial
+    // error is pushed. Summary must be cleared (not a stale array, not the
+    // mock's previous value) so the next refresh starts clean.
+    (listSpaces as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("Atlassian total outage"));
+
+    await expect(process(makeJob({ orgId: "org-1" }))).rejects.toThrow("Atlassian total outage");
+
+    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
+    const catchBlock = updateCalls.find(
+      (c: unknown[]) =>
+        (c[0] as { data: Record<string, unknown> }).data.syncStage === "done" &&
+        (c[0] as { data: Record<string, unknown> }).data.syncError != null,
+    );
+    expect(catchBlock).toBeDefined();
+    const summary = (catchBlock![0] as { data: { syncErrorSummary: unknown } }).data.syncErrorSummary;
+    // Not an array (which would mean stale warnings) — must be the JsonNull
+    // sentinel from the test mock so Prisma clears the column.
+    expect(Array.isArray(summary)).toBe(false);
+  });
+});
+
+// ──────────────────────────────────────────────────────────────────
+// Sprint item 21: backfillGeneratedDocLinks heals the chain that gets
+// shredded when (a) a draft ConfluencePage gets cascade-deleted by
+// reconcile (before the listPages-includes-drafts fix), or (b) a
+// Repository row gets recreated with a new UUID and SetNulls every
+// DocCodeMatch.repoId pointing at it.
+//
+// Real-world regression that prompted this code: "MFE — Technical
+// Documentation" doc went invisible after a sync that touched both
+// pathologies at once.
+// ──────────────────────────────────────────────────────────────────
+describe("ingestConfluence — backfillGeneratedDocLinks (heal generated-doc chain)", () => {
+  let prisma: ReturnType<typeof makePrisma>;
+  let persistMatchDecision: ReturnType<typeof vi.fn>;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    prisma = makePrisma();
+    const mod = await import("../../matching/persistMatchDecision.js");
+    persistMatchDecision = mod.persistMatchDecision as unknown as ReturnType<typeof vi.fn>;
+
+    (getValidToken as ReturnType<typeof vi.fn>).mockResolvedValue({
+      token: "tok",
+      cloudId: "cloud-1",
+      siteUrl: "https://acme.atlassian.net",
+    });
+    (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.confluenceSpace.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.confluencePage.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.confluenceSpace.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "ignored", docSourceId: null, contentHash: null,
+    });
+    (prisma.docSource.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "ds-fresh" });
+    (prisma.confluencePage.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
+    (prisma.docCodeRef.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({});
+  });
+
+  it("no-op when there are no created DocGenerations", async () => {
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // Backfill should not have touched the heal-only writes.
+    expect(prisma.docCodeRef.upsert).not.toHaveBeenCalled();
+    expect(prisma.repository.findUnique).not.toHaveBeenCalled();
+    expect(persistMatchDecision).not.toHaveBeenCalled();
+  });
+
+  it("skips a DocGeneration whose page is missing AND has no spaceId anchor (can't be recreated)", async () => {
+    // Defensive: old DocGenerations may have null spaceId (pre-some-migration).
+    // Without a space anchor we can't recreate the row, so we silently skip
+    // rather than guess. Better to leave it unlinked than misattribute.
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "g-1",
+        repoId: "repo-old-uuid",
+        confluencePageId: "10354689",
+        spaceId: null, // ← no anchor
+        title: "MFE — Technical Documentation",
+      },
+    ]);
+    (prisma.confluencePage.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.docCodeRef.upsert).not.toHaveBeenCalled();
+    expect(prisma.confluencePage.upsert).not.toHaveBeenCalled();
+    expect(persistMatchDecision).not.toHaveBeenCalled();
+  });
+
+  it("recreates the missing ConfluencePage from DocGeneration metadata (status='draft', title preserved)", async () => {
+    // The MFE-prod scenario plus the Confluence-v2-bulk-listing-can't-see-
+    // drafts realization: even after the next sync, listPages will NEVER
+    // return the AI-drafted page. Backfill must recreate the local row
+    // itself from DocGeneration's confluencePageId + spaceId + title.
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "g-1",
+        repoId: "repo-uuid",
+        confluencePageId: "10354689",
+        spaceId: "db-space-uuid",
+        title: "MFE — Technical Documentation",
+      },
+    ]);
+    (prisma.confluencePage.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    (prisma.confluenceSpace.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "db-space-uuid", orgId: "org-1",
+    });
+    (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "page-recreated", docSourceId: null,
+    });
+    (prisma.repository.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "repo-uuid", orgId: "org-1",
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // ConfluencePage was created with the exact generation metadata —
+    // status MUST be 'draft' so reconcile (next sync) leaves it alone.
+    expect(prisma.confluencePage.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          spaceId_confluencePageId: {
+            spaceId: "db-space-uuid",
+            confluencePageId: "10354689",
+          },
+        },
+        create: expect.objectContaining({
+          spaceId: "db-space-uuid",
+          confluencePageId: "10354689",
+          title: "MFE — Technical Documentation",
+          status: "draft",
+        }),
+      }),
+    );
+    // Linkage chain rebuilt on the recreated page.
+    expect(prisma.docCodeRef.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        create: expect.objectContaining({
+          pageId: "page-recreated",
+          repoId: "repo-uuid",
+          refType: "generated",
+        }),
+      }),
+    );
+    expect(persistMatchDecision).toHaveBeenCalled();
+  });
+
+  it("does NOT recreate a missing page when DocGeneration.spaceId points to a foreign org's space (cross-tenant guard)", async () => {
+    // Tenant guard mirrors resolveRepoForGeneration: a DocGeneration row
+    // whose spaceId somehow points at another org's space must not be a
+    // vehicle for cross-org page creation. We require the space.orgId to
+    // match.
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "g-1", repoId: "repo-uuid",
+        confluencePageId: "77777", spaceId: "foreign-space-uuid",
+        title: "MFE — Technical Documentation",
+      },
+    ]);
+    (prisma.confluencePage.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    (prisma.confluenceSpace.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "foreign-space-uuid", orgId: "OTHER-org-do-not-leak",
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.confluencePage.upsert).not.toHaveBeenCalled();
+    expect(prisma.docCodeRef.upsert).not.toHaveBeenCalled();
+    expect(persistMatchDecision).not.toHaveBeenCalled();
+  });
+
+  it("repo-id rescue from title: DocGeneration.repoId is stale, title prefix resolves the current Repository", async () => {
+    // The MFE-prod scenario: ingestRepos deleted-and-re-added Repository
+    // "MFE", giving it a new UUID. DocGeneration.repoId still carries the
+    // old (now-deleted) UUID. findUnique returns null. Title resolution
+    // by `MFE` repo name salvages the link.
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "g-1",
+        repoId: "stale-uuid-from-before-repo-reingest",
+        confluencePageId: "10354689",
+        title: "MFE — Technical Documentation",
+      },
+    ]);
+    (prisma.confluencePage.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "page-rebuilt", docSourceId: null,
+    });
+    (prisma.repository.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    (prisma.repository.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "repo-current-uuid" });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // Title prefix `MFE` was looked up by name in the right org.
+    expect(prisma.repository.findFirst).toHaveBeenCalledWith({
+      where: { orgId: "org-1", name: "MFE" },
+      select: { id: true },
+    });
+    // DocCodeRef restored with current repo id (NOT the stale one).
+    expect(prisma.docCodeRef.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: "generated-page-rebuilt-repo-current-uuid" },
+        create: expect.objectContaining({
+          pageId: "page-rebuilt",
+          repoId: "repo-current-uuid",
+          refType: "generated",
+        }),
+      }),
+    );
+    // DocCodeMatch resurrected with `system_generated` signal carrying
+    // the CURRENT repo id. The match upsert in persistMatchDecision will
+    // rewrite the SetNull'd repoId on the existing match row.
+    expect(persistMatchDecision).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        orgId: "org-1",
+        signals: [
+          expect.objectContaining({
+            type: "system_generated",
+            repoId: "repo-current-uuid",
+            value: "MFE — Technical Documentation",
+          }),
+        ],
+      }),
+    );
+  });
+
+  it("uses DocGeneration.repoId when the Repository still exists (no title-prefix fallback needed)", async () => {
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "g-1",
+        repoId: "repo-still-valid",
+        confluencePageId: "11111",
+        title: "billing — Technical Documentation",
+      },
+    ]);
+    (prisma.confluencePage.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "page-1", docSourceId: "ds-existing",
+    });
+    (prisma.repository.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "repo-still-valid",
+      orgId: "org-1",
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // Direct lookup succeeded → title fallback not consulted. Saving a
+    // round-trip on the steady-state happy path.
+    expect(prisma.repository.findUnique).toHaveBeenCalledWith({
+      where: { id: "repo-still-valid" },
+    });
+    expect(prisma.repository.findFirst).not.toHaveBeenCalled();
+    expect(prisma.docCodeRef.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        create: expect.objectContaining({ repoId: "repo-still-valid" }),
+      }),
+    );
+  });
+
+  it("skips heal when neither stale repoId nor title prefix resolves to a Repository (orphan generation)", async () => {
+    // Edge: repo was permanently removed and renamed in Confluence so
+    // the prefix doesn't match either. We don't want to silently link to
+    // an unrelated repo. Better to leave the match orphaned than
+    // misattribute.
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "g-1",
+        repoId: "totally-gone",
+        confluencePageId: "22222",
+        title: "Renamed Doc Without Em-Dash",
+      },
+    ]);
+    (prisma.confluencePage.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "page-2", docSourceId: null,
+    });
+    (prisma.repository.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    (prisma.repository.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.docCodeRef.upsert).not.toHaveBeenCalled();
+    expect(persistMatchDecision).not.toHaveBeenCalled();
+  });
+
+  it("attaches docSourceId to the ConfluencePage when it's still null after heal", async () => {
+    // Cascade deletion blew away the ConfluencePage; the new upsert in
+    // the per-space loop recreated it WITHOUT docSourceId (the
+    // generateDocs.ts ordering attaches it after DocSource is upserted —
+    // which doesn't happen during normal ingest). Backfill closes the gap.
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "g-1",
+        repoId: "r-1",
+        confluencePageId: "33333",
+        title: "auth — Technical Documentation",
+      },
+    ]);
+    (prisma.confluencePage.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "page-3",
+      docSourceId: null, // ← the symptom we're healing
+    });
+    (prisma.repository.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "r-1", orgId: "org-1",
+    });
+    (prisma.docSource.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "ds-rebuilt" });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.confluencePage.update).toHaveBeenCalledWith({
+      where: { id: "page-3" },
+      data: { docSourceId: "ds-rebuilt" },
+    });
+  });
+
+  it("does NOT overwrite an existing docSourceId on the ConfluencePage (idempotency)", async () => {
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "g-1", repoId: "r-1", confluencePageId: "44444",
+        title: "billing — Technical Documentation",
+      },
+    ]);
+    (prisma.confluencePage.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "page-4", docSourceId: "ds-already-attached", // chain intact
+    });
+    (prisma.repository.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "r-1", orgId: "org-1",
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // The page.update call that overwrites docSourceId must NOT fire when
+    // the field is already populated — that'd be a spurious write per sync.
+    const updateCalls = (prisma.confluencePage.update as ReturnType<typeof vi.fn>).mock.calls;
+    const dsUpdate = updateCalls.find(
+      (c: unknown[]) => (c[0] as { data: Record<string, unknown> }).data.docSourceId !== undefined,
+    );
+    expect(dsUpdate).toBeUndefined();
+  });
+
+  it("uses the EM-DASH (U+2014) delimiter — does NOT match titles using plain hyphen-minus", async () => {
+    // Defensive: a future generator typo (' - ' instead of ' — ') must
+    // not silently match unrelated repos. The pattern is intentionally
+    // strict.
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "g-1",
+        repoId: null,
+        confluencePageId: "55555",
+        title: "MFE - Technical Documentation", // plain hyphen, not em-dash
+      },
+    ]);
+    (prisma.confluencePage.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "page-5", docSourceId: null,
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // No findFirst call for repository — the title prefix logic didn't
+    // even fire because there was no em-dash to split on.
+    expect(prisma.repository.findFirst).not.toHaveBeenCalled();
+    expect(prisma.docCodeRef.upsert).not.toHaveBeenCalled();
+  });
+
+  it("rejects a Repository found by findUnique but belonging to a DIFFERENT org (cross-tenant guard)", async () => {
+    // Last-ditch tenant guard. If a DocGeneration's stale repoId
+    // accidentally collides with a row owned by another org, findUnique
+    // would return it. Resolver must reject and fall back to title-by-name
+    // lookup scoped to the current org.
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "g-1", repoId: "collision-uuid",
+        confluencePageId: "66666",
+        title: "MFE — Technical Documentation",
+      },
+    ]);
+    (prisma.confluencePage.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "page-6", docSourceId: null,
+    });
+    // findUnique returns a repo BUT it belongs to a different org.
+    (prisma.repository.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "collision-uuid", orgId: "OTHER-org-do-not-leak",
+    });
+    // Title fallback finds the correct org's MFE repo.
+    (prisma.repository.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "correct-repo" });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.repository.findFirst).toHaveBeenCalledWith({
+      where: { orgId: "org-1", name: "MFE" },
+      select: { id: true },
+    });
+    expect(prisma.docCodeRef.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        create: expect.objectContaining({ repoId: "correct-repo" }),
+      }),
+    );
+  });
+
+  // Sprint item 26 — persistMatchDecision has a demotion guard that skips
+  // when status ∈ HUMAN_LOCKED_STATUSES. A confirmed match whose repoId
+  // was SetNull'd by a Repository delete would never be repaired through
+  // the engine — backfill must do a targeted repoId update directly.
+  it("repoId rescue: updates existing confirmed match's repoId directly (bypasses persistMatchDecision's demotion guard)", async () => {
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "g-1", repoId: "stale", confluencePageId: "88888",
+        spaceId: "db-space-1",
+        title: "MFE — Technical Documentation",
+      },
+    ]);
+    (prisma.confluencePage.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "page-8", docSourceId: "ds-orphan",
+    });
+    (prisma.repository.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    (prisma.repository.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "current-repo" });
+    // Existing match with NULL repoId — the symptom we're rescuing.
+    (prisma.docCodeMatch.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "match-existing",
+      repoId: null,
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // Targeted repoId update fired — restores the linkage without
+    // touching status / signals / decision log.
+    expect(prisma.docCodeMatch.update).toHaveBeenCalledWith({
+      where: { id: "match-existing" },
+      data: { repoId: "current-repo" },
+    });
+    // persistMatchDecision NOT called — demotion guard would've skipped
+    // anyway, and re-running it would just waste a query.
+    expect(persistMatchDecision).not.toHaveBeenCalled();
+  });
+
+  it("repoId rescue is a no-op when the existing match's repoId already matches the resolved one (idempotency)", async () => {
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "g-1", repoId: "current-repo", confluencePageId: "99999",
+        spaceId: "db-space-1",
+        title: "billing — Technical Documentation",
+      },
+    ]);
+    (prisma.confluencePage.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "page-9", docSourceId: "ds-attached",
+    });
+    (prisma.repository.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "current-repo", orgId: "org-1",
+    });
+    (prisma.docCodeMatch.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "match-already-linked",
+      repoId: "current-repo", // already correct
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // Steady-state runs (every refresh) must not write — clean idempotency
+    // is the difference between a healing pass and a noisy one.
+    expect(prisma.docCodeMatch.update).not.toHaveBeenCalled();
+    expect(persistMatchDecision).not.toHaveBeenCalled();
+  });
+
+  it("creates the full match chain via persistMatchDecision when NO existing match is found", async () => {
+    // First-ever sync after a doc was generated outside the engine pipeline:
+    // DocSource exists but no DocCodeMatch yet. Use the regular engine path
+    // (signals → decide → persistMatchDecision) to create the row with
+    // proper decision-log audit trail.
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "g-1", repoId: "r-1", confluencePageId: "55555",
+        spaceId: "db-space-1",
+        title: "MFE — Technical Documentation",
+      },
+    ]);
+    (prisma.confluencePage.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "page-5", docSourceId: null,
+    });
+    (prisma.repository.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "r-1", orgId: "org-1",
+    });
+    // No existing match — backfill must CREATE one via the engine.
+    (prisma.docCodeMatch.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.docCodeMatch.update).not.toHaveBeenCalled();
+    expect(persistMatchDecision).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        orgId: "org-1",
+        signals: [expect.objectContaining({ type: "system_generated", repoId: "r-1" })],
+      }),
+    );
+  });
+
+  // Loop independence: each DocGeneration heals on its own merits. A row
+  // whose page can't be recreated (no spaceId) MUST NOT short-circuit the
+  // loop — the next gen still needs healing. Regression guard for a
+  // `return` instead of `continue` in the heal loop.
+  it("heals each DocGeneration independently — one un-healable row doesn't block the others", async () => {
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      // (a) No spaceId → skip (can't recreate page).
+      {
+        id: "g-broken",
+        repoId: null,
+        confluencePageId: "broken-page",
+        spaceId: null,
+        title: "broken — Technical Documentation",
+      },
+      // (b) Page exists locally, existing match has NULL repoId → rescue.
+      {
+        id: "g-rescue",
+        repoId: "stale",
+        confluencePageId: "rescue-page",
+        spaceId: "db-space-1",
+        title: "MFE — Technical Documentation",
+      },
+      // (c) Page missing locally + spaceId present → recreate + persistMatchDecision.
+      {
+        id: "g-recreate",
+        repoId: "r-current",
+        confluencePageId: "recreate-page",
+        spaceId: "db-space-1",
+        title: "billing — Technical Documentation",
+      },
+    ]);
+    // findFirst returns different results per call: page (a) never reached
+    // (gen.spaceId null short-circuit), page (b) exists, page (c) missing.
+    (prisma.confluencePage.findFirst as ReturnType<typeof vi.fn>).mockImplementation(
+      async (args: { where: { confluencePageId: string } }) => {
+        if (args.where.confluencePageId === "rescue-page") {
+          return { id: "page-rescue", docSourceId: "ds-rescue" };
+        }
+        return null;
+      },
+    );
+    (prisma.confluenceSpace.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "db-space-1", orgId: "org-1",
+    });
+    (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "page-recreated", docSourceId: null,
+    });
+    (prisma.repository.findUnique as ReturnType<typeof vi.fn>).mockImplementation(
+      async (args: { where: { id: string } }) => {
+        if (args.where.id === "r-current") return { id: "r-current", orgId: "org-1" };
+        return null; // stale lookup misses for the rescue gen
+      },
+    );
+    (prisma.repository.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "r-from-title" });
+    // Rescue gen's match: exists with NULL repoId. Recreate gen: no match yet.
+    (prisma.docCodeMatch.findUnique as ReturnType<typeof vi.fn>).mockImplementation(
+      async (args: { where: { orgId_docSourceId: { docSourceId: string } } }) => {
+        const dsid = args.where.orgId_docSourceId.docSourceId;
+        if (dsid === "ds-rescue") return { id: "match-rescue", repoId: null };
+        return null;
+      },
+    );
+    (prisma.docSource.upsert as ReturnType<typeof vi.fn>).mockImplementation(
+      async (args: { where: { orgId_provider_externalId: { externalId: string } } }) => {
+        const ext = args.where.orgId_provider_externalId.externalId;
+        return { id: ext === "rescue-page" ? "ds-rescue" : "ds-recreate" };
+      },
+    );
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // (a) skipped — no page upsert with broken-page.
+    // (b) rescued — docCodeMatch.update fired for match-rescue.
+    expect(prisma.docCodeMatch.update).toHaveBeenCalledWith({
+      where: { id: "match-rescue" },
+      data: { repoId: "r-from-title" }, // findUnique returned null for "stale" → fallback to title
+    });
+    // (c) recreated — confluencePage.upsert + persistMatchDecision both fire.
+    expect(prisma.confluencePage.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          spaceId_confluencePageId: { spaceId: "db-space-1", confluencePageId: "recreate-page" },
+        },
+      }),
+    );
+    expect(persistMatchDecision).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        orgId: "org-1",
+        signals: [expect.objectContaining({ value: "billing — Technical Documentation" })],
+      }),
+    );
+  });
+
+  // Page-recreated-AND-match-rescued in the SAME iteration. Ordering test:
+  // the rescue path must run AFTER the upsert (the upsert returns the
+  // recreated page row whose id we then use to attach docCodeRef / docSource).
+  it("combined heal: recreates page AND THEN attaches linkage on the recreated row (correct ordering)", async () => {
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "g-1", repoId: "r-1",
+        confluencePageId: "10354689", spaceId: "db-space-1",
+        title: "MFE — Technical Documentation",
+      },
+    ]);
+    (prisma.confluencePage.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    (prisma.confluenceSpace.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "db-space-1", orgId: "org-1",
+    });
+    (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "page-fresh-from-upsert", docSourceId: null,
+    });
+    (prisma.repository.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "r-1", orgId: "org-1",
+    });
+    (prisma.docSource.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "ds-fresh" });
+    (prisma.docCodeMatch.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // The DocCodeRef id is composed from page.id + repoId — if rescue ran
+    // before upsert (with the original null `page` var), this would crash
+    // or use an undefined id. Asserting the composed id contains the
+    // FRESHLY-recreated page id proves the ordering.
+    expect(prisma.docCodeRef.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: "generated-page-fresh-from-upsert-r-1" },
+        create: expect.objectContaining({ pageId: "page-fresh-from-upsert" }),
+      }),
+    );
+    // docSourceId attachment fires (page came back with null docSourceId).
+    expect(prisma.confluencePage.update).toHaveBeenCalledWith({
+      where: { id: "page-fresh-from-upsert" },
+      data: { docSourceId: "ds-fresh" },
+    });
+  });
+
+  // Filter contract: DocGenerations without a confluencePageId have never
+  // been pushed to Confluence, so there's nothing to heal. The Prisma
+  // `where` clause MUST exclude them. Locked in here so a future schema
+  // change can't accidentally widen the heal scope and crash on
+  // `confluencePageId!` non-null assertion downstream.
+  it("filter contract: DocGeneration.findMany requires status='created' AND confluencePageId IS NOT NULL", async () => {
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const calls = (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mock.calls;
+    expect(calls.length).toBeGreaterThan(0);
+    const where = (calls[0]![0] as { where: Record<string, unknown> }).where;
+    expect(where).toMatchObject({
+      orgId: "org-1",
+      status: "created",
+      confluencePageId: { not: null },
+    });
   });
 });

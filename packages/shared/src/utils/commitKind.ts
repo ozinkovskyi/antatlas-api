@@ -53,3 +53,22 @@ export function commitKindMultiplier(kind: CommitKind | null | undefined): numbe
   if (!kind) return 1.0;
   return COMMIT_KIND_MULTIPLIER[kind] ?? 1.0;
 }
+
+// S1.1 — extract the headline (first line) of a commit message, trimmed
+// and truncated to MAX_COMMIT_HEADLINE_LEN characters. The body is never
+// returned. Used by the push-webhook route + backfill job to populate
+// RepoChangeEvent.commitHeadline; freshness summarisation reads this
+// instead of fabricating from SHA + date.
+//
+// Returns null for missing/empty input so callers can store NULL.
+export const MAX_COMMIT_HEADLINE_LEN = 200;
+
+export function truncateCommitHeadline(
+  message: string | null | undefined,
+): string | null {
+  if (!message) return null;
+  const firstLine = message.split("\n", 1)[0]!.trim();
+  if (firstLine.length === 0) return null;
+  if (firstLine.length <= MAX_COMMIT_HEADLINE_LEN) return firstLine;
+  return firstLine.slice(0, MAX_COMMIT_HEADLINE_LEN);
+}

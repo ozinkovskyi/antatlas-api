@@ -1,0 +1,56 @@
+# CODEOWNERS — antatlas-api (Fastify monorepo)
+#
+# Lines are evaluated top → bottom; the LAST matching pattern wins.
+# Start permissive (default owner everywhere), then narrow critical paths.
+# Documented per-repo because each AntAtlas repo uses a different test-dir
+# convention — this one is `__tests__/` (Vitest, packages/*/src/__tests__).
+#
+# Format reference: https://docs.github.com/en/repositories/managing-your-repositories-settings-and-features/customizing-your-repository/about-code-owners
+
+# Default owner — every file unless overridden below.
+*                                       @ozinkovskyi
+
+# ─── Shared package (Prisma schema, types, constants) ──────────────────
+#
+# `schema.prisma` is irreversible-by-default territory: a migration that
+# drops or renames a column ships to prod the moment the worker picks up
+# the new Prisma Client. Treat any change here as a separate review.
+/packages/shared/prisma/                @ozinkovskyi
+/packages/shared/prisma/schema.prisma   @ozinkovskyi
+/packages/shared/prisma/migrations/     @ozinkovskyi
+/packages/shared/src/constants.ts       @ozinkovskyi
+/packages/shared/src/utils/crypto.ts    @ozinkovskyi
+
+# ─── API package (Fastify routes, plugins, middleware) ─────────────────
+#
+# Auth + org-context surface — the multi-org fix proved how easy it is to
+# leak across tenants. Anything touching identity resolution gets a hard
+# review gate.
+/packages/api/src/plugins/auth.ts            @ozinkovskyi
+/packages/api/src/middleware/orgContext.ts   @ozinkovskyi
+/packages/api/src/routes/                    @ozinkovskyi
+/packages/api/src/services/                  @ozinkovskyi
+
+# ─── Worker package (BullMQ jobs, integrations, parsers) ───────────────
+/packages/worker/src/jobs/                   @ozinkovskyi
+/packages/worker/src/integrations/           @ozinkovskyi
+/packages/worker/src/parsers/                @ozinkovskyi
+/packages/worker/src/scheduler.ts            @ozinkovskyi
+
+# ─── Tests — `__tests__/` convention (vitest) ──────────────────────────
+#
+# Per-area test-dir patterns so the owner-for-tests can be reassigned
+# independently of production code in the future (e.g. a QA contributor
+# owning test suites). All three packages nest `__tests__/` under `src/`.
+/packages/api/src/__tests__/                 @ozinkovskyi
+/packages/worker/src/__tests__/              @ozinkovskyi
+/packages/shared/src/__tests__/              @ozinkovskyi
+
+# ─── Infra / build / config ────────────────────────────────────────────
+/.github/                                @ozinkovskyi
+/.github/workflows/                      @ozinkovskyi
+/scripts/                                @ozinkovskyi
+/docker-compose*.yml                     @ozinkovskyi
+/Dockerfile                              @ozinkovskyi
+/pnpm-workspace.yaml                     @ozinkovskyi
+/package.json                            @ozinkovskyi

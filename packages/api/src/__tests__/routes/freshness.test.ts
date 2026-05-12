@@ -4,6 +4,9 @@ const mockPrisma = vi.hoisted(() => ({
   organization: { findFirst: vi.fn(), create: vi.fn() },
   freshnessScore: { groupBy: vi.fn(), findMany: vi.fn(), count: vi.fn(), findFirst: vi.fn() },
   docFreshnessState: { count: vi.fn(), findMany: vi.fn(), findUnique: vi.fn() },
+  // S4.1 — append-only state transition log queried alongside DocFreshnessState
+  // so the dashboard can show "stale since 3d ago".
+  docFreshnessStateTransition: { findMany: vi.fn().mockResolvedValue([]) },
   docCodeMatch: { findMany: vi.fn() },
   docCodeRef: { findMany: vi.fn() },
   docGeneration: { findMany: vi.fn() },
@@ -61,6 +64,7 @@ function setupAuth() {
   mockPrisma.docFreshnessState.count.mockResolvedValue(0);
   mockPrisma.docFreshnessState.findMany.mockResolvedValue([]);
   mockPrisma.docFreshnessState.findUnique.mockResolvedValue(null);
+  mockPrisma.docFreshnessStateTransition.findMany.mockResolvedValue([]);
   mockPrisma.docCodeMatch.findMany.mockResolvedValue([]);
   mockPrisma.docCodeRef.findMany.mockResolvedValue([]);
   mockPrisma.docGeneration.findMany.mockResolvedValue([]);
@@ -288,6 +292,147 @@ describe("GET /api/v1/freshness/pages", () => {
     // Repo badge withheld until human ratifies → confirmed.
     expect(body.items[0].repoName).toBeNull();
     await app.close();
+  });
+
+  // S4.1 — dashboard surfacing: transitionedAt + matchConfidence + triggerSummary + topEvidence.
+  describe("S4.1 — surfaces transition timestamps, match confidence, and trigger evidence", () => {
+    it("transitionedAt: sourced from the latest DocFreshnessStateTransition row", async () => {
+      mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
+      mockPrisma.freshnessScore.count.mockResolvedValue(1);
+      const latest = new Date("2026-05-10T12:00:00Z");
+      const earlier = new Date("2026-04-01T00:00:00Z");
+      mockPrisma.docFreshnessStateTransition.findMany.mockResolvedValue([
+        // Sorted DESC by the route's query; route picks the first per docSource.
+        { docSourceId: "ds-1", toState: "stale", transitionedAt: latest },
+        { docSourceId: "ds-1", toState: "drifting", transitionedAt: earlier },
+      ]);
+
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({ method: "GET", url: "/api/v1/freshness/pages" });
+      const body = JSON.parse(res.body);
+      expect(body.items[0].transitionedAt).toBe(latest.toISOString());
+      await app.close();
+    });
+
+    it("transitionedAt: null when there are no transitions yet", async () => {
+      mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
+      mockPrisma.freshnessScore.count.mockResolvedValue(1);
+      // Default mock returns []
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({ method: "GET", url: "/api/v1/freshness/pages" });
+      const body = JSON.parse(res.body);
+      expect(body.items[0].transitionedAt).toBeNull();
+      await app.close();
+    });
+
+    it("matchConfidence: surfaces DocCodeMatch.score on a 0-100 scale", async () => {
+      mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
+      mockPrisma.freshnessScore.count.mockResolvedValue(1);
+      mockPrisma.docCodeMatch.findMany.mockResolvedValue([
+        { id: "m1", docSourceId: "ds-1", status: "auto_linked", score: 62, repo: { name: "acme/api" } },
+      ]);
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({ method: "GET", url: "/api/v1/freshness/pages" });
+      const body = JSON.parse(res.body);
+      expect(body.items[0].matchConfidence).toBe(62);
+      await app.close();
+    });
+
+    it("matchConfidence: null when no match attached", async () => {
+      mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
+      mockPrisma.freshnessScore.count.mockResolvedValue(1);
+      mockPrisma.docCodeMatch.findMany.mockResolvedValue([]);
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({ method: "GET", url: "/api/v1/freshness/pages" });
+      const body = JSON.parse(res.body);
+      expect(body.items[0].matchConfidence).toBeNull();
+      await app.close();
+    });
+
+    it("triggerSummary: prefers spec signals when present", async () => {
+      mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
+      mockPrisma.freshnessScore.count.mockResolvedValue(1);
+      mockPrisma.docFreshnessState.findMany.mockResolvedValue([
+        { docSourceId: "ds-1", state: "stale", reason: "spec broke", evidenceEventIds: ["evt-1"], evidenceSignalIds: ["sig-1", "sig-2"] },
+      ]);
+      mockPrisma.specChangeSignal.findMany.mockResolvedValue([
+        { id: "sig-1", changeType: "endpoint_removed", pointer: "GET /widgets" },
+        { id: "sig-2", changeType: "param_required_added", pointer: "POST /widgets#token" },
+      ]);
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({ method: "GET", url: "/api/v1/freshness/pages" });
+      const body = JSON.parse(res.body);
+      expect(body.items[0].triggerSummary).toBe("endpoint_removed at GET /widgets (+1 more)");
+      await app.close();
+    });
+
+    it("triggerSummary: falls back to commit headlines when no signals", async () => {
+      mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
+      mockPrisma.freshnessScore.count.mockResolvedValue(1);
+      mockPrisma.docFreshnessState.findMany.mockResolvedValue([
+        { docSourceId: "ds-1", state: "drifting", reason: "code moved", evidenceEventIds: ["evt-1"], evidenceSignalIds: [] },
+      ]);
+      mockPrisma.repoChangeEvent.findMany.mockResolvedValue([
+        {
+          id: "evt-1",
+          commitSha: "abc123",
+          commitHeadline: "feat: add /items endpoint",
+          authorLogin: "alice",
+          authoredAt: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000),
+          repo: { name: "widgets" },
+        },
+      ]);
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({ method: "GET", url: "/api/v1/freshness/pages" });
+      const body = JSON.parse(res.body);
+      expect(body.items[0].triggerSummary).toBe("feat: add /items endpoint in widgets (2d ago)");
+      await app.close();
+    });
+
+    it("triggerSummary: null when there's no evidence at all", async () => {
+      mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
+      mockPrisma.freshnessScore.count.mockResolvedValue(1);
+      mockPrisma.docFreshnessState.findMany.mockResolvedValue([
+        { docSourceId: "ds-1", state: "stale", reason: null, evidenceEventIds: [], evidenceSignalIds: [] },
+      ]);
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({ method: "GET", url: "/api/v1/freshness/pages" });
+      const body = JSON.parse(res.body);
+      expect(body.items[0].triggerSummary).toBeNull();
+      await app.close();
+    });
+
+    it("topEvidence: returns top-3 events + top-3 signals for hover preview", async () => {
+      mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
+      mockPrisma.freshnessScore.count.mockResolvedValue(1);
+      mockPrisma.docFreshnessState.findMany.mockResolvedValue([
+        {
+          docSourceId: "ds-1", state: "stale", reason: "x",
+          evidenceEventIds: ["evt-1", "evt-2", "evt-3", "evt-4"],
+          evidenceSignalIds: ["sig-1", "sig-2", "sig-3", "sig-4"],
+        },
+      ]);
+      mockPrisma.repoChangeEvent.findMany.mockResolvedValue([
+        { id: "evt-1", commitSha: "a", commitHeadline: "h1", authorLogin: "a1", authoredAt: new Date(), repo: { name: "r" } },
+        { id: "evt-2", commitSha: "b", commitHeadline: "h2", authorLogin: "a2", authoredAt: new Date(), repo: { name: "r" } },
+        { id: "evt-3", commitSha: "c", commitHeadline: "h3", authorLogin: "a3", authoredAt: new Date(), repo: { name: "r" } },
+      ]);
+      mockPrisma.specChangeSignal.findMany.mockResolvedValue([
+        { id: "sig-1", changeType: "endpoint_removed", pointer: "GET /a" },
+        { id: "sig-2", changeType: "param_removed", pointer: "GET /a#x" },
+        { id: "sig-3", changeType: "schema_field_added", pointer: "User.id" },
+      ]);
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({ method: "GET", url: "/api/v1/freshness/pages" });
+      const body = JSON.parse(res.body);
+      const top = body.items[0].topEvidence;
+      expect(top.events.map((e: { id: string }) => e.id)).toEqual(["evt-1", "evt-2", "evt-3"]);
+      expect(top.signals.map((s: { id: string }) => s.id)).toEqual(["sig-1", "sig-2", "sig-3"]);
+      // The 4th id was not in the queried set, so it's not in the response.
+      const evidenceQueryArgs = mockPrisma.repoChangeEvent.findMany.mock.calls[0]![0];
+      expect(evidenceQueryArgs.where.id.in).toEqual(["evt-1", "evt-2", "evt-3"]);
+      await app.close();
+    });
   });
 
   // Read-time trust gate: legacy FreshnessScore rows whose underlying match

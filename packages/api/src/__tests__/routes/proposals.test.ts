@@ -43,7 +43,7 @@ const baseProposal = {
   triggeringState: "drifting" as const,
   status: "open" as const,
   changeSummary: "API renamed",
-  relatedCommits: [],
+  relatedEventIds: [],
   dismissedReason: null,
   createdAt: new Date(),
   updatedAt: new Date(),

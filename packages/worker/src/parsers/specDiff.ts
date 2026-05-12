@@ -63,28 +63,42 @@ function diffEndpoints(
   const beforeKeys = new Set(Object.keys(before?.endpoints ?? {}));
   const afterKeys = new Set(Object.keys(after.endpoints));
 
+  // S3.1 — pair adds/removes by operationId so a path rename surfaces as a
+  // single non-breaking endpoint_renamed instead of REMOVED + ADDED. Build
+  // operationId → pointer maps first, then collapse matched pairs out of the
+  // bare diff loops below.
+  const renamedPairs = collectRenamedPairs(before, after, beforeKeys, afterKeys);
+  for (const { fromKey, toKey, operationId } of renamedPairs) {
+    entries.push({
+      changeType: "endpoint_renamed",
+      pointer: `${fromKey} → ${toKey}`,
+      before: { endpoint: fromKey, operationId },
+      after: { endpoint: toKey, operationId },
+    });
+  }
+  const consumedRemoved = new Set(renamedPairs.map((p) => p.fromKey));
+  const consumedAdded = new Set(renamedPairs.map((p) => p.toKey));
+
   // endpoint_removed
   for (const k of beforeKeys) {
-    if (!afterKeys.has(k)) {
-      entries.push({
-        changeType: "endpoint_removed",
-        pointer: k,
-        before: { endpoint: k },
-        after: null,
-      });
-    }
+    if (afterKeys.has(k) || consumedRemoved.has(k)) continue;
+    entries.push({
+      changeType: "endpoint_removed",
+      pointer: k,
+      before: { endpoint: k },
+      after: null,
+    });
   }
 
   // endpoint_added
   for (const k of afterKeys) {
-    if (!beforeKeys.has(k)) {
-      entries.push({
-        changeType: "endpoint_added",
-        pointer: k,
-        before: null,
-        after: { endpoint: k },
-      });
-    }
+    if (beforeKeys.has(k) || consumedAdded.has(k)) continue;
+    entries.push({
+      changeType: "endpoint_added",
+      pointer: k,
+      before: null,
+      after: { endpoint: k },
+    });
   }
 
   // Per-endpoint diff for keys present on both sides.
@@ -97,6 +111,57 @@ function diffEndpoints(
     diffEndpointResponses(k, b, a, entries);
     diffEndpointAuth(k, b, a, entries);
   }
+}
+
+interface RenamedPair {
+  fromKey: string;        // "GET /widgets"
+  toKey: string;          // "GET /items"
+  operationId: string;
+}
+
+/**
+ * S3.1 — group endpoints by operationId on each side; emit a rename only when
+ * an operationId appears on the removed side AND the added side with a unique
+ * counterpart on each. Anything ambiguous (operationId reused twice, or only
+ * on one side) is left as REMOVED/ADDED so we never eat a true breaking
+ * signal by mistake.
+ */
+function collectRenamedPairs(
+  before: SpecDetail | null,
+  after: SpecDetail,
+  beforeKeys: Set<string>,
+  afterKeys: Set<string>,
+): RenamedPair[] {
+  if (!before) return [];
+
+  const removedByOpId = new Map<string, string[]>();
+  for (const k of beforeKeys) {
+    if (afterKeys.has(k)) continue;
+    const opId = before.endpoints[k]?.operationId;
+    if (!opId) continue;
+    const arr = removedByOpId.get(opId) ?? [];
+    arr.push(k);
+    removedByOpId.set(opId, arr);
+  }
+  const addedByOpId = new Map<string, string[]>();
+  for (const k of afterKeys) {
+    if (beforeKeys.has(k)) continue;
+    const opId = after.endpoints[k]?.operationId;
+    if (!opId) continue;
+    const arr = addedByOpId.get(opId) ?? [];
+    arr.push(k);
+    addedByOpId.set(opId, arr);
+  }
+
+  const pairs: RenamedPair[] = [];
+  for (const [opId, fromKeys] of removedByOpId) {
+    const toKeys = addedByOpId.get(opId);
+    // Strict: only collapse 1:1 pairs. n:m and 1:n stay as REMOVED+ADDED so
+    // we don't quietly hide an unrelated breaking change behind a rename.
+    if (fromKeys.length !== 1 || !toKeys || toKeys.length !== 1) continue;
+    pairs.push({ fromKey: fromKeys[0]!, toKey: toKeys[0]!, operationId: opId });
+  }
+  return pairs;
 }
 
 function diffEndpointParams(

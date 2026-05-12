@@ -325,4 +325,35 @@ describe("backfillRepoChangeEvents (P1.2d)", () => {
     expect(result.inserted).toBe(1);
     expect(result.classifyEnqueued).toBe(1);
   });
+
+  // S1.1 — backfill must populate commitHeadline + commitKind from the
+  // listCommits payload. The body is never persisted; only the trimmed
+  // first line up to 200 chars.
+  it("persists commitHeadline + commitKind from listCommits message (S1.1)", async () => {
+    const c1 = commit("c1", "2026-04-29T00:00:00Z");
+    c1.commit.message = "fix: handle empty array\n\nMore detail in the body that must be dropped";
+    const c2 = commit("c2", "2026-04-30T00:00:00Z");
+    c2.commit.message = ""; // empty message → null headline
+    const c3 = commit("c3", "2026-05-01T00:00:00Z");
+    c3.commit.message = "x".repeat(250); // long single line → truncated to 200
+    mockListCommits.mockResolvedValue([c1, c2, c3]);
+    mockGetCommitDetail.mockImplementation((_t, _o, _r, sha: string) =>
+      Promise.resolve(detail(sha, [{ filename: "src/x.ts", status: "modified" }])),
+    );
+
+    await backfillRepoChangeEvents("ghs_token", REPO);
+
+    const created = mockPrisma.repoChangeEvent.create.mock.calls.map((c) => c[0].data);
+    expect(
+      created.map((d) => ({
+        sha: d.commitSha,
+        headline: d.commitHeadline,
+        kind: d.commitKind,
+      })),
+    ).toEqual([
+      { sha: "c1", headline: "fix: handle empty array", kind: "fix" },
+      { sha: "c2", headline: null, kind: null },
+      { sha: "c3", headline: "x".repeat(200), kind: null },
+    ]);
+  });
 });

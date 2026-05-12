@@ -19,6 +19,10 @@ import { docsRoutes } from "../../routes/docs.js";
 
 export type AuthMock = {
   getUserId: () => string | null;
+  // Sprint item 4 — optional active Clerk org id. Routes/middlewares that
+  // use `resolveOrg` (or `orgContext`) will prefer this over "first org owned
+  // by user" when set. Default behaviour (function not provided) is unchanged.
+  getClerkOrgId?: () => string | null;
 };
 
 export async function buildTestServer(auth: AuthMock = { getUserId: () => null }): Promise<FastifyInstance> {
@@ -36,7 +40,9 @@ export async function buildTestServer(auth: AuthMock = { getUserId: () => null }
       if (!userId) {
         return reply.code(401).send({ error: "UNAUTHORIZED", message: "Unauthorized" });
       }
-      (request as FastifyRequest & { userId: string }).userId = userId;
+      const r = request as FastifyRequest & { userId: string; clerkOrgId: string | null };
+      r.userId = userId;
+      r.clerkOrgId = auth.getClerkOrgId?.() ?? null;
     }
   );
 

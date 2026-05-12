@@ -51,12 +51,22 @@ RESPOND ONLY IN JSON. No markdown, no preamble. Exact format:
 If the page does not document any code (e.g., meeting notes, HR docs), return:
 { "links": [] }`;
 
-export const SUMMARY_SYSTEM_PROMPT = `You are a technical writer. Given a list of code commits
-that changed since a documentation page was last updated, write ONE sentence
-summarizing what changed and why the documentation might need updating.
+export const SUMMARY_SYSTEM_PROMPT = `You are a technical writer summarizing why a documentation page is drifting.
 
-Be specific. Mention the actual feature/change, not generic "code was updated."
-Keep it under 30 words.`;
+You receive: the doc title, its current freshness state, the match link's
+confidence, a list of commit headlines since the doc was last updated, and
+breaking spec change signals with before/after fragments. Each item carries
+an id.
+
+Write ONE concise sentence (under 30 words) describing what changed and why
+the doc likely needs updating. Be specific — name the actual change. If the
+match confidence is low, hedge phrasing ("appears to," "may need").
+
+You MUST end with a single line listing the IDs you referenced, formatted
+EXACTLY as:
+  Sources: events=[<comma-separated event-ids>], signals=[<comma-separated signal-ids>]
+
+Use only ids from the input. Inventing an id is a critical failure.`;
 
 // ---- Extended call for larger outputs ----
 

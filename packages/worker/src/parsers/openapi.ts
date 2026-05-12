@@ -113,6 +113,10 @@ function dedupe(xs: string[]): string[] {
 export interface SpecEndpointDetail {
   method: string;                                       // lowercase
   path: string;                                         // "/users/{id}"
+  /** S3.1 — operationId is the rename anchor. Two endpoints sharing an
+   *  operationId across a diff are treated as a renamed pair, NOT a
+   *  removed+added pair. `null` when the spec author didn't declare one. */
+  operationId: string | null;
   paramsRequired: string[];                             // sorted, deduped
   paramsOptional: string[];                             // sorted, deduped
   /** Map status code → top-level response-body keys (sorted). Captures
@@ -183,9 +187,11 @@ export function parseSpecDetail(content: string, path: string): SpecDetail | nul
 
       const authSchemes = extractAuthSchemes(op.security);
 
+      const opIdRaw = op.operationId;
       endpoints[`${m.toUpperCase()} ${pathKey}`] = {
         method: m,
         path: pathKey,
+        operationId: typeof opIdRaw === "string" && opIdRaw.length > 0 ? opIdRaw : null,
         paramsRequired: sortDedupe(required),
         paramsOptional: sortDedupe(optional),
         responseShapes,

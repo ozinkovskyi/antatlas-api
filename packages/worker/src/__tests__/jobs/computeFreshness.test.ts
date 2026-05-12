@@ -6,7 +6,20 @@ vi.mock("@prisma/client", async (importOriginal) => {
     confluencePage: { findMany: vi.fn() },
     freshnessScore: { deleteMany: vi.fn(), create: vi.fn() },
     docCodeMatch: { findFirst: vi.fn(), findUnique: vi.fn() },
-    docFreshnessState: { upsert: vi.fn(), findUnique: vi.fn().mockResolvedValue(null), deleteMany: vi.fn() },
+    docFreshnessState: {
+      // S2.1 — persistDocFreshnessFromDecision now reads .state off the
+      // upsert result to decide whether to write a transition row. Default
+      // the mock to echo the create payload so existing tests don't need
+      // per-case mockResolvedValue setup; tests that care about the response
+      // shape still override via mockResolvedValueOnce.
+      upsert: vi.fn().mockImplementation(({ create }: { create: { state: string } }) =>
+        Promise.resolve({ id: "fs-mock", ...create }),
+      ),
+      findUnique: vi.fn().mockResolvedValue(null),
+      deleteMany: vi.fn(),
+    },
+    // S2.1 — transition writer used inside persistDocFreshnessFromDecision.
+    docFreshnessStateTransition: { create: vi.fn().mockResolvedValue({}) },
     // P1.4b — auto-close path adds updateMany to the mock surface.
     docUpdateProposal: {
       findFirst: vi.fn().mockResolvedValue(null),

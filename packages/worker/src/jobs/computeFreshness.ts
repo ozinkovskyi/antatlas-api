@@ -20,6 +20,11 @@ import {
   type RelevantEventInput,
 } from "@antatlas/shared";
 import { callClaude, SUMMARY_SYSTEM_PROMPT } from "../integrations/claude.client.js";
+import {
+  produceSummary,
+  type EventEvidence,
+  type SignalEvidence,
+} from "./freshnessSummary.js";
 
 const prisma = new PrismaClient();
 const logger = pino({ name: "computeFreshness" });
@@ -90,7 +95,9 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
     const match = page.docSourceId
       ? await prisma.docCodeMatch.findFirst({
           where: { orgId, docSourceId: page.docSourceId },
-          select: { id: true, status: true, repoId: true, specId: true },
+          // S2.2 — include score so the change-summary prompt can hedge
+          // phrasing when the link itself is low-confidence.
+          select: { id: true, status: true, score: true, repoId: true, specId: true },
           orderBy: { decidedAt: "desc" },
         })
       : null;
@@ -143,6 +150,8 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
           id: true,
           authoredAt: true,
           commitKind: true,                 // P2.8
+          commitHeadline: true,             // S2.2 — fed into LLM summary
+          authorLogin: true,                // S2.2 — fed into LLM summary
           fileSignals: {
             select: { weight: true, category: true },
           },
@@ -275,39 +284,65 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
       score = scoreFromStaleDays(staleDays);
     }
 
-    type CommitRecord = { sha: string; message: string; author: string; date: string; repoName: string };
-    const relatedCommits: CommitRecord[] = [];
-    if (docLastUpdatedAt) {
-      for (const file of linkedFiles) {
-        if (file.lastCommitDate && file.lastCommitDate > docLastUpdatedAt && file.lastCommitSha) {
-          relatedCommits.push({
-            sha: file.lastCommitSha,
-            message: "(see GitHub for message)",
-            author: file.lastCommitAuthor ?? "unknown",
-            date: file.lastCommitDate.toISOString(),
-            repoName: file.repo.name,
-          });
-        }
-      }
-    }
-
+    // S2.2 — build the change-summary input from the SAME evidence the
+    // freshness decision used. evidenceEventIds / evidenceSignalIds carry
+    // exactly the rows that drove the state; querying by those IDs (rather
+    // than re-running the relevance filter) keeps the summary and the
+    // dashboard's "this is stale because…" panel pointing at one source
+    // of truth, and avoids ever surfacing an event the decision considered
+    // irrelevant.
     let changeSummary: string | undefined;
-    // P2.10 — skip the LLM-generated summary when the org has opted out of
-    // LLM features. Freshness state itself is unaffected (state is computed
-    // deterministically); only the human-readable summary text is missing.
-    if ((score === "stale" || score === "dead") && relatedCommits.length > 0 && !cfg.noLLMMode) {
-      try {
-        const commitLines = relatedCommits
-          .slice(0, 10)
-          .map((c) => `- ${c.sha.slice(0, 7)}: changes by ${c.author} on ${c.date.slice(0, 10)} (${c.repoName})`)
-          .join("\n");
-        changeSummary = await callClaude(
-          SUMMARY_SYSTEM_PROMPT,
-          `DOCUMENTATION PAGE: "${page.title}"\nCOMMITS SINCE DOC WAS LAST UPDATED:\n${commitLines}`,
-        );
-      } catch (err) {
-        logger.warn({ err, pageId: page.id }, "Failed to generate change summary");
-      }
+    const shouldSummarise = score === "stale" || score === "dead";
+    if (shouldSummarise && newFreshnessState) {
+      const eventIds = newFreshnessState.evidenceEventIds ?? [];
+      const signalIds = newFreshnessState.evidenceSignalIds ?? [];
+
+      const eventRows = eventIds.length > 0
+        ? await prisma.repoChangeEvent.findMany({
+            where: { id: { in: eventIds } },
+            select: { id: true, commitHeadline: true, authorLogin: true, authoredAt: true },
+            orderBy: { authoredAt: "desc" },
+          })
+        : [];
+      const signalRows = signalIds.length > 0
+        ? await prisma.specChangeSignal.findMany({
+            where: { id: { in: signalIds } },
+            select: { id: true, changeType: true, pointer: true, before: true, after: true },
+          })
+        : [];
+
+      const eventEvidence: EventEvidence[] = eventRows.map((e) => ({
+        id: e.id,
+        commitHeadline: e.commitHeadline,
+        authorLogin: e.authorLogin,
+        authoredAt: e.authoredAt,
+      }));
+      const signalEvidence: SignalEvidence[] = signalRows.map((s) => ({
+        id: s.id,
+        changeType: String(s.changeType),
+        pointer: s.pointer,
+        before: s.before,
+        after: s.after,
+      }));
+
+      const result = await produceSummary(
+        {
+          docTitle: page.title,
+          freshnessState: newFreshnessState.state,
+          matchStatus: match?.status ?? null,
+          matchScore: match?.score ?? null,
+          events: eventEvidence,
+          signals: signalEvidence,
+        },
+        {
+          callClaude,
+          systemPrompt: SUMMARY_SYSTEM_PROMPT,
+          noLLMMode: cfg.noLLMMode,
+          onLLMFailure: (err) =>
+            logger.warn({ err, pageId: page.id }, "Failed to generate change summary"),
+        },
+      );
+      changeSummary = result.summary;
     }
 
     await prisma.freshnessScore.deleteMany({ where: { pageId: page.id } });
@@ -319,11 +354,12 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
         staleDays,
         codeLastChangedAt,
         docLastUpdatedAt,
-        // P3.B.3 — relatedCommits column dropped. Evidence is now sourced
-        // from DocFreshnessState.evidenceEventIds / .evidenceSignalIds.
-        // The local `relatedCommits` array is still computed below for the
-        // Claude change-summary prompt and the DocUpdateProposal snapshot
-        // (separate table, different cleanup decision).
+        // P3.B.3 / S1.2 — relatedCommits column dropped on both FreshnessScore
+        // and DocUpdateProposal. Evidence is sourced from
+        // DocFreshnessState.evidenceEventIds / .evidenceSignalIds.
+        // The local `relatedCommits` array is still computed above only for
+        // the changeSummary LLM prompt; S2.2 will upgrade that to read real
+        // commit headlines from RepoChangeEvent.commitHeadline.
         changeSummary,
       },
     });
@@ -335,6 +371,11 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
     // T7: surface drift to humans via DocUpdateProposal. Only fires when a
     // *trusted* match transitions INTO drifting/stale — repeated computes that
     // stay in drift do not spam new proposals (maybeCreateProposal dedupes).
+    //
+    // S1.2 — the proposal stores `relatedEventIds` pointers (not a commit
+    // snapshot). We pass the same evidenceEventIds the freshness state just
+    // recorded, so both surfaces reference the same event set. UI joins the
+    // IDs back to RepoChangeEvent rows at render time.
     if (newFreshnessState && match?.id && page.docSourceId) {
       const result = await maybeCreateProposal(prisma, {
         orgId,
@@ -343,7 +384,7 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
         previousState: previousFreshnessState?.state ?? null,
         newState: newFreshnessState.state,
         changeSummary: changeSummary ?? null,
-        relatedCommits,
+        relatedEventIds: newFreshnessState.evidenceEventIds ?? [],
       });
       // B5.6: the upstream guard (trusted match + persisted freshness row)
       // *should* prevent reaching maybeCreateProposal with an untrusted match,

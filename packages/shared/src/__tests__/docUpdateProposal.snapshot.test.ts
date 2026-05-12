@@ -1,12 +1,12 @@
 import { describe, it, expect, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
-import { maybeCreateProposal, type ProposalCommit } from "../matching/docUpdateProposal.js";
+import { maybeCreateProposal } from "../matching/docUpdateProposal.js";
 
-// G7: a DocUpdateProposal's relatedCommits snapshot is provenance, not a live
-// pointer to git. After a branch is force-pushed the SHAs in the snapshot may
-// no longer resolve in the upstream remote — the proposal must still hold its
-// original commit list so reviewers can see what triggered the drift, and a
-// re-compute against the new git state must NOT silently mutate that record.
+// G7 (S1.2 rewrite): a DocUpdateProposal's relatedEventIds list is provenance,
+// not a live pointer. It's captured at proposal-creation time and must not be
+// mutated by later re-computes. Pre-S1.2 this was a JSON snapshot of commit
+// records; the contract is the same with pointer arrays — the stored field is
+// historical, never refreshed.
 
 type MockPrisma = {
   docUpdateProposal: {
@@ -37,18 +37,13 @@ const ORG_ID = "org-1";
 const MATCH_ID = "match-1";
 const DOC_SOURCE_ID = "ds-1";
 
-const PRE_FORCE_PUSH_COMMITS: ProposalCommit[] = [
-  { sha: "aaaaaaa", message: "rename UserController.list", author: "alice", date: "2026-04-20T00:00:00Z", repoName: "api" },
-  { sha: "bbbbbbb", message: "drop legacy endpoint",        author: "bob",   date: "2026-04-21T00:00:00Z", repoName: "api" },
-];
+// Two distinct event-ID sets — the "before" set was captured when the proposal
+// originally opened; the "after" set is what a later re-compute would pass in.
+const PRE_EVENT_IDS = ["evt-aaa", "evt-bbb"];
+const POST_EVENT_IDS = ["evt-ccc", "evt-ddd"];
 
-const POST_FORCE_PUSH_COMMITS: ProposalCommit[] = [
-  { sha: "ccccccc", message: "rebased: rename UserController.list", author: "alice", date: "2026-04-22T00:00:00Z", repoName: "api" },
-  { sha: "ddddddd", message: "rebased: drop legacy endpoint",        author: "bob",   date: "2026-04-22T00:01:00Z", repoName: "api" },
-];
-
-describe("maybeCreateProposal — force-push snapshot survival (G7)", () => {
-  it("re-compute after force-push: existing open proposal's relatedCommits snapshot is NOT mutated", async () => {
+describe("maybeCreateProposal — provenance survival (G7, S1.2 rewrite)", () => {
+  it("open proposal: re-compute does NOT mutate relatedEventIds", async () => {
     const prisma = makeMockPrisma();
     const existingProposal = {
       id: "prop-1",
@@ -57,7 +52,7 @@ describe("maybeCreateProposal — force-push snapshot survival (G7)", () => {
       docSourceId: DOC_SOURCE_ID,
       triggeringState: "drifting",
       status: "open",
-      relatedCommits: PRE_FORCE_PUSH_COMMITS,
+      relatedEventIds: PRE_EVENT_IDS,
       createdAt: new Date("2026-04-20T00:00:00Z"),
     };
     prisma.docUpdateProposal.findFirst.mockResolvedValue(existingProposal);
@@ -68,18 +63,17 @@ describe("maybeCreateProposal — force-push snapshot survival (G7)", () => {
       docSourceId: DOC_SOURCE_ID,
       previousState: "drifting",
       newState: "drifting",
-      relatedCommits: POST_FORCE_PUSH_COMMITS,
+      relatedEventIds: POST_EVENT_IDS,
     });
 
     expect(result.reason).toBe("already_open");
     expect(result.created).toBeNull();
     expect(prisma.docUpdateProposal.create).not.toHaveBeenCalled();
-    // Snapshot is the historical record; it must still hold the pre-force-push
-    // SHAs even though those SHAs no longer exist in the remote branch.
-    expect(result.existing?.relatedCommits).toEqual(PRE_FORCE_PUSH_COMMITS);
+    // The proposal's stored pointers must remain the historical record.
+    expect(result.existing?.relatedEventIds).toEqual(PRE_EVENT_IDS);
   });
 
-  it("re-compute with escalation (drifting → stale) while open proposal exists: still no-op, snapshot preserved", async () => {
+  it("escalation while open proposal exists: still no-op, pointers preserved", async () => {
     const prisma = makeMockPrisma();
     const existingProposal = {
       id: "prop-1",
@@ -88,7 +82,7 @@ describe("maybeCreateProposal — force-push snapshot survival (G7)", () => {
       docSourceId: DOC_SOURCE_ID,
       triggeringState: "drifting",
       status: "open",
-      relatedCommits: PRE_FORCE_PUSH_COMMITS,
+      relatedEventIds: PRE_EVENT_IDS,
       createdAt: new Date("2026-04-20T00:00:00Z"),
     };
     prisma.docUpdateProposal.findFirst.mockResolvedValue(existingProposal);
@@ -99,17 +93,15 @@ describe("maybeCreateProposal — force-push snapshot survival (G7)", () => {
       docSourceId: DOC_SOURCE_ID,
       previousState: "drifting",
       newState: "stale",
-      relatedCommits: POST_FORCE_PUSH_COMMITS,
+      relatedEventIds: POST_EVENT_IDS,
     });
 
-    // An open proposal blocks new creates regardless of escalation — keeps the
-    // original drift evidence intact for the reviewer.
     expect(result.reason).toBe("already_open");
     expect(prisma.docUpdateProposal.create).not.toHaveBeenCalled();
-    expect(result.existing?.relatedCommits).toEqual(PRE_FORCE_PUSH_COMMITS);
+    expect(result.existing?.relatedEventIds).toEqual(PRE_EVENT_IDS);
   });
 
-  it("dismissed proposal at same level: still no_transition; original snapshot remains the historical record", async () => {
+  it("dismissed proposal at same level: no_transition; original pointers untouched", async () => {
     const prisma = makeMockPrisma();
     const dismissedProposal = {
       id: "prop-1",
@@ -119,7 +111,7 @@ describe("maybeCreateProposal — force-push snapshot survival (G7)", () => {
       triggeringState: "drifting",
       status: "dismissed",
       dismissedReason: "won't fix",
-      relatedCommits: PRE_FORCE_PUSH_COMMITS,
+      relatedEventIds: PRE_EVENT_IDS,
       createdAt: new Date("2026-04-20T00:00:00Z"),
     };
     prisma.docUpdateProposal.findFirst.mockResolvedValue(dismissedProposal);
@@ -130,17 +122,16 @@ describe("maybeCreateProposal — force-push snapshot survival (G7)", () => {
       docSourceId: DOC_SOURCE_ID,
       previousState: "drifting",
       newState: "drifting",
-      relatedCommits: POST_FORCE_PUSH_COMMITS,
+      relatedEventIds: POST_EVENT_IDS,
     });
 
     expect(result.reason).toBe("no_transition");
     expect(prisma.docUpdateProposal.create).not.toHaveBeenCalled();
-    // The dismissed proposal's snapshot stays exactly as it was at trigger time.
-    // A regression that "refreshed" snapshots on no_transition would erase the
-    // historical evidence of WHY the user dismissed it.
+    // A regression that "refreshed" pointers on no_transition would erase
+    // the historical evidence of WHY the user dismissed it.
   });
 
-  it("escalation to a new drift level after dismissal: opens a new proposal capturing the CURRENT snapshot", async () => {
+  it("escalation after dismissal: opens a new proposal capturing the CURRENT pointers", async () => {
     const prisma = makeMockPrisma();
     const dismissedProposal = {
       id: "prop-1",
@@ -149,7 +140,7 @@ describe("maybeCreateProposal — force-push snapshot survival (G7)", () => {
       docSourceId: DOC_SOURCE_ID,
       triggeringState: "drifting",
       status: "dismissed",
-      relatedCommits: PRE_FORCE_PUSH_COMMITS,
+      relatedEventIds: PRE_EVENT_IDS,
       createdAt: new Date("2026-04-20T00:00:00Z"),
     };
     prisma.docUpdateProposal.findFirst.mockResolvedValue(dismissedProposal);
@@ -164,21 +155,21 @@ describe("maybeCreateProposal — force-push snapshot survival (G7)", () => {
       docSourceId: DOC_SOURCE_ID,
       previousState: "drifting",
       newState: "stale",
-      relatedCommits: POST_FORCE_PUSH_COMMITS,
+      relatedEventIds: POST_EVENT_IDS,
     });
 
     expect(result.reason).toBe("created");
     expect(prisma.docUpdateProposal.create).toHaveBeenCalledTimes(1);
-    const createArg = prisma.docUpdateProposal.create.mock.calls[0]![0] as { data: { relatedCommits: ProposalCommit[]; triggeringState: string } };
+    const createArg = prisma.docUpdateProposal.create.mock.calls[0]![0] as {
+      data: { relatedEventIds: string[]; triggeringState: string };
+    };
     expect(createArg.data.triggeringState).toBe("stale");
-    // The new proposal carries the post-force-push snapshot — provenance is
-    // captured at proposal-creation time, so the new row reflects the current
-    // commit set and the dismissed row keeps the old set. Two independent
-    // historical records, neither overwriting the other.
-    expect(createArg.data.relatedCommits).toEqual(POST_FORCE_PUSH_COMMITS);
+    // New proposal carries the post-event pointers; the dismissed row keeps
+    // its original PRE set. Two independent historical records.
+    expect(createArg.data.relatedEventIds).toEqual(POST_EVENT_IDS);
   });
 
-  it("no relatedCommits passed (force-push wiped all evidence): create still succeeds with JsonNull, no crash", async () => {
+  it("no relatedEventIds passed: create still succeeds with empty array, no crash", async () => {
     const prisma = makeMockPrisma();
     prisma.docUpdateProposal.findFirst.mockResolvedValue(null);
     prisma.docUpdateProposal.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({
@@ -192,17 +183,17 @@ describe("maybeCreateProposal — force-push snapshot survival (G7)", () => {
       docSourceId: DOC_SOURCE_ID,
       previousState: "fresh",
       newState: "drifting",
-      // No relatedCommits — caller could not derive any (e.g. force-push left
-      // no commits newer than docLastUpdatedAt). Proposal still opens.
+      // No relatedEventIds — spec-only drift, or evidence list is empty.
     });
 
     expect(result.reason).toBe("created");
     expect(prisma.docUpdateProposal.create).toHaveBeenCalledTimes(1);
-    const createArg = prisma.docUpdateProposal.create.mock.calls[0]![0] as { data: { relatedCommits: unknown } };
-    // Prisma.JsonNull sentinel — not undefined, not null, but the explicit
-    // "store SQL NULL in this Json column" marker. A regression that passed
-    // undefined would skip the column update path entirely.
-    expect(createArg.data.relatedCommits).not.toEqual(POST_FORCE_PUSH_COMMITS);
-    expect(createArg.data.relatedCommits).not.toEqual(PRE_FORCE_PUSH_COMMITS);
+    const createArg = prisma.docUpdateProposal.create.mock.calls[0]![0] as {
+      data: { relatedEventIds: unknown };
+    };
+    // Empty array (the column @default) — not undefined, not null. A regression
+    // that passed undefined would skip the column entirely and fall back to
+    // the DB default; we still want the writer to be explicit.
+    expect(createArg.data.relatedEventIds).toEqual([]);
   });
 });

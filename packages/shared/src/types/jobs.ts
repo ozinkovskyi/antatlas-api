@@ -50,8 +50,12 @@ export interface PushCommit {
   authorLogin: string | null;
   authoredAt: string;            // ISO 8601 from GitHub
   /** P2.8 — conventional-commit kind parsed from the message headline.
-   *  Headline is dropped after parsing; `null` when unparseable. */
+   *  `null` when unparseable. */
   commitKind: CommitKind | null;
+  /** S1.1 — commit-message headline (first line, ≤200 chars). The body
+   *  is never sent across the queue; only the trimmed headline. `null`
+   *  when the inbound payload had no message. */
+  commitHeadline: string | null;
   addedPaths: string[];
   removedPaths: string[];
   modifiedPaths: string[];

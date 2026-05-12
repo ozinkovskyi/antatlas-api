@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { parseCommitKind, commitKindMultiplier } from "../utils/commitKind.js";
+import {
+  parseCommitKind,
+  commitKindMultiplier,
+  truncateCommitHeadline,
+  MAX_COMMIT_HEADLINE_LEN,
+} from "../utils/commitKind.js";
 
 describe("parseCommitKind", () => {
   it.each([
@@ -70,5 +75,46 @@ describe("commitKindMultiplier", () => {
     expect(commitKindMultiplier(null)).toBe(1.0);
     expect(commitKindMultiplier(undefined)).toBe(1.0);
     expect(commitKindMultiplier("other")).toBe(1.0);
+  });
+});
+
+describe("truncateCommitHeadline (S1.1)", () => {
+  it("returns the trimmed first line for a normal message", () => {
+    expect(truncateCommitHeadline("feat: add login")).toBe("feat: add login");
+    expect(truncateCommitHeadline("  fix: trim  ")).toBe("fix: trim");
+  });
+
+  it("returns null for empty / missing input", () => {
+    expect(truncateCommitHeadline(null)).toBeNull();
+    expect(truncateCommitHeadline(undefined)).toBeNull();
+    expect(truncateCommitHeadline("")).toBeNull();
+  });
+
+  it("returns null when the first line is whitespace-only", () => {
+    expect(truncateCommitHeadline("   ")).toBeNull();
+    expect(truncateCommitHeadline("\n\nbody-only")).toBeNull();
+  });
+
+  it("drops the body — only the first line is kept", () => {
+    const msg = "feat: new endpoint\n\nLong description\nmore lines";
+    expect(truncateCommitHeadline(msg)).toBe("feat: new endpoint");
+  });
+
+  it("truncates cleanly at MAX_COMMIT_HEADLINE_LEN", () => {
+    const long = "x".repeat(MAX_COMMIT_HEADLINE_LEN + 50);
+    const out = truncateCommitHeadline(long);
+    expect(out).not.toBeNull();
+    expect(out!.length).toBe(MAX_COMMIT_HEADLINE_LEN);
+    expect(out).toBe("x".repeat(MAX_COMMIT_HEADLINE_LEN));
+  });
+
+  it("preserves length when first line is exactly MAX_COMMIT_HEADLINE_LEN", () => {
+    const boundary = "y".repeat(MAX_COMMIT_HEADLINE_LEN);
+    expect(truncateCommitHeadline(boundary)).toBe(boundary);
+  });
+
+  it("trims surrounding whitespace before measuring length", () => {
+    const padded = "  refactor: split   ";
+    expect(truncateCommitHeadline(padded)).toBe("refactor: split");
   });
 });

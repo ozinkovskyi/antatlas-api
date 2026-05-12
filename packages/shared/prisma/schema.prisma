@@ -37,6 +37,7 @@ model Organization {
   matchSignals          MatchSignal[]
   matchDecisionLogs     MatchDecisionLog[]
   docFreshnessStates    DocFreshnessState[]
+  docFreshnessStateTransitions DocFreshnessStateTransition[]
   docUpdateProposals    DocUpdateProposal[]
   specs                 Spec[]
   sourceFetchAudits     SourceFetchAudit[]
@@ -157,6 +158,7 @@ model DocSource {
   matches         DocCodeMatch[]
   decisionLogs    MatchDecisionLog[]
   freshnessStates DocFreshnessState[]
+  freshnessStateTransitions DocFreshnessStateTransition[]
   proposals       DocUpdateProposal[]
 
   @@unique([orgId, provider, externalId])
@@ -265,6 +267,12 @@ model ConfluenceConnection {
   syncStartedAt  DateTime?
   syncFinishedAt DateTime?
   syncError      String?
+  // Structured warnings collected during an otherwise-successful sync (e.g.
+  // listPages threw for one space but the other N completed). NULL on clean
+  // runs. `syncError` keeps its role for full-failure messages — these two
+  // fields are orthogonal: a sync can succeed with warnings, or fail with
+  // both a top-level error and accumulated partial warnings.
+  syncErrorSummary Json?
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 
@@ -710,7 +718,11 @@ model DocUpdateProposal {
   triggeringState  FreshnessState
   status           DocProposalStatus @default(open)
   changeSummary    String?
-  relatedCommits   Json?
+  // S1.2 — `relatedCommits Json?` was dropped (P3.B.3 cleanup). Evidence
+  // is now event IDs referencing RepoChangeEvent.id; this finishes the
+  // migration started on FreshnessScore. UI joins these IDs to surface
+  // commit metadata at read time instead of carrying a snapshot.
+  relatedEventIds  String[]          @default([])
   dismissedReason  String?
   createdAt        DateTime          @default(now())
   updatedAt        DateTime          @updatedAt
@@ -764,6 +776,37 @@ model DocFreshnessState {
   @@index([orgId, computedAt])
   @@index([matchId])
   @@map("doc_freshness_states")
+}
+
+// ============================================================
+// DOC FRESHNESS STATE TRANSITIONS (S1.3 — accurate "stale since")
+// ============================================================
+// Append-only log of every freshness state change for a doc. Written from
+// inside persistDocFreshnessFromDecision when the upserted state differs
+// from the previous row. Read by the dashboard to source "stale since"
+// from the actual transitionedAt timestamp instead of FreshnessScore.createdAt,
+// which lies whenever a re-compute happens without a state change.
+//
+// Trigger pointers (triggerEventId / triggerSignalId) are loose String
+// references — same pattern as DocFreshnessState.evidenceEventIds. UI
+// joins them at render time; no FK so a later event deletion doesn't
+// cascade-delete the historical transition row.
+model DocFreshnessStateTransition {
+  id              String         @id @default(uuid())
+  orgId           String
+  docSourceId     String
+  fromState       FreshnessState?
+  toState         FreshnessState
+  transitionedAt  DateTime       @default(now())
+  triggerEventId  String?
+  triggerSignalId String?
+
+  org       Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  docSource DocSource    @relation(fields: [docSourceId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, docSourceId, transitionedAt(sort: Desc)])
+  @@index([orgId, toState, transitionedAt(sort: Desc)])
+  @@map("doc_freshness_state_transitions")
 }
 
 // ============================================================
@@ -853,9 +896,15 @@ model RepoChangeEvent {
   prNumber    Int?                                    // set when source = pr_merge
   // P2.8 — parsed conventional-commit kind from the message headline.
   // Used in computeFreshness as a multiplier on the file-category
-  // weight (refactor/chore/style/build/ci/docs/test → 0.5×). The full
-  // commit message is NOT stored; only the parsed enum-like string.
+  // weight (refactor/chore/style/build/ci/docs/test → 0.5×).
   commitKind  String?
+  // S1.1 — commit-message HEADLINE only, trimmed and capped at 200 chars
+  // by truncateCommitHeadline() at the writer side. Surfaces in the
+  // computeFreshness LLM summary so the model gets real commit intent
+  // instead of confabulating from "(see GitHub for message)". Body is
+  // never stored; the trust invariant still holds (headline ≤200 chars
+  // is metadata-adjacent, body would be source-content adjacent).
+  commitHeadline String?
 
   org             Organization              @relation(fields: [orgId], references: [id], onDelete: Cascade)
   repo            Repository                @relation(fields: [repoId], references: [id], onDelete: Cascade)
@@ -904,6 +953,13 @@ model ChangedFileSignal {
 enum SpecChangeType {
   endpoint_added
   endpoint_removed
+  // S1.4 — single emit when extractSpecDiff observes a paired
+  // endpoint_removed + endpoint_added carrying the same operationId. NOT a
+  // member of BREAKING_SPEC_CHANGES: a rename with stable operationId is
+  // backwards-compatible from the doc's perspective (the operation still
+  // exists, just under a different path). Display surfaces it as an
+  // informational signal; freshness decision treats it as additive.
+  endpoint_renamed
   param_added
   param_removed
   param_required_added

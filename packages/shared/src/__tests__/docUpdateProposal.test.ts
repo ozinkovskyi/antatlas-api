@@ -328,10 +328,11 @@ describe("maybeCreateProposal — drift detection", () => {
     expect(all).toHaveLength(1); // still just the dismissed one
   });
 
-  it("persists changeSummary and relatedCommits as provenance", async () => {
-    const commits = [
-      { sha: "abc1234", message: "msg", author: "alice", date: "2026-04-20", repoName: "api" },
-    ];
+  // S1.2 — relatedCommits JSON snapshot replaced by relatedEventIds pointer
+  // array. The proposal carries references; UI joins to RepoChangeEvent for
+  // display data, ensuring one source of truth.
+  it("persists changeSummary and relatedEventIds as provenance pointers", async () => {
+    const eventIds = ["evt-abc1234", "evt-def5678"];
     const result = await maybeCreateProposal(prisma, {
       orgId,
       matchId,
@@ -339,10 +340,22 @@ describe("maybeCreateProposal — drift detection", () => {
       previousState: "fresh",
       newState: "drifting",
       changeSummary: "API renamed, doc still mentions old name",
-      relatedCommits: commits,
+      relatedEventIds: eventIds,
     });
     expect(result.created?.changeSummary).toBe("API renamed, doc still mentions old name");
-    expect(result.created?.relatedCommits).toEqual(commits);
+    expect(result.created?.relatedEventIds).toEqual(eventIds);
+  });
+
+  it("defaults relatedEventIds to [] when caller omits the field", async () => {
+    const result = await maybeCreateProposal(prisma, {
+      orgId,
+      matchId,
+      docSourceId,
+      previousState: "fresh",
+      newState: "drifting",
+      changeSummary: null,
+    });
+    expect(result.created?.relatedEventIds).toEqual([]);
   });
 
   // B5.2 — defence-in-depth trust gate. Even if a caller bypasses the

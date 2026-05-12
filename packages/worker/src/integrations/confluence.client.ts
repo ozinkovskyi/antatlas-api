@@ -96,6 +96,12 @@ export async function listPages(
   do {
     const url = new URL(`${baseUrl(cloudId)}/wiki/api/v2/spaces/${spaceId}/pages`);
     url.searchParams.set("limit", "250");
+    // Atlassian's v2 bulk listing rejects `draft` as a status value with HTTP
+    // 400 — `BulkFetchAllowedPageStatus` only accepts ARCHIVED / CURRENT /
+    // DELETED / TRASHED. Drafts must be retrieved one-at-a-time via the
+    // direct `/pages/{id}` endpoint. The reconcile pass therefore treats
+    // local rows with `status='draft'` as owned-by-us and never deletes them
+    // from the bulk-listing diff. See reconcileDeletions below.
     if (cursor) url.searchParams.set("cursor", cursor);
 
     const resp = await fetch(url.toString(), {

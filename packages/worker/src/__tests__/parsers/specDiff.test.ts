@@ -395,3 +395,274 @@ components:
     expect(entries).toEqual([]);
   });
 });
+
+// S3.1 — rename heuristic. A path rename with a stable operationId is a
+// non-breaking documentation event: the operation still exists, just under a
+// new path. Surfacing it as endpoint_removed + endpoint_added would fire two
+// breaking signals against linked docs and is the dominant false positive.
+
+describe("diffSpecs — endpoint rename heuristic (S3.1)", () => {
+  it("Fixture A: same operationId across paths → ONE endpoint_renamed, ZERO removed/added", () => {
+    const before = `
+openapi: 3.0.0
+info: { title: Widgets, version: 1.0.0 }
+paths:
+  /widgets:
+    get:
+      operationId: getWidgets
+`;
+    const after = `
+openapi: 3.0.0
+info: { title: Widgets, version: 1.0.0 }
+paths:
+  /items:
+    get:
+      operationId: getWidgets
+`;
+    const entries = diffSpecs(before, after, "openapi.yaml");
+    expect(entries.filter((e) => e.changeType === "endpoint_renamed")).toEqual([
+      {
+        changeType: "endpoint_renamed",
+        pointer: "GET /widgets → GET /items",
+        before: { endpoint: "GET /widgets", operationId: "getWidgets" },
+        after: { endpoint: "GET /items", operationId: "getWidgets" },
+      },
+    ]);
+    expect(entries.filter((e) => e.changeType === "endpoint_removed")).toEqual([]);
+    expect(entries.filter((e) => e.changeType === "endpoint_added")).toEqual([]);
+  });
+
+  it("Fixture B: rename + an unrelated added endpoint → endpoint_renamed + endpoint_added (the unrelated one)", () => {
+    const before = `
+openapi: 3.0.0
+info: { title: Widgets, version: 1.0.0 }
+paths:
+  /widgets:
+    get: { operationId: getWidgets }
+`;
+    const after = `
+openapi: 3.0.0
+info: { title: Widgets, version: 1.0.0 }
+paths:
+  /items:
+    get: { operationId: getWidgets }
+  /admin/items:
+    post: { operationId: createAdminItem }
+`;
+    const entries = diffSpecs(before, after, "openapi.yaml");
+    const renamed = entries.filter((e) => e.changeType === "endpoint_renamed");
+    const added = entries.filter((e) => e.changeType === "endpoint_added");
+    const removed = entries.filter((e) => e.changeType === "endpoint_removed");
+    expect(renamed).toHaveLength(1);
+    expect(renamed[0]!.pointer).toBe("GET /widgets → GET /items");
+    expect(added).toHaveLength(1);
+    expect(added[0]!.pointer).toBe("POST /admin/items");
+    expect(removed).toHaveLength(0);
+  });
+
+  it("Fixture C-1: missing operationId on either side → NO rename collapse (stays REMOVED + ADDED)", () => {
+    const before = `
+openapi: 3.0.0
+info: { title: Widgets, version: 1.0.0 }
+paths:
+  /widgets:
+    get: {}
+`;
+    const after = `
+openapi: 3.0.0
+info: { title: Widgets, version: 1.0.0 }
+paths:
+  /items:
+    get: {}
+`;
+    const entries = diffSpecs(before, after, "openapi.yaml");
+    expect(entries.filter((e) => e.changeType === "endpoint_renamed")).toEqual([]);
+    expect(entries.some((e) => e.changeType === "endpoint_removed" && e.pointer === "GET /widgets")).toBe(true);
+    expect(entries.some((e) => e.changeType === "endpoint_added" && e.pointer === "GET /items")).toBe(true);
+  });
+
+  it("Fixture C-2: operationId appears only on the removed side → NO rename collapse", () => {
+    // The "after" endpoint is missing operationId, so we don't have a stable
+    // identity to pair with. Treat as plain removed + added.
+    const before = `
+openapi: 3.0.0
+info: { title: Widgets, version: 1.0.0 }
+paths:
+  /widgets:
+    get: { operationId: getWidgets }
+`;
+    const after = `
+openapi: 3.0.0
+info: { title: Widgets, version: 1.0.0 }
+paths:
+  /items:
+    get: {}
+`;
+    const entries = diffSpecs(before, after, "openapi.yaml");
+    expect(entries.filter((e) => e.changeType === "endpoint_renamed")).toEqual([]);
+  });
+
+  it("Fixture C-3: same operationId reused on both sides ambiguously (2:1) → NO collapse, surface as REMOVED + ADDED", () => {
+    // Two removed endpoints share operationId X; only one added side has X.
+    // We can't decide which of the two removed maps to the add, so we DO NOT
+    // collapse — leaving the breaking signals visible is safer than guessing.
+    const before = `
+openapi: 3.0.0
+info: { title: Widgets, version: 1.0.0 }
+paths:
+  /widgets:
+    get: { operationId: getWidgets }
+  /old-widgets:
+    get: { operationId: getWidgets }
+`;
+    const after = `
+openapi: 3.0.0
+info: { title: Widgets, version: 1.0.0 }
+paths:
+  /items:
+    get: { operationId: getWidgets }
+`;
+    const entries = diffSpecs(before, after, "openapi.yaml");
+    expect(entries.filter((e) => e.changeType === "endpoint_renamed")).toEqual([]);
+    expect(entries.filter((e) => e.changeType === "endpoint_removed")).toHaveLength(2);
+    expect(entries.filter((e) => e.changeType === "endpoint_added")).toHaveLength(1);
+  });
+
+  it("Fixture C-4: rename collapses across different HTTP methods if operationId matches", () => {
+    // E.g. an API maintainer changes GET /resource to POST /resource (re-keys
+    // the operation). operationId is stable, so it counts as a rename.
+    const before = `
+openapi: 3.0.0
+info: { title: Widgets, version: 1.0.0 }
+paths:
+  /widgets:
+    get: { operationId: getWidgets }
+`;
+    const after = `
+openapi: 3.0.0
+info: { title: Widgets, version: 1.0.0 }
+paths:
+  /widgets:
+    post: { operationId: getWidgets }
+`;
+    const entries = diffSpecs(before, after, "openapi.yaml");
+    expect(entries.filter((e) => e.changeType === "endpoint_renamed")).toEqual([
+      {
+        changeType: "endpoint_renamed",
+        pointer: "GET /widgets → POST /widgets",
+        before: { endpoint: "GET /widgets", operationId: "getWidgets" },
+        after: { endpoint: "POST /widgets", operationId: "getWidgets" },
+      },
+    ]);
+  });
+});
+
+// S3.2 — spec-regen no-op detection. Specs frequently come from a code-gen
+// tool that re-emits with different key order or different formatting on
+// every CI run. Those byte-different but semantically-identical regens must
+// produce ZERO SpecChangeSignal rows so the dashboard doesn't show ghost drift.
+// The differ parses both sides into normalized structures before comparing,
+// so this property holds by construction — these fixtures guard against a
+// regression that switches the differ to a string compare.
+
+describe("diffSpecs — spec-regen no-op detection (S3.2)", () => {
+  it("Fixture D: keys reordered top-to-bottom, semantics identical → zero signals (JSON)", () => {
+    const before = JSON.stringify({
+      openapi: "3.0.0",
+      info: { title: "Orders", version: "1.0.0" },
+      paths: {
+        "/orders": {
+          get: { operationId: "listOrders", responses: { "200": {} } },
+          post: { operationId: "createOrder", responses: { "201": {} } },
+        },
+        "/orders/{id}": {
+          get: { operationId: "getOrder", responses: { "200": {} } },
+        },
+      },
+    });
+    const after = JSON.stringify({
+      // top-level keys reordered
+      info: { version: "1.0.0", title: "Orders" },   // nested keys reordered
+      openapi: "3.0.0",
+      paths: {
+        // path keys reordered
+        "/orders/{id}": {
+          get: { responses: { "200": {} }, operationId: "getOrder" },
+        },
+        "/orders": {
+          // method keys reordered + per-op keys reordered
+          post: { responses: { "201": {} }, operationId: "createOrder" },
+          get: { responses: { "200": {} }, operationId: "listOrders" },
+        },
+      },
+    });
+    expect(diffSpecs(before, after, "openapi.json")).toEqual([]);
+  });
+
+  it("Fixture E: comment-only delta in YAML → zero signals", () => {
+    const before = `
+openapi: 3.0.0
+info: { title: Orders, version: 1.0.0 }
+paths:
+  /orders:
+    get:
+      operationId: listOrders
+      responses: { "200": {} }
+`;
+    const after = `
+# updated by regen at 2026-05-11
+openapi: 3.0.0
+info: { title: Orders, version: 1.0.0 }     # human-friendly title
+paths:
+  /orders:
+    get:
+      # listing endpoint — kept here for legacy consumers
+      operationId: listOrders
+      responses: { "200": {} }
+`;
+    expect(diffSpecs(before, after, "openapi.yaml")).toEqual([]);
+  });
+
+  it("Fixture F: real semantic change in a reordered file → signal still emitted", () => {
+    // The before/after specs have keys reordered (which would let a naive
+    // no-op detector erase the real change). The real change: a NEW required
+    // parameter on POST /orders — that's a BREAKING change and must surface.
+    const before = `
+openapi: 3.0.0
+info: { title: Orders, version: 1.0.0 }
+paths:
+  /orders:
+    post:
+      operationId: createOrder
+      parameters:
+        - { name: idempotencyKey, in: header, required: false }
+      responses: { "201": {} }
+`;
+    const after = `
+openapi: 3.0.0
+paths:
+  /orders:
+    post:
+      responses: { "201": {} }
+      parameters:
+        - { name: idempotencyKey, in: header, required: true }   # NOW required
+      operationId: createOrder
+info: { version: 1.0.0, title: Orders }
+`;
+    const entries = diffSpecs(before, after, "openapi.yaml");
+    const breaking = entries.filter((e) => e.changeType === "param_required_added");
+    expect(breaking).toHaveLength(1);
+    expect(breaking[0]!.pointer).toBe("POST /orders#idempotencyKey");
+  });
+
+  it("Fixture G: identical files (byte-for-byte) → zero signals (sanity)", () => {
+    const yaml = `
+openapi: 3.0.0
+info: { title: Foo, version: 1.0.0 }
+paths:
+  /a:
+    get: { operationId: a, responses: { "200": {} } }
+`;
+    expect(diffSpecs(yaml, yaml, "openapi.yaml")).toEqual([]);
+  });
+});

@@ -8,22 +8,13 @@
 // while a proposal is already open is a no-op (returns the existing row).
 // Once the proposal is dismissed/applied, a future flip can open a new one.
 
-import { Prisma } from "@prisma/client";
-import type { PrismaClient, DocUpdateProposal, FreshnessState } from "@prisma/client";
+import type { PrismaClient, DocUpdateProposal, FreshnessState, Prisma } from "@prisma/client";
 import { isFreshnessEligible } from "./freshnessEligibility.js";
 
 export type DriftState = Extract<FreshnessState, "drifting" | "stale">;
 
 export function isDriftState(state: FreshnessState): state is DriftState {
   return state === "drifting" || state === "stale";
-}
-
-export interface ProposalCommit {
-  sha: string;
-  message: string;
-  author: string;
-  date: string;
-  repoName: string;
 }
 
 export interface MaybeCreateProposalInput {
@@ -33,7 +24,11 @@ export interface MaybeCreateProposalInput {
   previousState: FreshnessState | null;
   newState: FreshnessState;
   changeSummary?: string | null;
-  relatedCommits?: ProposalCommit[];
+  // S1.2 — pointer array into RepoChangeEvent.id. The proposal stores
+  // pointers, not a snapshot — UI joins these to surface commit metadata.
+  // Reuses `DocFreshnessState.evidenceEventIds` populated immediately before
+  // the proposal write, so both surfaces reference the same event set.
+  relatedEventIds?: string[];
 }
 
 export interface MaybeCreateProposalResult {
@@ -127,9 +122,9 @@ export async function maybeCreateProposal(
       triggeringState: newState,
       status: "open",
       changeSummary: input.changeSummary ?? null,
-      relatedCommits: input.relatedCommits && input.relatedCommits.length > 0
-        ? (input.relatedCommits as unknown as Prisma.InputJsonValue)
-        : Prisma.JsonNull,
+      // S1.2 — store pointers; empty array means "no event evidence
+      // available", which is the normal case for spec-only drift.
+      relatedEventIds: input.relatedEventIds ?? [],
     },
   });
 

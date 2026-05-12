@@ -5,6 +5,8 @@ import {
   type ChangePathKind,
   type ClassifyChangePayload,
   type GitHubCommitDetailFile,
+  parseCommitKind,
+  truncateCommitHeadline,
 } from "@antatlas/shared";
 import { listCommits, getCommitDetail } from "../integrations/github.client.js";
 import { webhookQueue } from "../queues.js";
@@ -165,6 +167,11 @@ export async function backfillRepoChangeEvents(
         continue;
       }
 
+      // S1.1 — capture the trimmed (≤200 char) headline from the
+      // commit list response. listCommits already returns `commit.commit.message`;
+      // we extract the first line and discard the body, matching the push-route
+      // boundary trim. commitKind is parsed from the same headline.
+      const rawMessage = commit.commit.message;
       const event = await prisma.repoChangeEvent.create({
         data: {
           orgId: repo.orgId,
@@ -176,6 +183,8 @@ export async function backfillRepoChangeEvents(
           authoredAt,
           source: "backfill",
           prNumber: null,
+          commitKind: parseCommitKind(rawMessage),
+          commitHeadline: truncateCommitHeadline(rawMessage),
         },
         select: { id: true },
       });
