@@ -43,7 +43,7 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
 
     // GET /api/v1/proposals — list proposals for the org. Extended in C1 to
     // surface F3 draft metadata fields. `draftBody` is NEVER on the list
-    // payload (~50KB × N rows); fetch via GET /:id when needed.
+    // payload (~100KB × N rows); fetch via GET /:id when needed.
     app.get<{ Querystring: { matchId?: string; status?: "open" | "dismissed" | "applied" | "applying" | "superseded" } }>(
       "/api/v1/proposals",
       async (request, reply) => {

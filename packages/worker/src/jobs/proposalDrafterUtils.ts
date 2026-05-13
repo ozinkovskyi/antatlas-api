@@ -29,9 +29,15 @@ import { XMLParser } from "fast-xml-parser";
  * scale would silently produce broken pages — see system-design memo §6
  * for the abstain-over-truncate rationale.
  *
+ * Raised from 50KB → 100KB on 2026-05-13 after we hit it on a legitimate
+ * 54KB Confluence page (cc_api — Technical Documentation). Claude Sonnet
+ * 4.6's 200K-token context window is well above this, so the trade-off
+ * is reviewer-cognitive-load (a 100KB body is still skimmable in one
+ * sitting) vs missed-coverage (under 50KB we skipped many real pages).
+ *
  * Mirror: schemaForbiddenColumns.test.ts allow-list cites this cap.
  */
-export const MAX_DRAFT_BODY_BYTES = 50_000;
+export const MAX_DRAFT_BODY_BYTES = 100_000;
 
 /**
  * Tag-name prefixes the drafter is NEVER allowed to emit. If the LLM

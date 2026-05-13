@@ -401,6 +401,105 @@ describe("computeFreshness — trusted matches produce a FreshnessScore", () => 
       expect(scoreCall.data.codeLastChangedAt).toBeNull();
     });
 
+    // Multi-event invariant: when several events pass the threshold,
+    // codeLastChangedAt must equal the MOST RECENT one — not the first
+    // returned, not the highest-weight one. `relevantEvents[0]` works
+    // because the Prisma query sorts desc by authoredAt; the filter
+    // preserves order. If a future refactor changes the sort or the
+    // filter's iteration order, this test catches it.
+    it("picks the most recent event's authoredAt when multiple events pass the threshold", async () => {
+      const docDate = new Date("2024-06-01T00:00:00Z");
+      const oldFileDate = new Date("2024-06-02T00:00:00Z");
+      const middleEventDate = new Date("2024-07-01T00:00:00Z"); // 30 days
+      const newestEventDate = new Date("2024-08-15T00:00:00Z"); // 75 days → stale
+      const oldestEventDate = new Date("2024-06-15T00:00:00Z"); // 14 days
+
+      (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+        makePage({ lastUpdatedAt: docDate, codeDate: oldFileDate }),
+      ]);
+      setMatchStatus(prisma, "auto_linked");
+      // Three events all above the relevance threshold. The Prisma query
+      // returns them sorted desc by authoredAt — we mimic that here.
+      (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+        {
+          id: "evt-newest",
+          authoredAt: newestEventDate,
+          commitKind: null,
+          commitHeadline: "feat: latest",
+          authorLogin: "alice",
+          fileSignals: [{ weight: 1.0, category: "api" }],
+        },
+        {
+          id: "evt-middle",
+          authoredAt: middleEventDate,
+          commitKind: null,
+          commitHeadline: "feat: middle",
+          authorLogin: "bob",
+          fileSignals: [{ weight: 0.8, category: "api" }],
+        },
+        {
+          id: "evt-oldest",
+          authoredAt: oldestEventDate,
+          commitKind: null,
+          commitHeadline: "feat: first",
+          authorLogin: "carol",
+          fileSignals: [{ weight: 1.0, category: "api" }],
+        },
+      ]);
+      (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue("multi-event churn");
+
+      await process(makeJob({ orgId: "org-1" }));
+
+      const scoreCall = (prisma.freshnessScore.create as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+      // Must equal the newest, not the highest-weight (which would be evt-oldest tied).
+      expect(scoreCall.data.codeLastChangedAt).toEqual(newestEventDate);
+      expect(scoreCall.data.score).toBe("stale");
+      expect(scoreCall.data.staleDays).toBe(75);
+    });
+
+    // Mixed threshold: only the above-threshold subset participates in
+    // picking the date. If the threshold filter accidentally drops the
+    // newest event but keeps an older one, this test catches it.
+    it("ignores newer events below the relevance threshold (picks newest ABOVE-threshold)", async () => {
+      const docDate = new Date("2024-06-01T00:00:00Z");
+      const oldFileDate = new Date("2024-06-02T00:00:00Z");
+      // Newest event has low weight (ci/build category, default weight ~0.3)
+      // → below the 0.4 default relevance threshold → filtered out.
+      const newestIgnoredDate = new Date("2024-09-01T00:00:00Z"); // would be dead
+      const relevantDate = new Date("2024-07-15T00:00:00Z"); // 44 days → stale
+
+      (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+        makePage({ lastUpdatedAt: docDate, codeDate: oldFileDate }),
+      ]);
+      setMatchStatus(prisma, "auto_linked");
+      (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+        {
+          id: "evt-newest-ci",
+          authoredAt: newestIgnoredDate,
+          commitKind: "ci",
+          commitHeadline: "ci: bump lint",
+          authorLogin: "bot",
+          fileSignals: [{ weight: 0.1, category: "ci" }], // below threshold
+        },
+        {
+          id: "evt-relevant",
+          authoredAt: relevantDate,
+          commitKind: null,
+          commitHeadline: "feat: new endpoint",
+          authorLogin: "alice",
+          fileSignals: [{ weight: 1.0, category: "api" }],
+        },
+      ]);
+      (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue("relevant churn");
+
+      await process(makeJob({ orgId: "org-1" }));
+
+      const scoreCall = (prisma.freshnessScore.create as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+      // The newer CI event is filtered out; the older relevant event drives the date.
+      expect(scoreCall.data.codeLastChangedAt).toEqual(relevantDate);
+      expect(scoreCall.data.score).toBe("stale");
+    });
+
     // The legacy file-date wins when it's MORE recent than any event —
     // back-compat for orgs that have file-level data but haven't fully
     // adopted event ingestion yet. Skip this path: post-fix, events

@@ -38,15 +38,15 @@ const ALLOW_LIST: ReadonlyArray<{ model: string; column: string; reason: string 
   //     OrganizationSettings.docBodyToLLM=true — see memo
   //     project_impact_feature_system_design.md §2 for the trust-gate matrix)
   //   • RepoChangeEvent/SpecChangeSignal evidence metadata
-  // Cap 50KB enforced at the writer (proposalDrafterUtils.validateDraftBody);
+  // Cap 100KB enforced at the writer (proposalDrafterUtils.validateDraftBody);
   // bodies that would exceed the cap cause the drafter to abstain rather
   // than truncate. Cleared by the 90-day post-close retention sweep
   // (RetentionSweepRun). This is the body the user reviews via the diff
   // view and that the F3b worker PUTs to Confluence as a draft revision.
-  // If a future change widens this to allow >50KB or removes the consent
+  // If a future change widens this to allow >100KB or removes the consent
   // gate, drop the entry and the test will block the regression.
   { model: "DocUpdateProposal", column: "draftBody",
-    reason: "F3 drafter output — XHTML body, ≤50KB at writer, gated on OrganizationSettings.docBodyToLLM=true, 90-day retention post-close" },
+    reason: "F3 drafter output — XHTML body, ≤100KB at writer, gated on OrganizationSettings.docBodyToLLM=true, 90-day retention post-close" },
   // F3 (A1) — sha256 of draftBody, used for cheap change detection on the
   // wire (avoid re-fetching draftBody when the hash is unchanged). Not the
   // body itself. Matches the existing contentHash pattern.

@@ -11,7 +11,7 @@ import {
 
 const PROPOSAL_IDS = [
   "6254f4c7-18e7-49a3-a1fc-1c3dffb24d0a", // drifting
-  "c26d153e-0042-4237-be53-c7fe9aba466c", // stale
+  "e2841229-f009-48e0-a0bd-8df2796b4c37", // stale (recreated after 100KB cap bump)
 ];
 
 async function main() {

@@ -19,13 +19,13 @@ Four Claude call sites exist in the worker after B1:
 | `linkDocsToCode.ts:164` | doc title + first 3000 chars of doc body + repo names/dirs | **YES** (truncated to 3000 chars) | `cfg.noLLMMode === false` |
 | `generateDocs.ts:255` | service name + GitHub README (5000 chars) + manifest files + section prompt | **YES** (truncated, multiple files) | `cfg.noLLMMode === false` |
 | `freshnessSummary.ts:204` (via `computeFreshness.ts:338`) | doc title + commit headlines (≤200 char) + spec change before/after JSON (≤2KB) + match metadata | **NO** | `cfg.noLLMMode === false` |
-| `generateDocUpdateDraft.ts:~268` (F3 B1) | doc title + full current page body (≤50KB) + match metadata + evidence headlines + spec change before/after JSON | **YES** (up to 50KB, full body) | `noLLMMode=false` **AND** `docBodyToLLM=true` |
+| `generateDocUpdateDraft.ts:~268` (F3 B1) | doc title + full current page body (≤100KB) + match metadata + evidence headlines + spec change before/after JSON | **YES** (up to 100KB, full body) | `noLLMMode=false` **AND** `docBodyToLLM=true` |
 
 **Finding:** body-to-LLM transmission already exists in two pre-F3 surfaces
 (`linkDocsToCode` and `generateDocs`), both gated on `noLLMMode` only. The F3
 system design memo's claim that `docBodyToLLM` introduces "a new outbound data
 class" is **partially incorrect** — the data class is not new; only the F3
-drafter's volume (50KB cap vs 3-5KB truncated snippets) is meaningfully larger.
+drafter's volume (100KB cap vs 3-5KB truncated snippets) is meaningfully larger.
 
 **Action:** keep the `docBodyToLLM` flag for F3 (rationale below), update the
 system design memo to clarify this is "stricter consent on a larger surface"
@@ -208,7 +208,7 @@ given the existing precedents. The accurate framing:
 |---|---|---|---|
 | `linkDocsToCode` (F1) | doc body | 3000-char truncated snippet | `noLLMMode` |
 | `generateDocs` (P3) | GitHub source (README + manifests) | per-file truncated to 5KB | `noLLMMode` |
-| **F3 drafter (NEW)** | doc body | **up to 50KB** | **`docBodyToLLM`** + `noLLMMode` |
+| **F3 drafter (NEW)** | doc body | **up to 100KB** | **`docBodyToLLM`** + `noLLMMode` |
 
 `docBodyToLLM` is therefore better described as "**stricter consent on a
 larger-surface body-to-LLM transmission**" — not as "first-time consent." The
@@ -224,7 +224,7 @@ This memo will be updated as part of A3's completion (separate edit, same PR).
 - **Pre-existing body-to-LLM precedents:** 2 (`linkDocsToCode`, `generateDocs`).
   Both gated on `noLLMMode`. Truncated snippets, not full bodies. Per-repo or
   user-triggered. Keep as-is.
-- **F3 drafter justification for `docBodyToLLM` stands:** volume (50KB vs 3-5KB)
+- **F3 drafter justification for `docBodyToLLM` stands:** volume (100KB vs 3-5KB)
   + scope (full body vs truncated) + value-prop distinction make the stricter
   gate the right call.
 - **F2 (`freshnessSummary`) is clean:** metadata-only inputs; covered by

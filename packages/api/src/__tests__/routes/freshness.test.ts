@@ -698,6 +698,18 @@ describe("GET /api/v1/freshness/pages/:id", () => {
       commitSha: "a1b2c3d",
     });
     expect(body.evidence.truncated).toEqual({ events: false, signals: false });
+
+    // Impact-1 — the detail route MUST cap the per-event fileSignals
+    // join at 20 paths to keep the payload bounded. Without this assert,
+    // a doc that touches 500 files would explode the response and any
+    // downstream consumer parsing it. List route has the same cap with
+    // its own assertion; this is the parallel guard on the detail route.
+    const evtSelectArgs = mockPrisma.repoChangeEvent.findMany.mock.calls[0]![0];
+    expect(evtSelectArgs.select.fileSignals).toEqual({
+      select: { filePath: true },
+      take: 20,
+    });
+
     await app.close();
   });
 

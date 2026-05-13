@@ -25,8 +25,8 @@ const REPEAT = (s: string, n: number): string => s.repeat(n);
 // ────────────────────────────────────────────────────────────────────
 
 describe("MAX_DRAFT_BODY_BYTES", () => {
-  it("is exactly 50000 (trust-gate constraint from system-design §2)", () => {
-    expect(MAX_DRAFT_BODY_BYTES).toBe(50_000);
+  it("is exactly 100000 (raised 2026-05-13 from 50K after a 54KB Confluence page abstained)", () => {
+    expect(MAX_DRAFT_BODY_BYTES).toBe(100_000);
   });
 });
 

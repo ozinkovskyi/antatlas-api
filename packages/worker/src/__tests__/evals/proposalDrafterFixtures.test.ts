@@ -275,9 +275,9 @@ describe("Drafter eval fixtures (G1)", () => {
 
   // ─────────────────────────────────────────────────────────────────────
   // 5. oversized-skip — drafter must abstain on pages larger than the
-  //    50KB working limit to keep the prompt size bounded.
+  //    100KB working limit (raised from 50KB on 2026-05-13).
   // ─────────────────────────────────────────────────────────────────────
-  it("oversized-skip: drafter abstains with 'oversized' when page body exceeds 50KB", async () => {
+  it("oversized-skip: drafter abstains with 'oversized' when page body exceeds 100KB", async () => {
     const state = buildFixture({
       events: [
         {
@@ -290,7 +290,8 @@ describe("Drafter eval fixtures (G1)", () => {
       signals: [],
     });
 
-    const huge = "<p>" + "x".repeat(60_000) + "</p>";
+    // 110 KB — above the new 100 KB cap.
+    const huge = "<p>" + "x".repeat(110_000) + "</p>";
     const { ctx } = buildCtx(state, {
       pageBody: huge,
       claudeOutput: "should-never-be-called",
