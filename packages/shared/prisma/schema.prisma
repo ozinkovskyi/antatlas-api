@@ -119,6 +119,11 @@ model OrganizationSettings {
   // an onboarding mass-import). Default 10K tokens/hour ~ enough for ~20
   // drafter runs per hour at typical doc sizes.
   drafterTokenBudgetPerHour Int @default(10000)
+  // K3 (Post-F3) — per-org override for `MAX_DRAFT_BODY_BYTES`. The
+  // global default is 100KB; orgs with consistently larger docs can
+  // raise this up to 500KB without code changes. API enforces 10K-500K
+  // at the boundary as a guardrail against operator typos.
+  drafterMaxBodyBytes       Int @default(100000)
   // P2.7 — per-org retention TTLs in days. NULL on any field falls back
   // to the shared default (RepoChangeEvent=365, TrailEvent=365,
   // SourceFetchAudit=90, MatchDecisionLog=indefinite — represented as
@@ -166,6 +171,12 @@ model DocSource {
   // never demoted from `fresh` by code-side change events. Breaking spec
   // signals still demote it (a removed endpoint really did break the doc).
   evergreen      Boolean     @default(false)
+  // L1 (Post-F3 sprint) — when true, the drafter is allowed to rewrite a
+  // macro-bearing page. Default false preserves the abstain-over-strip
+  // trust contract. The diff view shows a warning when the resulting
+  // draft has `draftStrippedMacros=true`. Per-doc opt-in surface lives
+  // alongside the evergreen toggle.
+  allowMacroStrip Boolean    @default(false)
   createdAt      DateTime    @default(now())
   updatedAt      DateTime    @updatedAt
 
@@ -775,6 +786,12 @@ model DocUpdateProposal {
   //   "target-deleted" | "version-conflict" | "auth-failed"
   //   | "rate-limited" | "stuck-applying-reaped"
   applyError           String?
+
+  // L1 (Post-F3 sprint) — true when the drafter rewrote a macro-bearing
+  // page because docSource.allowMacroStrip=true. The diff view renders a
+  // warning banner above the diff so the reviewer knows the published
+  // draft will be missing N Confluence macros.
+  draftStrippedMacros  Boolean           @default(false)
 
   createdAt        DateTime          @default(now())
   updatedAt        DateTime          @updatedAt

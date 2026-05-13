@@ -72,6 +72,8 @@ describe("GET /api/v1/settings/llm-features (D1)", () => {
     expect(body).toEqual({
       docBodyToLLM: false,
       drafterTokenBudgetPerHour: 10000,
+      // K3 — default body cap is 100KB; test env reflects schema default.
+      drafterMaxBodyBytes: 100000,
       // F2 — read-only env-flag echo; test env defaults to false.
       confluenceWritebackEnabled: false,
     });
@@ -82,6 +84,7 @@ describe("GET /api/v1/settings/llm-features (D1)", () => {
     mockPrisma.organizationSettings.findUnique.mockResolvedValue({
       docBodyToLLM: true,
       drafterTokenBudgetPerHour: 25000,
+      drafterMaxBodyBytes: 200000,
     });
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({ method: "GET", url: "/api/v1/settings/llm-features" });
@@ -90,8 +93,77 @@ describe("GET /api/v1/settings/llm-features (D1)", () => {
     expect(body).toEqual({
       docBodyToLLM: true,
       drafterTokenBudgetPerHour: 25000,
+      drafterMaxBodyBytes: 200000,
       confluenceWritebackEnabled: false,
     });
+    await app.close();
+  });
+
+  // K3 — drafterMaxBodyBytes PUT round-trip + bound checks.
+  it("K3 — accepts a drafterMaxBodyBytes within bounds + persists it", async () => {
+    mockPrisma.organizationSettings.upsert.mockResolvedValue({});
+    mockPrisma.organizationSettings.findUnique.mockResolvedValue({
+      docBodyToLLM: false,
+      drafterTokenBudgetPerHour: 10000,
+      drafterMaxBodyBytes: 150000,
+    });
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "PUT",
+      url: "/api/v1/settings/llm-features",
+      payload: { drafterMaxBodyBytes: 150000 },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(mockPrisma.organizationSettings.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        update: expect.objectContaining({ drafterMaxBodyBytes: 150000 }),
+      }),
+    );
+    expect(JSON.parse(res.body).drafterMaxBodyBytes).toBe(150000);
+    await app.close();
+  });
+
+  it("K3 — rejects drafterMaxBodyBytes below the 10KB floor (typo guard)", async () => {
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "PUT",
+      url: "/api/v1/settings/llm-features",
+      payload: { drafterMaxBodyBytes: 5000 },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(mockPrisma.organizationSettings.upsert).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("K3 — rejects drafterMaxBodyBytes above the 500KB ceiling (prompt-cost guard)", async () => {
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "PUT",
+      url: "/api/v1/settings/llm-features",
+      payload: { drafterMaxBodyBytes: 1_000_000 },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(mockPrisma.organizationSettings.upsert).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("K3 — partial PUT (only drafterMaxBodyBytes) does NOT touch other fields", async () => {
+    mockPrisma.organizationSettings.upsert.mockResolvedValue({});
+    mockPrisma.organizationSettings.findUnique.mockResolvedValue({
+      docBodyToLLM: false,
+      drafterTokenBudgetPerHour: 10000,
+      drafterMaxBodyBytes: 200000,
+    });
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({
+      method: "PUT",
+      url: "/api/v1/settings/llm-features",
+      payload: { drafterMaxBodyBytes: 200000 },
+    });
+    const upsertCall = mockPrisma.organizationSettings.upsert.mock.calls[0]?.[0];
+    expect(upsertCall?.update).toEqual({ drafterMaxBodyBytes: 200000 });
+    expect(upsertCall?.update).not.toHaveProperty("docBodyToLLM");
+    expect(upsertCall?.update).not.toHaveProperty("drafterTokenBudgetPerHour");
     await app.close();
   });
 });
@@ -113,6 +185,7 @@ describe("PUT /api/v1/settings/llm-features (D1)", () => {
     mockPrisma.organizationSettings.findUnique.mockResolvedValue({
       docBodyToLLM: true,
       drafterTokenBudgetPerHour: 10000,
+      drafterMaxBodyBytes: 100000,
     });
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({
@@ -124,6 +197,7 @@ describe("PUT /api/v1/settings/llm-features (D1)", () => {
     expect(JSON.parse(res.body)).toEqual({
       docBodyToLLM: true,
       drafterTokenBudgetPerHour: 10000,
+      drafterMaxBodyBytes: 100000,
     });
     expect(mockPrisma.organizationSettings.upsert).toHaveBeenCalledWith(
       expect.objectContaining({

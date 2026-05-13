@@ -59,6 +59,12 @@ const championSchema = z.object({
 // see schema comment at OrganizationSettings.docBodyToLLM.
 const LLM_FEATURES_BUDGET_MIN = 0;
 const LLM_FEATURES_BUDGET_MAX = 1_000_000;
+// K3 — body-cap guardrails. Floor at 10KB so a typo of "100" doesn't
+// silently abstain every drafter run. Ceiling at 500KB to keep Claude
+// prompt costs bounded — beyond this, per-paragraph drafter mode (L3)
+// is the better answer than just sending more body.
+const LLM_FEATURES_BODY_CAP_MIN = 10_000;
+const LLM_FEATURES_BODY_CAP_MAX = 500_000;
 const llmFeaturesSchema = z.object({
   docBodyToLLM: z.boolean().optional(),
   drafterTokenBudgetPerHour: z
@@ -66,6 +72,12 @@ const llmFeaturesSchema = z.object({
     .int()
     .min(LLM_FEATURES_BUDGET_MIN)
     .max(LLM_FEATURES_BUDGET_MAX)
+    .optional(),
+  drafterMaxBodyBytes: z
+    .number()
+    .int()
+    .min(LLM_FEATURES_BODY_CAP_MIN)
+    .max(LLM_FEATURES_BODY_CAP_MAX)
     .optional(),
 });
 
@@ -251,21 +263,27 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     app.get("/api/v1/settings/llm-features", async (request, reply) => {
       const settings = await prisma.organizationSettings.findUnique({
         where: { orgId: request.org.id },
-        select: { docBodyToLLM: true, drafterTokenBudgetPerHour: true },
+        select: { docBodyToLLM: true, drafterTokenBudgetPerHour: true, drafterMaxBodyBytes: true },
       });
       return reply.send({
         docBodyToLLM: settings?.docBodyToLLM ?? false,
         drafterTokenBudgetPerHour: settings?.drafterTokenBudgetPerHour ?? 10000,
+        drafterMaxBodyBytes: settings?.drafterMaxBodyBytes ?? 100000,
         confluenceWritebackEnabled: config.ENABLE_CONFLUENCE_DRAFT_WRITEBACK,
       });
     });
 
-    // PUT /api/v1/settings/llm-features — D1. Mutates either field. Only
-    // sent keys are written (partial update). docBodyToLLM is a SEPARATE
-    // consent from noLLMMode — see system design memo §2.
+    // PUT /api/v1/settings/llm-features — D1. Mutates any of the three
+    // org-level LLM fields. Only sent keys are written (partial update).
+    // docBodyToLLM is a SEPARATE consent from noLLMMode — see system
+    // design memo §2.
     app.put("/api/v1/settings/llm-features", async (request, reply) => {
       const body = llmFeaturesSchema.parse(request.body ?? {});
-      const data: { docBodyToLLM?: boolean; drafterTokenBudgetPerHour?: number } = {};
+      const data: {
+        docBodyToLLM?: boolean;
+        drafterTokenBudgetPerHour?: number;
+        drafterMaxBodyBytes?: number;
+      } = {};
       if ("docBodyToLLM" in body && body.docBodyToLLM !== undefined) {
         data.docBodyToLLM = body.docBodyToLLM;
       }
@@ -275,6 +293,12 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       ) {
         data.drafterTokenBudgetPerHour = body.drafterTokenBudgetPerHour;
       }
+      if (
+        "drafterMaxBodyBytes" in body &&
+        body.drafterMaxBodyBytes !== undefined
+      ) {
+        data.drafterMaxBodyBytes = body.drafterMaxBodyBytes;
+      }
       await prisma.organizationSettings.upsert({
         where: { orgId: request.org.id },
         create: { orgId: request.org.id, ...data },
@@ -282,11 +306,12 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       });
       const settings = await prisma.organizationSettings.findUnique({
         where: { orgId: request.org.id },
-        select: { docBodyToLLM: true, drafterTokenBudgetPerHour: true },
+        select: { docBodyToLLM: true, drafterTokenBudgetPerHour: true, drafterMaxBodyBytes: true },
       });
       return reply.send({
         docBodyToLLM: settings?.docBodyToLLM ?? false,
         drafterTokenBudgetPerHour: settings?.drafterTokenBudgetPerHour ?? 10000,
+        drafterMaxBodyBytes: settings?.drafterMaxBodyBytes ?? 100000,
       });
     });
 
@@ -329,6 +354,28 @@ export async function settingsRoutes(fastify: FastifyInstance) {
           data: { evergreen },
         });
         return reply.send({ id: ds.id, evergreen });
+      },
+    );
+
+    // PUT /api/v1/settings/doc-sources/:id/allow-macro-strip — L1.
+    // Toggle the per-doc macro-strip opt-in. When ON, the drafter may
+    // rewrite a macro-bearing page (default behavior is to abstain).
+    // The diff view warns the reviewer that N macros will disappear.
+    // Org-scoped — same cross-org guard as evergreen.
+    app.put<{ Params: { id: string }; Body: { allowMacroStrip: boolean } }>(
+      "/api/v1/settings/doc-sources/:id/allow-macro-strip",
+      async (request, reply) => {
+        const allowMacroStrip = z.boolean().parse(request.body?.allowMacroStrip);
+        const ds = await prisma.docSource.findFirst({
+          where: { id: request.params.id, orgId: request.org.id },
+          select: { id: true },
+        });
+        if (!ds) throw new NotFoundError("DocSource not found");
+        await prisma.docSource.update({
+          where: { id: ds.id },
+          data: { allowMacroStrip },
+        });
+        return reply.send({ id: ds.id, allowMacroStrip });
       },
     );
 

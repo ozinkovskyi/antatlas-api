@@ -1226,6 +1226,60 @@ describe("computeFreshness — Phase 2 integration (settings + downweights)", ()
     expect(upsertCall.create.evidenceSignalIds).toEqual(["sig-1"]);
   });
 
+  // K1 — Closes the legacy-vs-event two-table drift for evergreen docs.
+  // Pre-fix, an evergreen doc with stale upstream still wrote
+  // FreshnessScore.score=stale (legacy path ignored evergreen), while
+  // DocFreshnessState.state=fresh (new path honored it). Same bug class
+  // as Impact-3 fixed for code dates.
+  it("K1 — FreshnessScore.score = 'fresh' when evergreen=true, even with stale-driving events", async () => {
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "evt-cc-api",
+        authoredAt: new Date(DOC_UPDATED.getTime() + 60 * 86400_000), // 60d → stale
+        commitKind: null,
+        commitHeadline: "feat: x",
+        authorLogin: "alice",
+        fileSignals: [{ weight: 1.0, category: "api" }],
+      },
+    ]);
+    (prisma.docSource.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({ evergreen: true });
+    (prisma.organizationSettings.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // Legacy FreshnessScore: fresh (was stale before K1).
+    const scoreCall = (prisma.freshnessScore.create as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(scoreCall.data.score).toBe("fresh");
+    expect(scoreCall.data.staleDays).toBe(0);
+
+    // New DocFreshnessState: also fresh (already worked pre-K1).
+    const stateCall = (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(stateCall.create.state).toBe("fresh");
+  });
+
+  it("K1 — evergreen=false (default) preserves stale score (no regression on non-evergreen docs)", async () => {
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "evt-1",
+        authoredAt: new Date(DOC_UPDATED.getTime() + 60 * 86400_000),
+        commitKind: null,
+        commitHeadline: "feat: x",
+        authorLogin: "alice",
+        fileSignals: [{ weight: 1.0, category: "api" }],
+      },
+    ]);
+    // evergreen=false is the default; assert explicitly to lock the contract.
+    (prisma.docSource.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({ evergreen: false });
+    (prisma.organizationSettings.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue("non-evergreen churn");
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const scoreCall = (prisma.freshnessScore.create as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(scoreCall.data.score).toBe("stale");
+    expect(scoreCall.data.staleDays).toBe(60);
+  });
+
   it("P2.10 — noLLMMode=true skips the change-summary callClaude (state still computed deterministically)", async () => {
     // Set up a stale-producing event so the summary code path WOULD fire
     // without the gate.

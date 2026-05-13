@@ -343,6 +343,77 @@ describe("POST /api/v1/webhooks/github", () => {
     await app.close();
   });
 
+  // J1 — diagnostic log fires BEFORE the signature check, so failed
+  // deliveries (most-likely signature drift) surface in the logs.
+  // Without this, the whole pitch loop silently degrades to nightly
+  // sync and operators have no signal to debug from.
+  it("J1 — logs 'github.webhook.received' even when signature is invalid", async () => {
+    const app = await buildTestServer();
+    const infoSpy = vi.spyOn(app.log, "info").mockImplementation(() => undefined);
+    try {
+      await app.inject({
+        method: "POST",
+        url: "/api/v1/webhooks/github",
+        headers: {
+          "content-type": "application/json",
+          "x-github-event": "push",
+          "x-github-delivery": "delivery-abc",
+          "x-hub-signature-256": "sha256=intentionally-bad",
+        },
+        payload: '{"action":"ignored"}',
+      });
+      const diagnostic = infoSpy.mock.calls.find(
+        (c) => c[1] === "github.webhook.received",
+      );
+      expect(diagnostic, "expected one github.webhook.received log line").toBeTruthy();
+      const fields = diagnostic![0] as Record<string, unknown>;
+      expect(fields.eventType).toBe("push");
+      expect(fields.deliveryId).toBe("delivery-abc");
+      expect(fields.hasSignature).toBe(true);
+      expect(fields.signatureValid).toBe(false);
+      expect(typeof fields.bodyBytes).toBe("number");
+    } finally {
+      infoSpy.mockRestore();
+      await app.close();
+    }
+  });
+
+  // J1 trust verify: the diagnostic log MUST NOT include the raw body or
+  // any body-derived field. Bytes-count is metadata; the body itself
+  // would re-introduce source content into structured logs. This test
+  // asserts no log field contains the body's marker string.
+  it("J1 — diagnostic log NEVER includes the raw body bytes", async () => {
+    const app = await buildTestServer();
+    const infoSpy = vi.spyOn(app.log, "info").mockImplementation(() => undefined);
+    const secret = "ULTRA_SECRET_BODY_MARKER_42";
+    try {
+      await app.inject({
+        method: "POST",
+        url: "/api/v1/webhooks/github",
+        headers: {
+          "content-type": "application/json",
+          "x-github-event": "push",
+          "x-hub-signature-256": "sha256=bad",
+        },
+        payload: JSON.stringify({ secret }),
+      });
+      // Scan every logged object for the secret marker.
+      for (const call of infoSpy.mock.calls) {
+        const obj = call[0];
+        if (obj && typeof obj === "object") {
+          for (const [key, value] of Object.entries(obj as Record<string, unknown>)) {
+            if (typeof value === "string") {
+              expect(value, `log field "${key}" leaked body content`).not.toContain(secret);
+            }
+          }
+        }
+      }
+    } finally {
+      infoSpy.mockRestore();
+      await app.close();
+    }
+  });
+
   it("returns 401 for missing signature", async () => {
     const app = await buildTestServer();
     const payload = JSON.stringify({ action: "ping" });

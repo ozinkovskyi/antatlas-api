@@ -105,6 +105,8 @@ function baseState(over: Partial<MockPrismaState> = {}): MockPrismaState {
       id: "ds-1",
       title: "Widgets API",
       evergreen: false,
+      // L1 default — drafter abstains on macros unless this is true.
+      allowMacroStrip: false,
     },
     confluencePage: { confluencePageId: PAGE_ID },
     freshness: { evidenceEventIds: ["evt-1"], evidenceSignalIds: ["sig-1"] },
@@ -283,19 +285,242 @@ describe("generateDocUpdateDraft — abstain gates", () => {
     if (result.outcome === "abstained") expect(result.reason).toBe("fetch-failed");
   });
 
-  it("abstains with 'macro-bearing' when current body has <ac:*>", async () => {
-    const { ctx } = buildCtx(baseState(), {
-      fetchPageBody: vi.fn(async () => `<p>some text</p><ac:structured-macro ac:name="info"/>`),
+  // L2 changed the default: macro-bearing pages used to abstain, now
+  // they use sentinel preservation. The "abstain on macros" path remains
+  // only as a fallback when L2's reinjectMacros throws (sentinel
+  // mismatch) — covered by its own test below. There's no longer a way
+  // to make B1 abstain on macros directly through the body alone.
+
+  // L1 — when docSource.allowMacroStrip=true, the drafter proceeds on a
+  // macro-bearing page and persists `draftStrippedMacros=true` on the
+  // proposal so the diff view warns the reviewer.
+  it("L1 — proceeds on macro-bearing body when allowMacroStrip=true; persists draftStrippedMacros=true", async () => {
+    const state = baseState({
+      docSource: {
+        id: "ds-1",
+        title: "Widgets API",
+        evergreen: false,
+        allowMacroStrip: true,
+      },
+    });
+    const { ctx } = buildCtx(state, {
+      fetchPageBody: vi.fn(async () =>
+        `<p>doc body</p><ac:structured-macro ac:name="info"/>`,
+      ),
+    });
+    const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+    expect(result.outcome).toBe("drafted");
+    // The persisted proposal carries the flag so the diff view warns.
+    const updateArgs = (state.updates[state.updates.length - 1] ?? {}) as {
+      draftStrippedMacros?: boolean;
+    };
+    expect(updateArgs.draftStrippedMacros).toBe(true);
+  });
+
+  // L1 — macro-free body + allowMacroStrip=true → drafter still proceeds,
+  // but draftStrippedMacros stays false (nothing was stripped).
+  it("L1 — allowMacroStrip=true + macro-free body → draftStrippedMacros=false", async () => {
+    const state = baseState({
+      docSource: {
+        id: "ds-1",
+        title: "Widgets API",
+        evergreen: false,
+        allowMacroStrip: true,
+      },
+    });
+    const { ctx } = buildCtx(state, {
+      fetchPageBody: vi.fn(async () => "<p>just prose</p>"),
+    });
+    const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+    expect(result.outcome).toBe("drafted");
+    const updateArgs = (state.updates[state.updates.length - 1] ?? {}) as {
+      draftStrippedMacros?: boolean;
+    };
+    expect(updateArgs.draftStrippedMacros).toBe(false);
+  });
+
+  // L2 — when allowMacroStrip=false (default) AND the page has macros,
+  // the drafter now uses sentinel-preservation instead of abstaining.
+  // This supersedes the prior "abstain on macro-bearing" behavior for
+  // the common case.
+  it("L2 — allowMacroStrip=false + macro-bearing → drafter drafts with sentinels, re-injects macros", async () => {
+    const state = baseState();
+    const macro = '<ac:structured-macro ac:name="info"/>';
+    const { ctx } = buildCtx(state, {
+      fetchPageBody: vi.fn(async () =>
+        `<p>before</p>${macro}<p>after</p>`,
+      ),
+      // Real Claude would generate prose around the sentinel. We mock it
+      // preserving the sentinel verbatim — that's the contract the system
+      // prompt asks for.
+      callClaude: vi.fn(async (_system: string, user: string) => {
+        // L2 trust verify: the user message MUST contain the sentinel,
+        // and MUST NOT contain the original macro text (we sanitized).
+        expect(user).toContain("ANTATLAS-MACRO-0");
+        expect(user).not.toContain('ac:name="info"');
+        return [
+          `<p>updated before</p><!--ANTATLAS-MACRO-0--><p>updated after</p>`,
+          ``,
+          `Sources: events=[evt-1], signals=[sig-1]`,
+        ].join("\n");
+      }),
+    });
+
+    const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+
+    expect(result.outcome).toBe("drafted");
+    // After re-injection, the persisted draftBody contains the ORIGINAL
+    // macro (byte-for-byte) and NOT the sentinel.
+    const updateArgs = (state.updates[state.updates.length - 1] ?? {}) as {
+      draftBody?: string;
+      draftStrippedMacros?: boolean;
+    };
+    expect(updateArgs.draftBody).toContain(macro);
+    expect(updateArgs.draftBody).not.toContain("ANTATLAS-MACRO");
+    // L1 flag stays false — we PRESERVED macros, didn't strip them.
+    expect(updateArgs.draftStrippedMacros).toBe(false);
+  });
+
+  it("L2 — abstains with 'macro-sentinel-mismatch' when Claude drops a sentinel", async () => {
+    const state = baseState();
+    const { ctx } = buildCtx(state, {
+      fetchPageBody: vi.fn(async () =>
+        `<p>x</p><ac:structured-macro ac:name="info"/><p>y</p>`,
+      ),
+      // Claude returns a body WITHOUT the sentinel — i.e. it dropped
+      // the macro. Drafter must abstain rather than silently lose the
+      // macro on publish.
+      callClaude: vi.fn(async () =>
+        `<p>updated</p>\n\nSources: events=[evt-1], signals=[sig-1]`,
+      ),
     });
     const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
     expect(result.outcome).toBe("abstained");
-    if (result.outcome === "abstained") expect(result.reason).toBe("macro-bearing");
+    if (result.outcome === "abstained") {
+      expect(result.reason).toBe("macro-sentinel-mismatch");
+    }
+  });
+
+  it("L2 — abstains with 'macro-sentinel-mismatch' when Claude hallucinates a new sentinel id", async () => {
+    const state = baseState();
+    const { ctx } = buildCtx(state, {
+      fetchPageBody: vi.fn(async () =>
+        `<p>x</p><ac:structured-macro ac:name="info"/><p>y</p>`,
+      ),
+      callClaude: vi.fn(async () =>
+        // Claude invented id=42 which doesn't exist in the input macros.
+        `<p>z</p><!--ANTATLAS-MACRO-42--><p>w</p>\n\nSources: events=[evt-1], signals=[sig-1]`,
+      ),
+    });
+    const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+    expect(result.outcome).toBe("abstained");
+    if (result.outcome === "abstained") {
+      expect(result.reason).toBe("macro-sentinel-mismatch");
+    }
+  });
+
+  // L1 still works when explicitly opted in — supersedes L2 sentinel
+  // preservation (rewrite + strip, the user asked for it).
+  it("L1 takes priority over L2 when allowMacroStrip=true (rewrite + strip, no sentinels)", async () => {
+    const state = baseState({
+      docSource: {
+        id: "ds-1",
+        title: "Widgets API",
+        evergreen: false,
+        allowMacroStrip: true,
+      },
+    });
+    const { ctx } = buildCtx(state, {
+      fetchPageBody: vi.fn(async () =>
+        `<p>x</p><ac:structured-macro ac:name="info"/><p>y</p>`,
+      ),
+      // Assert Claude received the RAW macro (no sentinel), because
+      // allowMacroStrip=true means we're rewriting through the macro.
+      callClaude: vi.fn(async (_system: string, user: string) => {
+        expect(user).not.toContain("ANTATLAS-MACRO");
+        expect(user).toContain('ac:name="info"');
+        return `<p>rewritten</p>\n\nSources: events=[evt-1], signals=[sig-1]`;
+      }),
+    });
+    const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+    expect(result.outcome).toBe("drafted");
+    const updateArgs = (state.updates[state.updates.length - 1] ?? {}) as {
+      draftStrippedMacros?: boolean;
+    };
+    expect(updateArgs.draftStrippedMacros).toBe(true);
   });
 
   it("abstains with 'oversized' when current body exceeds the cap", async () => {
     const huge = "<p>" + "x".repeat(DEFAULT_DRAFTER_POLICY.draftMaxBytes + 1) + "</p>";
     const { ctx } = buildCtx(baseState(), {
       fetchPageBody: vi.fn(async () => huge),
+    });
+    const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+    expect(result.outcome).toBe("abstained");
+    if (result.outcome === "abstained") expect(result.reason).toBe("oversized");
+  });
+
+  // K3 — per-org cap raises the threshold beyond the global default. A
+  // body that would have abstained under the 100K default succeeds when
+  // the org's drafterMaxBodyBytes is set to 200K.
+  it("K3 — per-org drafterMaxBodyBytes override raises the cap (200KB org → 150KB body drafts OK)", async () => {
+    const body150k = "<p>" + "x".repeat(150_000) + "</p>";
+    const state = baseState({
+      settings: {
+        noLLMMode: false,
+        docBodyToLLM: true,
+        drafterTokenBudgetPerHour: 10000,
+        drafterMaxBodyBytes: 200_000,
+      },
+    });
+    const { ctx } = buildCtx(state, {
+      fetchPageBody: vi.fn(async () => body150k),
+    });
+    const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+    // Drafter proceeds past the oversized gate. Subsequent abstain reasons
+    // (macro-bearing on this body's content, etc.) are out of scope here;
+    // assert the OUTCOME isn't "oversized".
+    if (result.outcome === "abstained") {
+      expect(result.reason).not.toBe("oversized");
+    } else {
+      expect(result.outcome).toBe("drafted");
+    }
+  });
+
+  it("K3 — per-org drafterMaxBodyBytes override LOWERS the cap (50KB org → 80KB body abstains)", async () => {
+    const body80k = "<p>" + "x".repeat(80_000) + "</p>";
+    const state = baseState({
+      settings: {
+        noLLMMode: false,
+        docBodyToLLM: true,
+        drafterTokenBudgetPerHour: 10000,
+        drafterMaxBodyBytes: 50_000,
+      },
+    });
+    const { ctx } = buildCtx(state, {
+      fetchPageBody: vi.fn(async () => body80k),
+    });
+    const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+    expect(result.outcome).toBe("abstained");
+    if (result.outcome === "abstained") {
+      expect(result.reason).toBe("oversized");
+      expect(result.detail).toContain("cap is 50000");
+    }
+  });
+
+  it("K3 — falls back to global default (100K) when settings row has no override", async () => {
+    // settings row exists but `drafterMaxBodyBytes` is null/undefined.
+    const body110k = "<p>" + "x".repeat(110_000) + "</p>";
+    const state = baseState({
+      settings: {
+        noLLMMode: false,
+        docBodyToLLM: true,
+        drafterTokenBudgetPerHour: 10000,
+        // drafterMaxBodyBytes intentionally omitted
+      },
+    });
+    const { ctx } = buildCtx(state, {
+      fetchPageBody: vi.fn(async () => body110k),
     });
     const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
     expect(result.outcome).toBe("abstained");
@@ -453,14 +678,25 @@ describe("generateDocUpdateDraft — trust-gate invariants", () => {
     expect(fetchPageBody).not.toHaveBeenCalled();
   });
 
-  it("never calls Claude when current body contains <ac:*> macros", async () => {
-    const callClaude = vi.fn();
+  // L2 — Claude IS called on macro-bearing bodies now (sentinel
+  // preservation path replaces the abstain). The invariant updated:
+  // Claude must NEVER receive the raw `<ac:*>` tag in the prompt;
+  // it sees only the sentinel comment.
+  it("never sends raw <ac:*> macros to Claude (L2 sanitizes to sentinels first)", async () => {
+    const callClaude = vi.fn(async () =>
+      `<p>updated</p><!--ANTATLAS-MACRO-0--><p>more</p>\n\nSources: events=[evt-1], signals=[sig-1]`,
+    );
     const { ctx } = buildCtx(baseState(), {
       callClaude,
       fetchPageBody: vi.fn(async () => `<p>x</p><ac:macro/>`),
     });
     await generateDocUpdateDraft(ctx, PROPOSAL_ID);
-    expect(callClaude).not.toHaveBeenCalled();
+    expect(callClaude).toHaveBeenCalledTimes(1);
+    const userMessage = callClaude.mock.calls[0]![1] as string;
+    // Trust invariant: sanitized body in the prompt — sentinel present,
+    // raw `<ac:macro/>` absent.
+    expect(userMessage).toContain("ANTATLAS-MACRO-0");
+    expect(userMessage).not.toContain("<ac:macro");
   });
 
   it("never records token usage when the call is abstained (no spurious budget consumption)", async () => {

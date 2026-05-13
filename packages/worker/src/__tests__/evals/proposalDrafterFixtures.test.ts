@@ -240,11 +240,13 @@ describe("Drafter eval fixtures (G1)", () => {
   });
 
   // ─────────────────────────────────────────────────────────────────────
-  // 4. macro-skip — drafter must abstain on macro-bearing pages so
-  //    macros aren't stripped from user content. This is the test that
-  //    catches "drafter vandalized the page" regressions.
+  // 4. macro-preserve — post-L2, the drafter PRESERVES macros via
+  //    sentinel replacement instead of abstaining. The published draft
+  //    must contain the original macro bytes-for-bytes; the prompt sent
+  //    to Claude must NOT contain the raw macro.
   // ─────────────────────────────────────────────────────────────────────
-  it("macro-skip: drafter abstains with 'macro-bearing' when current body has <ac:*> macros", async () => {
+  it("macro-preserve: drafter sanitizes macros to sentinels, re-injects after Claude (L2)", async () => {
+    const macro = '<ac:structured-macro ac:name="info"><ac:rich-text-body><p>Heads up</p></ac:rich-text-body></ac:structured-macro>';
     const state = buildFixture({
       events: [
         {
@@ -258,19 +260,25 @@ describe("Drafter eval fixtures (G1)", () => {
     });
 
     const { ctx } = buildCtx(state, {
-      pageBody:
-        '<h2>API</h2><ac:structured-macro ac:name="info"><ac:rich-text-body><p>Heads up</p></ac:rich-text-body></ac:structured-macro><p>Some text.</p>',
-      claudeOutput: "should-never-be-called",
+      pageBody: `<h2>API</h2>${macro}<p>Some text.</p>`,
+      // Claude preserves the sentinel verbatim (the system prompt asks).
+      claudeOutput: `<h2>API rewritten</h2><!--ANTATLAS-MACRO-0--><p>New text.</p>\n\nSources: events=[evt-1], signals=[]`,
     });
 
     const outcome = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
 
-    expect(outcome.outcome).toBe("abstained");
-    if (outcome.outcome === "abstained") {
-      expect(outcome.reason).toBe("macro-bearing");
-    }
-    expect(ctx.callClaude).not.toHaveBeenCalled();
-    expect(state.updates[0]?.draftError).toBe("macro-bearing");
+    expect(outcome.outcome).toBe("drafted");
+    // Claude was called with the SANITIZED body (no raw macro), proving
+    // L2 sanitization happened.
+    expect(ctx.callClaude).toHaveBeenCalledTimes(1);
+    const userMessage = (ctx.callClaude as unknown as { mock: { calls: unknown[][] } }).mock.calls[0]![1] as string;
+    expect(userMessage).toContain("ANTATLAS-MACRO-0");
+    expect(userMessage).not.toContain('ac:name="info"');
+    // Persisted draft body has the ORIGINAL macro re-injected and no
+    // leaked sentinels.
+    const draftBody = state.updates[0]?.draftBody as string;
+    expect(draftBody).toContain(macro);
+    expect(draftBody).not.toContain("ANTATLAS-MACRO");
   });
 
   // ─────────────────────────────────────────────────────────────────────

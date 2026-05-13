@@ -308,6 +308,17 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
       score = scoreFromStaleDays(staleDays);
     }
 
+    // K1 — evergreen docs never drift via the legacy score path. The new
+    // event-driven DocFreshnessState path already honors evergreen via
+    // decideFreshnessFromEvents (line 247); without this branch the
+    // dashboard's score column showed `stale` while `state` showed `fresh`,
+    // the same two-table-drift class of bug Impact-3 fixed for code dates.
+    // BREAKING signals (handled in the event-driven path) still demote.
+    if (evergreen) {
+      score = "fresh";
+      staleDays = 0;
+    }
+
     // S2.2 — build the change-summary input from the SAME evidence the
     // freshness decision used. evidenceEventIds / evidenceSignalIds carry
     // exactly the rows that drove the state; querying by those IDs (rather

@@ -331,11 +331,31 @@ export async function githubRoutes(fastify: FastifyInstance) {
     const rawBody = request.body as string;
     const signature = request.headers["x-hub-signature-256"] as string;
 
-    if (!signature || !verifyWebhookSignature(rawBody, signature)) {
+    // J1 — diagnostic log on every inbound attempt, BEFORE the signature
+    // check. Without this, failed deliveries (URL mismatch, secret drift,
+    // signature regression) are silent in our logs. Trust note: we log
+    // headers + signature-match outcome + payload-size only — NEVER the
+    // raw body. Body bytes are PR titles + diff metadata we don't need
+    // in structured logs.
+    const eventTypeHeader = request.headers["x-github-event"] as string | undefined;
+    const deliveryId = request.headers["x-github-delivery"] as string | undefined;
+    const signatureValid = !!signature && verifyWebhookSignature(rawBody, signature);
+    fastify.log.info(
+      {
+        eventType: eventTypeHeader ?? null,
+        deliveryId: deliveryId ?? null,
+        bodyBytes: rawBody.length,
+        hasSignature: !!signature,
+        signatureValid,
+      },
+      "github.webhook.received",
+    );
+
+    if (!signature || !signatureValid) {
       return reply.code(401).send({ error: "Invalid webhook signature" });
     }
 
-    const eventType = request.headers["x-github-event"] as string;
+    const eventType = eventTypeHeader ?? "";
     const payload = JSON.parse(rawBody);
 
     if (eventType === "installation") {

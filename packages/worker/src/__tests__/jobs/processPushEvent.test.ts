@@ -7,6 +7,11 @@ vi.mock("@prisma/client", () => {
         Promise.resolve({ id: `evt-${create.commitSha}` }),
       ),
     },
+    // K2 — processPushEvent now bumps File.lastCommitDate for touched paths
+    // so downstream legacy-fallback consumers see the new commit metadata.
+    file: {
+      updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+    },
   };
   return { PrismaClient: vi.fn(() => mockPrisma) };
 });
@@ -28,6 +33,7 @@ import type { ProcessPushEventPayload } from "@antatlas/shared";
 function getMockPrisma() {
   return new (PrismaClient as unknown as new () => {
     repoChangeEvent: { upsert: ReturnType<typeof vi.fn> };
+    file: { updateMany: ReturnType<typeof vi.fn> };
   })();
 }
 
@@ -362,5 +368,126 @@ describe("processPushEvent (P1.2b)", () => {
       { sha: "c1", headline: "feat: add /widgets endpoint" },
       { sha: "c2", headline: null },
     ]);
+  });
+
+  // K2 — bumps File.lastCommitDate for every added/modified path so the
+  // legacy compute path (and other downstream readers) reflect new pushes
+  // without waiting for nightly sync.
+  it("K2 — bumps File.lastCommitDate for added + modified paths with race guard", async () => {
+    const prisma = getMockPrisma();
+    const job = makeJob({
+      ...BASE,
+      commits: [
+        {
+          sha: "c1",
+          parentSha: "before123",
+          authorLogin: "alice",
+          authoredAt: "2026-05-13T14:59:13Z",
+          commitKind: "feat",
+          commitHeadline: "feat: add ping",
+          addedPaths: ["routes/testRouter.js"],
+          removedPaths: [],
+          modifiedPaths: ["routes/index.js"],
+        },
+      ],
+    });
+
+    await processPushEvent(job);
+
+    expect(prisma.file.updateMany).toHaveBeenCalledTimes(1);
+    const call = prisma.file.updateMany.mock.calls[0]![0];
+    // Targets the right repo and the union of added + modified paths.
+    expect(call.where.repoId).toBe("repo-1");
+    expect(call.where.path.in).toEqual([
+      "routes/testRouter.js",
+      "routes/index.js",
+    ]);
+    // Race guard: only update rows whose lastCommitDate is null or older
+    // than this commit's authoredAt.
+    expect(call.where.OR).toEqual([
+      { lastCommitDate: null },
+      { lastCommitDate: { lt: new Date("2026-05-13T14:59:13Z") } },
+    ]);
+    // Update payload: metadata only — no body, no content.
+    expect(call.data).toEqual({
+      lastCommitDate: new Date("2026-05-13T14:59:13Z"),
+      lastCommitSha: "c1",
+      lastCommitAuthor: "alice",
+    });
+  });
+
+  it("K2 — does NOT touch File rows for `removed` paths (those drop via ingest reconcile)", async () => {
+    const prisma = getMockPrisma();
+    const job = makeJob({
+      ...BASE,
+      commits: [
+        {
+          sha: "c-rm",
+          parentSha: "before123",
+          authorLogin: "alice",
+          authoredAt: "2026-05-13T14:59:13Z",
+          commitKind: null,
+          commitHeadline: "chore: drop legacy",
+          addedPaths: [],
+          removedPaths: ["routes/old.js"],
+          modifiedPaths: [],
+        },
+      ],
+    });
+
+    await processPushEvent(job);
+
+    // Removed-only commits still enqueue classifyChange (paths.length > 0)
+    // but should NOT call file.updateMany since touchedPaths is empty.
+    expect(prisma.file.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("K2 — skips file.updateMany entirely when commit has no paths at all (e.g. merge commit)", async () => {
+    const prisma = getMockPrisma();
+    const job = makeJob({
+      ...BASE,
+      commits: [
+        {
+          sha: "c-merge",
+          parentSha: "before123",
+          authorLogin: "alice",
+          authoredAt: "2026-05-13T14:59:13Z",
+          commitKind: null,
+          commitHeadline: "Merge",
+          addedPaths: [],
+          removedPaths: [],
+          modifiedPaths: [],
+        },
+      ],
+    });
+
+    await processPushEvent(job);
+
+    expect(prisma.file.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("K2 — handles null authorLogin defensively (writes null, doesn't crash)", async () => {
+    const prisma = getMockPrisma();
+    const job = makeJob({
+      ...BASE,
+      commits: [
+        {
+          sha: "c1",
+          parentSha: "before123",
+          authorLogin: null,
+          authoredAt: "2026-05-13T14:59:13Z",
+          commitKind: null,
+          commitHeadline: "chore: x",
+          addedPaths: [],
+          removedPaths: [],
+          modifiedPaths: ["a.ts"],
+        },
+      ],
+    });
+
+    await processPushEvent(job);
+
+    const call = prisma.file.updateMany.mock.calls[0]![0];
+    expect(call.data.lastCommitAuthor).toBeNull();
   });
 });

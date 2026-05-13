@@ -98,6 +98,44 @@ export async function processPushEvent(job: Job<ProcessPushEventPayload>) {
       };
       await webhookQueue.add(JOBS.CLASSIFY_CHANGE, classifyPayload);
       classifyEnqueued++;
+
+      // K2 — keep `File.lastCommitDate` in sync with the new event so
+      // downstream consumers that still read the per-file column (legacy
+      // freshness score fallback, coverage-gaps, scout) see the recent
+      // change too. Touched paths only — `removed` paths drop their
+      // commit metadata via cascade when the row is later deleted by the
+      // ingest reconcile pass; we don't try to update them here.
+      //
+      // Race protection: `lastCommitDate < authoredAt` guards an older
+      // push that arrives after a newer one from overwriting fresher
+      // metadata. updateMany with the date filter is atomic per row.
+      //
+      // Trust note: metadata only (date, sha, author login). Never the
+      // commit body or path contents.
+      const touchedPaths = [...commit.addedPaths, ...commit.modifiedPaths];
+      if (touchedPaths.length > 0) {
+        const result = await prisma.file.updateMany({
+          where: {
+            repoId,
+            path: { in: touchedPaths },
+            OR: [
+              { lastCommitDate: null },
+              { lastCommitDate: { lt: authoredAt } },
+            ],
+          },
+          data: {
+            lastCommitDate: authoredAt,
+            lastCommitSha: commit.sha,
+            lastCommitAuthor: commit.authorLogin ?? null,
+          },
+        });
+        if (result.count > 0) {
+          logger.info(
+            { orgId, repoId, commitSha: commit.sha, filesBumped: result.count },
+            "Bumped File.lastCommitDate for touched paths",
+          );
+        }
+      }
     }
   }
 

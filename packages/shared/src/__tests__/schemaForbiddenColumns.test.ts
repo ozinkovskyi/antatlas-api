@@ -59,7 +59,18 @@ const ALLOW_LIST: ReadonlyArray<{ model: string; column: string; reason: string 
   // Allow-listing here documents the consent surface name.
   { model: "OrganizationSettings", column: "docBodyToLLM",
     reason: "F3 — Boolean consent flag governing body-to-LLM transmission; the column itself stores no body content" },
+  // K3 (Post-F3 sprint) — per-org override for the drafter's max body
+  // size in bytes. Int column, not content. Allow-listed because the
+  // column name contains "Body" → matches the forbidden regex; the value
+  // itself is a numeric cap (default 100K, bound 10K-500K at the API).
+  { model: "OrganizationSettings", column: "drafterMaxBodyBytes",
+    reason: "K3 — Int max-bytes cap for the drafter's input body; stores no body content" },
 ];
+
+// L1 (Post-F3 sprint) — `DocSource.allowMacroStrip` (Boolean) and
+// `DocUpdateProposal.draftStrippedMacros` (Boolean) are NOT allow-listed
+// because their names don't match the forbidden regex. They're documented
+// in the schema with full reviewer rationale.
 
 const SCHEMA_PATH = join(__dirname, "..", "..", "prisma", "schema.prisma");
 

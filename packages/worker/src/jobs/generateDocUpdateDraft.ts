@@ -44,6 +44,10 @@ import {
   validateDraftBody,
   MAX_DRAFT_BODY_BYTES,
   FORBIDDEN_TAG_PREFIXES,
+  extractMacros,
+  reinjectMacros,
+  SentinelMismatchError,
+  type ExtractedMacro,
 } from "./proposalDrafterUtils.js";
 
 // ────────────────────────────────────────────────────────────────────
@@ -123,6 +127,9 @@ interface LoadedProposal {
   matchRepoId: string | null;
   matchSpecId: string | null;
   evergreen: boolean;
+  // L1 — per-doc opt-in. When true, the drafter rewrites macro-bearing
+  // pages instead of abstaining.
+  allowMacroStrip: boolean;
   confluencePageId: string | null;
   docSourceTitle: string;
   relatedEventIds: string[];
@@ -140,6 +147,9 @@ interface DrafterConsent {
   noLLMMode: boolean;
   docBodyToLLM: boolean;
   tokenBudgetPerHour: number;
+  // K3 — per-org body-size override. Falls back to ctx.policy.draftMaxBytes
+  // (the global MAX_DRAFT_BODY_BYTES default) when unset.
+  maxBodyBytes: number;
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -242,24 +252,53 @@ export async function generateDocUpdateDraft(
     return await abstain(ctx, loaded, "fetch-failed", detail);
   }
 
-  // 8. Pre-LLM body checks — abstain on macros/oversized before paying for tokens
+  // 8. Pre-LLM body checks — abstain on macros/oversized before paying
+  // for tokens. K3: use consent.maxBodyBytes which is the per-org override
+  // when set, falling back to ctx.policy.draftMaxBytes otherwise.
   const bodyBytes = Buffer.byteLength(currentBody, "utf8");
-  if (bodyBytes > ctx.policy.draftMaxBytes) {
-    return await abstain(ctx, loaded, "oversized", `body is ${bodyBytes} bytes`);
+  if (bodyBytes > consent.maxBodyBytes) {
+    return await abstain(
+      ctx,
+      loaded,
+      "oversized",
+      `body is ${bodyBytes} bytes; cap is ${consent.maxBodyBytes}`,
+    );
   }
-  if (containsForbiddenTag(currentBody)) {
-    return await abstain(ctx, loaded, "macro-bearing", "current body contains <ac:*> or <ri:*> macros");
+  // L1 + L2 — macro handling. Three branches:
+  //   • macros + allowMacroStrip=true       → L1 path: rewrite and strip;
+  //                                            persist draftStrippedMacros=true.
+  //   • macros + allowMacroStrip=false      → L2 path: replace each macro
+  //                                            with a sentinel before calling
+  //                                            Claude, re-inject after.
+  //   • no macros                            → straight path; nothing to do.
+  const currentBodyHasMacros = containsForbiddenTag(currentBody);
+  let macrosForL2: ExtractedMacro[] = [];
+  let bodyForLLM = currentBody;
+  let usingL2Preservation = false;
+  if (currentBodyHasMacros && !loaded.allowMacroStrip) {
+    // L2 path — replace macros with sentinels before Claude sees the body.
+    const extracted = extractMacros(currentBody);
+    macrosForL2 = extracted.macros;
+    bodyForLLM = extracted.sanitized;
+    usingL2Preservation = true;
+    ctx.logger.info(
+      { proposalId, macroCount: macrosForL2.length },
+      "drafter.run: applying L2 macro-preservation sentinels",
+    );
   }
 
-  // 9. Build prompt + call Claude
+  // 9. Build prompt + call Claude. L2: when sentinels are in play, send
+  // the sanitized body and instruct Claude to preserve every sentinel
+  // exactly. We re-inject the originals after validation.
   const evidence = await loadEvidence(ctx, loaded);
   const userMessage = buildDrafterPrompt({
     docTitle: loaded.docSourceTitle,
-    currentBody,
+    currentBody: bodyForLLM,
     matchStatus: loaded.matchStatus,
     matchScore: loaded.matchScore,
     events: evidence.events,
     signals: evidence.signals,
+    preserveMacroSentinels: usingL2Preservation,
   });
 
   let llmRaw: string;
@@ -324,17 +363,36 @@ export async function generateDocUpdateDraft(
         matchStatus: null,
         matchScore: null,
       });
-  const bodyHash = sha256Hex(finalBody);
+
+  // L2 — re-inject original macros in place of each sentinel. If any
+  // sentinel was dropped, duplicated, or hallucinated, abstain rather
+  // than persist a body with leaky `<!--ANTATLAS-MACRO-N-->` comments
+  // OR with missing macros. The original page is untouched on abstain.
+  let bodyWithMacros: string;
+  try {
+    bodyWithMacros = usingL2Preservation
+      ? reinjectMacros(finalBody, macrosForL2)
+      : finalBody;
+  } catch (err) {
+    const detail = err instanceof SentinelMismatchError
+      ? err.message
+      : err instanceof Error ? err.message : String(err);
+    return await abstain(ctx, loaded, "macro-sentinel-mismatch", detail);
+  }
+  const bodyHash = sha256Hex(bodyWithMacros);
   await ctx.prisma.docUpdateProposal.update({
     where: { id: proposalId },
     data: {
-      draftBody: finalBody,
+      draftBody: bodyWithMacros,
       draftBodyHash: bodyHash,
       draftedAt: ctx.now(),
       draftEventIds: evidence.events.map((e) => e.id),
       draftSignalIds: evidence.signals.map((s) => s.id),
       draftModel: ctx.policy.draftModel,
       draftError: null,
+      // L1 — propagate the "macros will be stripped" signal to the
+      // proposal so the diff view can warn the reviewer.
+      draftStrippedMacros: currentBodyHasMacros && loaded.allowMacroStrip,
     },
   });
   await ctx.ledger.recordUsage(loaded.orgId, estimatedTokens, ctx.now());
@@ -379,6 +437,7 @@ async function loadProposalContext(
           id: true,
           title: true,
           evergreen: true,
+          allowMacroStrip: true,
           confluencePage: { select: { confluencePageId: true } },
         },
       },
@@ -400,6 +459,7 @@ async function loadProposalContext(
     matchRepoId: proposal.match.repoId,
     matchSpecId: proposal.match.specId,
     evergreen: proposal.docSource.evergreen,
+    allowMacroStrip: proposal.docSource.allowMacroStrip ?? false,
     confluencePageId: proposal.docSource.confluencePage?.confluencePageId ?? null,
     docSourceTitle: proposal.docSource.title,
     relatedEventIds: proposal.relatedEventIds,
@@ -419,6 +479,7 @@ async function loadConsent(ctx: DrafterContext, orgId: string): Promise<DrafterC
     noLLMMode: settings?.noLLMMode ?? false,
     docBodyToLLM: settings?.docBodyToLLM ?? false,
     tokenBudgetPerHour: settings?.drafterTokenBudgetPerHour ?? ctx.policy.tokenBudgetPerHour,
+    maxBodyBytes: settings?.drafterMaxBodyBytes ?? ctx.policy.draftMaxBytes,
   };
 }
 
@@ -457,6 +518,10 @@ interface BuildDrafterPromptInput {
   matchScore: number | null;
   events: { id: string; commitHeadline: string | null; authoredAt: Date }[];
   signals: { id: string; changeType: string; pointer: string; before: unknown; after: unknown }[];
+  // L2 — true when the body contains macro sentinels Claude must preserve.
+  // The prompt gets an extra paragraph instructing Claude not to modify
+  // the `<!--ANTATLAS-MACRO-N-->` comments. Defaults false.
+  preserveMacroSentinels?: boolean;
 }
 
 /** Build the user message Claude sees. Pure — exported for direct test. */
@@ -480,6 +545,21 @@ export function buildDrafterPrompt(input: BuildDrafterPromptInput): string {
         ].join("\n");
       }).join("\n")
     : "  (none)";
+  // L2 — when the body has macro sentinels we need Claude to preserve
+  // them verbatim. Folded into the user message so it's tied to this
+  // specific request's sentinels rather than the shared system prompt.
+  const sentinelInstruction = input.preserveMacroSentinels
+    ? [
+        "",
+        "CRITICAL: The body contains `<!--ANTATLAS-MACRO-N-->` HTML comments.",
+        "These are placeholders for Confluence macros we'll re-inject after",
+        "your response. You MUST preserve EVERY sentinel exactly as it appears,",
+        "in the same position relative to the surrounding prose. Do NOT remove,",
+        "modify, renumber, or fabricate new sentinels. If a sentinel doesn't",
+        "make sense for the updated content, leave it where it is anyway —",
+        "we'll handle the macro on our side.",
+      ].join("\n")
+    : "";
   return [
     `DOCUMENTATION PAGE: "${input.docTitle}"`,
     `MATCH: ${confidence}`,
@@ -492,6 +572,7 @@ export function buildDrafterPrompt(input: BuildDrafterPromptInput): string {
     "",
     "EVIDENCE — breaking spec change signals:",
     signalLines,
+    sentinelInstruction,
     "",
     "Produce the UPDATED full body per the system prompt rules.",
     "End with: Sources: events=[<ids>], signals=[<ids>]",

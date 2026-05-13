@@ -8,6 +8,11 @@ import {
   checkNoForbiddenMacros,
   findForbiddenTagName,
   InMemoryTokenLedger,
+  extractMacros,
+  reinjectMacros,
+  SentinelMismatchError,
+  MACRO_SENTINEL_PREFIX,
+  MACRO_SENTINEL_SUFFIX,
 } from "../../jobs/proposalDrafterUtils.js";
 import { PROPOSAL_DRAFT_SYSTEM_PROMPT } from "../../integrations/claude.client.js";
 
@@ -363,5 +368,114 @@ describe("InMemoryTokenLedger", () => {
     ledger.clearAll();
     expect(await ledger.totalInWindow("org-1", 60 * 60 * 1000)).toBe(0);
     expect(await ledger.totalInWindow("org-2", 60 * 60 * 1000)).toBe(0);
+  });
+});
+
+// ──────────────────────────────────────────────────────────────────────
+// L2 — extract / reinject macro sentinels
+// ──────────────────────────────────────────────────────────────────────
+
+describe("extractMacros (L2)", () => {
+  it("returns the body unchanged when there are no macros", () => {
+    const body = "<h2>Title</h2><p>just prose</p>";
+    const result = extractMacros(body);
+    expect(result.sanitized).toBe(body);
+    expect(result.macros).toEqual([]);
+  });
+
+  it("replaces a paired <ac:structured-macro> with a sentinel", () => {
+    const body = '<p>before</p><ac:structured-macro ac:name="info"><ac:rich-text-body><p>note</p></ac:rich-text-body></ac:structured-macro><p>after</p>';
+    const result = extractMacros(body);
+    expect(result.macros).toHaveLength(1);
+    expect(result.sanitized).toBe(
+      `<p>before</p>${MACRO_SENTINEL_PREFIX}0${MACRO_SENTINEL_SUFFIX}<p>after</p>`,
+    );
+    expect(result.macros[0]!.original).toContain("ac:structured-macro");
+  });
+
+  it("replaces a self-closing <ri:url />", () => {
+    const body = '<p>see <ri:url ri:value="https://x.com" /> please</p>';
+    const result = extractMacros(body);
+    expect(result.macros).toHaveLength(1);
+    expect(result.sanitized).toBe(
+      `<p>see ${MACRO_SENTINEL_PREFIX}0${MACRO_SENTINEL_SUFFIX} please</p>`,
+    );
+    expect(result.macros[0]!.original).toBe('<ri:url ri:value="https://x.com" />');
+  });
+
+  it("handles multiple macros in order (numbered 0, 1, 2)", () => {
+    const body = '<p>a</p><ac:structured-macro ac:name="info"></ac:structured-macro><p>b</p><ri:url ri:value="x" /><p>c</p>';
+    const result = extractMacros(body);
+    expect(result.macros).toHaveLength(2);
+    expect(result.sanitized).toBe(
+      `<p>a</p>${MACRO_SENTINEL_PREFIX}0${MACRO_SENTINEL_SUFFIX}<p>b</p>${MACRO_SENTINEL_PREFIX}1${MACRO_SENTINEL_SUFFIX}<p>c</p>`,
+    );
+  });
+
+  // L2 trust verify — round-trip preserves the original macros byte-for-byte.
+  // If extractMacros + reinjectMacros doesn't round-trip on real input, we
+  // can't claim "we preserve macros."
+  it("L2 round-trip — reinjectMacros(extractMacros(x).sanitized, .macros) === x", () => {
+    const inputs = [
+      "<p>plain</p>",
+      '<p>before</p><ac:structured-macro ac:name="info"><ac:rich-text-body><p>note</p></ac:rich-text-body></ac:structured-macro><p>after</p>',
+      '<p>see <ri:url ri:value="https://x.com" /></p>',
+      '<ac:structured-macro ac:name="status"/>',
+      '<p>a</p><ac:structured-macro ac:name="info"></ac:structured-macro><p>b</p><ri:url ri:value="x" /><p>c</p>',
+    ];
+    for (const input of inputs) {
+      const { sanitized, macros } = extractMacros(input);
+      const round = reinjectMacros(sanitized, macros);
+      expect(round, `round-trip failed for: ${input.slice(0, 80)}`).toBe(input);
+    }
+  });
+});
+
+describe("reinjectMacros (L2)", () => {
+  it("is a no-op when there are no sentinels and no macros", () => {
+    expect(reinjectMacros("<p>just prose</p>", [])).toBe("<p>just prose</p>");
+  });
+
+  it("throws SentinelMismatchError on unknown sentinel id (Claude hallucinated)", () => {
+    expect(() =>
+      reinjectMacros(
+        `<p>x ${MACRO_SENTINEL_PREFIX}99${MACRO_SENTINEL_SUFFIX} y</p>`,
+        [{ sentinel: `${MACRO_SENTINEL_PREFIX}0${MACRO_SENTINEL_SUFFIX}`, original: "<ac:foo/>" }],
+      ),
+    ).toThrow(SentinelMismatchError);
+  });
+
+  it("throws SentinelMismatchError when a sentinel appears more than once", () => {
+    const dup = `<p>${MACRO_SENTINEL_PREFIX}0${MACRO_SENTINEL_SUFFIX}</p><p>${MACRO_SENTINEL_PREFIX}0${MACRO_SENTINEL_SUFFIX}</p>`;
+    expect(() =>
+      reinjectMacros(dup, [
+        { sentinel: `${MACRO_SENTINEL_PREFIX}0${MACRO_SENTINEL_SUFFIX}`, original: "<ac:x/>" },
+      ]),
+    ).toThrow(SentinelMismatchError);
+  });
+
+  it("throws SentinelMismatchError when an input sentinel is missing from output (Claude dropped it)", () => {
+    expect(() =>
+      reinjectMacros("<p>just prose</p>", [
+        { sentinel: `${MACRO_SENTINEL_PREFIX}0${MACRO_SENTINEL_SUFFIX}`, original: "<ac:x/>" },
+      ]),
+    ).toThrow(SentinelMismatchError);
+  });
+
+  it("lists ALL missing sentinels in the error message", () => {
+    try {
+      reinjectMacros(`<p>${MACRO_SENTINEL_PREFIX}0${MACRO_SENTINEL_SUFFIX}</p>`, [
+        { sentinel: `${MACRO_SENTINEL_PREFIX}0${MACRO_SENTINEL_SUFFIX}`, original: "<ac:a/>" },
+        { sentinel: `${MACRO_SENTINEL_PREFIX}1${MACRO_SENTINEL_SUFFIX}`, original: "<ac:b/>" },
+        { sentinel: `${MACRO_SENTINEL_PREFIX}2${MACRO_SENTINEL_SUFFIX}`, original: "<ac:c/>" },
+      ]);
+      expect.fail("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(SentinelMismatchError);
+      const msg = (err as Error).message;
+      expect(msg).toContain("2 sentinel(s) missing");
+      expect(msg).toContain(`${MACRO_SENTINEL_PREFIX}1${MACRO_SENTINEL_SUFFIX}`);
+      expect(msg).toContain(`${MACRO_SENTINEL_PREFIX}2${MACRO_SENTINEL_SUFFIX}`);
+    }
   });
 });

@@ -286,6 +286,179 @@ export {
 } from "./freshnessSummary.js";
 
 // ────────────────────────────────────────────────────────────────────
+// L2 — Macro preservation via sentinel replacement
+// ────────────────────────────────────────────────────────────────────
+//
+// The drafter abstains on macro-bearing pages by default (B1 trust
+// contract — never strip user content). L2 unlocks those pages by
+// replacing every `<ac:*>...</ac:*>` and `<ri:* />` block with an
+// opaque sentinel comment BEFORE sending to Claude. Claude rewrites
+// prose around the sentinels; we then re-inject the original macro
+// blocks in place of each sentinel before persisting.
+//
+// Trust invariant: Claude MUST NOT remove, modify, or fabricate
+// sentinels. If any sentinel doesn't appear exactly once in Claude's
+// output, OR a sentinel referencing an unknown id appears, the
+// drafter abstains with `macro-sentinel-mismatch`. The original page
+// is unaffected — abstain-over-strip still holds.
+
+export const MACRO_SENTINEL_PREFIX = "<!--ANTATLAS-MACRO-";
+export const MACRO_SENTINEL_SUFFIX = "-->";
+
+/** Matches `<!--ANTATLAS-MACRO-<digits>-->` in arbitrary text. */
+const MACRO_SENTINEL_RE = /<!--ANTATLAS-MACRO-(\d+)-->/g;
+
+/**
+ * Matches a macro block in Confluence storage format:
+ *   • paired:        <ac:structured-macro ...>...</ac:structured-macro>
+ *   • self-closing:  <ri:url ri:value="..." />
+ *   • nested macros (e.g. <ac:rich-text-body><ac:structured-macro/></ac:rich-text-body>)
+ *     handled by greedy outermost match — see tests.
+ *
+ * The regex is intentionally tolerant: it doesn't validate the exact
+ * Confluence schema, only the tag prefix and the open/close pairing.
+ * Anything weirder than that is best left to abstain-on-validate.
+ */
+function findOutermostMacro(xhtml: string, from: number): { start: number; end: number } | null {
+  const lower = xhtml.toLowerCase();
+  let best: { start: number; end: number } | null = null;
+  for (const prefix of FORBIDDEN_TAG_PREFIXES) {
+    const open = `<${prefix}`;
+    const openIdx = lower.indexOf(open, from);
+    if (openIdx === -1) continue;
+    // Find end: either a self-closing `/>` or a matching closing tag.
+    // We scan forward, tracking depth of same-prefix tags so nested
+    // macros are treated as one outermost block.
+    const tagBodyEnd = lower.indexOf(">", openIdx);
+    if (tagBodyEnd === -1) continue;
+    const isSelfClosing = lower[tagBodyEnd - 1] === "/";
+    if (isSelfClosing) {
+      if (!best || openIdx < best.start) best = { start: openIdx, end: tagBodyEnd + 1 };
+      continue;
+    }
+    // Paired: walk forward tracking same-prefix open/close depth.
+    let depth = 1;
+    let cursor = tagBodyEnd + 1;
+    while (cursor < lower.length && depth > 0) {
+      const nextOpen = lower.indexOf(`<${prefix}`, cursor);
+      const nextClose = lower.indexOf(`</${prefix}`, cursor);
+      if (nextClose === -1) break;
+      if (nextOpen !== -1 && nextOpen < nextClose) {
+        // Skip the open's `>` to avoid false depth on `<ac:* attr=">"`.
+        const innerEnd = lower.indexOf(">", nextOpen);
+        if (innerEnd === -1) break;
+        // Self-closing inner tags don't change depth.
+        if (lower[innerEnd - 1] !== "/") depth++;
+        cursor = innerEnd + 1;
+      } else {
+        depth--;
+        cursor = lower.indexOf(">", nextClose);
+        if (cursor === -1) break;
+        cursor++;
+      }
+    }
+    if (depth === 0) {
+      const end = cursor;
+      if (!best || openIdx < best.start) best = { start: openIdx, end };
+    }
+  }
+  return best;
+}
+
+export interface ExtractedMacro {
+  /** Sentinel placeholder we substitute into the body. */
+  sentinel: string;
+  /** Original macro source (Confluence storage format), preserved byte-for-byte. */
+  original: string;
+}
+
+export interface ExtractMacrosResult {
+  /** Body with each macro replaced by its sentinel. */
+  sanitized: string;
+  /** Ordered list of macros — same order as their sentinel ids (0, 1, 2, …). */
+  macros: ExtractedMacro[];
+}
+
+/**
+ * Walk the body left-to-right, replacing each macro block with a
+ * stable sentinel. Returns the sanitized body + the ordered macro list.
+ */
+export function extractMacros(xhtml: string): ExtractMacrosResult {
+  const macros: ExtractedMacro[] = [];
+  const parts: string[] = [];
+  let cursor = 0;
+  while (cursor < xhtml.length) {
+    const macro = findOutermostMacro(xhtml, cursor);
+    if (!macro) {
+      parts.push(xhtml.slice(cursor));
+      break;
+    }
+    parts.push(xhtml.slice(cursor, macro.start));
+    const sentinel = `${MACRO_SENTINEL_PREFIX}${macros.length}${MACRO_SENTINEL_SUFFIX}`;
+    parts.push(sentinel);
+    macros.push({ sentinel, original: xhtml.slice(macro.start, macro.end) });
+    cursor = macro.end;
+  }
+  return { sanitized: parts.join(""), macros };
+}
+
+/**
+ * Substitute each sentinel in `sanitized` with the corresponding
+ * original macro block. Throws SentinelMismatchError on:
+ *   • a sentinel id outside [0, macros.length)
+ *   • a sentinel that appears more than once
+ *   • a sentinel from the input list that doesn't appear at all
+ *
+ * Returns the re-injected body. Pure function.
+ */
+export function reinjectMacros(sanitized: string, macros: readonly ExtractedMacro[]): string {
+  const seen = new Set<number>();
+  let result = sanitized;
+  let match: RegExpExecArray | null;
+  MACRO_SENTINEL_RE.lastIndex = 0;
+  // First pass — validate every sentinel id is known and unique.
+  while ((match = MACRO_SENTINEL_RE.exec(sanitized)) !== null) {
+    const id = Number(match[1]);
+    if (!Number.isInteger(id) || id < 0 || id >= macros.length) {
+      throw new SentinelMismatchError(
+        `unknown sentinel id: ${match[0]} (only 0..${macros.length - 1} are valid)`,
+      );
+    }
+    if (seen.has(id)) {
+      throw new SentinelMismatchError(
+        `sentinel ${match[0]} appeared more than once in drafter output`,
+      );
+    }
+    seen.add(id);
+  }
+  // Second pass — every input macro must appear in the output.
+  if (seen.size !== macros.length) {
+    const missing: number[] = [];
+    for (let i = 0; i < macros.length; i++) {
+      if (!seen.has(i)) missing.push(i);
+    }
+    throw new SentinelMismatchError(
+      `${missing.length} sentinel(s) missing from drafter output: ${missing
+        .map((i) => `${MACRO_SENTINEL_PREFIX}${i}${MACRO_SENTINEL_SUFFIX}`)
+        .join(", ")}`,
+    );
+  }
+  // Third pass — substitute. Each sentinel appears exactly once at this
+  // point so a simple replace is correct.
+  for (let i = 0; i < macros.length; i++) {
+    result = result.replace(macros[i]!.sentinel, macros[i]!.original);
+  }
+  return result;
+}
+
+export class SentinelMismatchError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SentinelMismatchError";
+  }
+}
+
+// ────────────────────────────────────────────────────────────────────
 // Drafter abstain reasons — exhaustive enum-like union
 // ────────────────────────────────────────────────────────────────────
 
@@ -305,6 +478,7 @@ export type DrafterAbstainReason =
   | "low-confidence"      // DocCodeMatch.score < 70 (auto_linked threshold)
   | "evergreen"           // DocSource.evergreen=true (aspirational doc)
   | "macro-bearing"       // current body contains <ac:*> macros
+  | "macro-sentinel-mismatch" // L2: Claude dropped, modified, or hallucinated a macro sentinel
   | "oversized"           // current body or draft output > MAX_DRAFT_BODY_BYTES
   | "budget-exhausted"    // org's hourly token budget reached
   | "invalid-output"      // Claude returned malformed XHTML or invented an id

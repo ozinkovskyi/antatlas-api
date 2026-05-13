@@ -5,6 +5,7 @@ import {
   JOBS,
   decide,
   resolveFreshnessConfig,
+  stripCodeFences,
   type LinkDocsToCodePayload,
 } from "@antatlas/shared";
 import { callClaude, LINKING_SYSTEM_PROMPT } from "../integrations/claude.client.js";
@@ -162,7 +163,10 @@ REPOSITORIES AND THEIR TOP-LEVEL STRUCTURE:
 ${repoSummary.map((r) => `- ${r.name}: ${r.topLevelDirs.join(", ")}`).join("\n")}
 `;
         const llmResponse = await callClaude(LINKING_SYSTEM_PROMPT, userMessage);
-        const parsed = JSON.parse(llmResponse) as { links: LLMLink[] };
+        // J2 — Claude sometimes wraps JSON in markdown fences (```json ... ```)
+        // even when the system prompt asks for raw JSON. JSON.parse on the
+        // wrapper throws and the page is silently skipped. Strip defensively.
+        const parsed = JSON.parse(stripCodeFences(llmResponse)) as { links: LLMLink[] };
         const result = llmLinksToSignalsWithDrops(parsed.links, repos);
         llmSignals = result.signals;
         if (result.droppedRepoNames.length > 0) {
