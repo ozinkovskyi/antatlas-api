@@ -79,6 +79,11 @@ const llmFeaturesSchema = z.object({
     .min(LLM_FEATURES_BODY_CAP_MIN)
     .max(LLM_FEATURES_BODY_CAP_MAX)
     .optional(),
+  // T1 — operator-only diagnostic. When true, the drafter emits a bounded
+  // slice of Claude's raw response on validator-fail abstain. Off by
+  // default; the operator flips it per-org when diagnosing a recurring
+  // invalid-output abstain on a specific page.
+  drafterDebugLogRawOnFailure: z.boolean().optional(),
 });
 
 export async function settingsRoutes(fastify: FastifyInstance) {
@@ -263,12 +268,18 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     app.get("/api/v1/settings/llm-features", async (request, reply) => {
       const settings = await prisma.organizationSettings.findUnique({
         where: { orgId: request.org.id },
-        select: { docBodyToLLM: true, drafterTokenBudgetPerHour: true, drafterMaxBodyBytes: true },
+        select: {
+          docBodyToLLM: true,
+          drafterTokenBudgetPerHour: true,
+          drafterMaxBodyBytes: true,
+          drafterDebugLogRawOnFailure: true,
+        },
       });
       return reply.send({
         docBodyToLLM: settings?.docBodyToLLM ?? false,
         drafterTokenBudgetPerHour: settings?.drafterTokenBudgetPerHour ?? 10000,
         drafterMaxBodyBytes: settings?.drafterMaxBodyBytes ?? 100000,
+        drafterDebugLogRawOnFailure: settings?.drafterDebugLogRawOnFailure ?? false,
         confluenceWritebackEnabled: config.ENABLE_CONFLUENCE_DRAFT_WRITEBACK,
       });
     });
@@ -283,6 +294,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
         docBodyToLLM?: boolean;
         drafterTokenBudgetPerHour?: number;
         drafterMaxBodyBytes?: number;
+        drafterDebugLogRawOnFailure?: boolean;
       } = {};
       if ("docBodyToLLM" in body && body.docBodyToLLM !== undefined) {
         data.docBodyToLLM = body.docBodyToLLM;
@@ -299,6 +311,12 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       ) {
         data.drafterMaxBodyBytes = body.drafterMaxBodyBytes;
       }
+      if (
+        "drafterDebugLogRawOnFailure" in body &&
+        body.drafterDebugLogRawOnFailure !== undefined
+      ) {
+        data.drafterDebugLogRawOnFailure = body.drafterDebugLogRawOnFailure;
+      }
       await prisma.organizationSettings.upsert({
         where: { orgId: request.org.id },
         create: { orgId: request.org.id, ...data },
@@ -306,12 +324,18 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       });
       const settings = await prisma.organizationSettings.findUnique({
         where: { orgId: request.org.id },
-        select: { docBodyToLLM: true, drafterTokenBudgetPerHour: true, drafterMaxBodyBytes: true },
+        select: {
+          docBodyToLLM: true,
+          drafterTokenBudgetPerHour: true,
+          drafterMaxBodyBytes: true,
+          drafterDebugLogRawOnFailure: true,
+        },
       });
       return reply.send({
         docBodyToLLM: settings?.docBodyToLLM ?? false,
         drafterTokenBudgetPerHour: settings?.drafterTokenBudgetPerHour ?? 10000,
         drafterMaxBodyBytes: settings?.drafterMaxBodyBytes ?? 100000,
+        drafterDebugLogRawOnFailure: settings?.drafterDebugLogRawOnFailure ?? false,
       });
     });
 

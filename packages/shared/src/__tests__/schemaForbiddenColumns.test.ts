@@ -65,6 +65,14 @@ const ALLOW_LIST: ReadonlyArray<{ model: string; column: string; reason: string 
   // itself is a numeric cap (default 100K, bound 10K-500K at the API).
   { model: "OrganizationSettings", column: "drafterMaxBodyBytes",
     reason: "K3 — Int max-bytes cap for the drafter's input body; stores no body content" },
+  // T1 (Post-F3 follow-up) — operator-only diagnostic toggle. Boolean
+  // column, not content. Matches the forbidden regex because the name
+  // includes "Raw"; the column itself controls whether the drafter
+  // *logs* a bounded slice of Claude's raw response on validator-fail.
+  // The log line is bounded to ~400 chars; no content is persisted in
+  // the DB by this column.
+  { model: "OrganizationSettings", column: "drafterDebugLogRawOnFailure",
+    reason: "T1 — Boolean opt-in for logging a bounded slice of Claude's raw response on validator-fail; stores no content in the DB" },
 ];
 
 // L1 (Post-F3 sprint) — `DocSource.allowMacroStrip` (Boolean) and

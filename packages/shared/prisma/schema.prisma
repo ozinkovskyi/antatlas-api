@@ -124,6 +124,14 @@ model OrganizationSettings {
   // raise this up to 500KB without code changes. API enforces 10K-500K
   // at the boundary as a guardrail against operator typos.
   drafterMaxBodyBytes       Int @default(100000)
+  // T1 (Post-F3 follow-up) — operator-only diagnostic. When true, the
+  // drafter emits one extra structured log line on validator-failure
+  // abstain containing a bounded 400-byte slice of Claude's raw response
+  // around the parser's reported error position. Default OFF — the slice
+  // contains LLM-derived content that we don't otherwise persist anywhere,
+  // so opting in is a deliberate operator action while diagnosing a
+  // recurring `invalid-output` abstain on a specific org/page.
+  drafterDebugLogRawOnFailure Boolean @default(false)
   // P2.7 — per-org retention TTLs in days. NULL on any field falls back
   // to the shared default (RepoChangeEvent=365, TrailEvent=365,
   // SourceFetchAudit=90, MatchDecisionLog=indefinite — represented as

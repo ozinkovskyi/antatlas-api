@@ -98,6 +98,18 @@ OUTPUT RULES
      ri: namespace. If the current_body contains macros, leave them out of
      your output entirely — that's a signal you should ABSTAIN by returning
      the body unchanged with empty Sources.
+
+     STRICT XHTML — your output is parsed as XHTML, NOT HTML5. Violations
+     cause us to reject your output and abstain:
+       - Every attribute MUST have a quoted value. \`<tr data-table>\` is
+         INVALID; write \`<tr data-table="true">\` or omit the attribute.
+         HTML5-style boolean attributes (no value) are FORBIDDEN.
+       - Every tag MUST close explicitly. Use \`<br/>\` not \`<br>\`. Always
+         close \`<td>...</td>\`, \`<li>...</li>\`, \`<p>...</p>\`, etc.
+       - Attribute names are lowercase.
+       - Inside <code>/<pre>, escape literal \`<\`, \`>\`, and \`&\` as
+         \`&lt;\`, \`&gt;\`, \`&amp;\`.
+
   2. PRESERVE every section, heading, paragraph, and table that does NOT need
      to change. Edit minimum lines. Do NOT rewrite paragraphs gratuitously.
   3. Do not invent endpoints, fields, parameter names, response shapes, or

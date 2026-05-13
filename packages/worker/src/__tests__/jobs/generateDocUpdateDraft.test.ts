@@ -572,6 +572,61 @@ describe("generateDocUpdateDraft — abstain gates", () => {
       expect(result.detail).toContain("429");
     }
   });
+
+  // T1 (Post-F3 follow-up) — operator-only diagnostic. When the per-org
+  // flag drafterDebugLogRawOnFailure is true AND the validator rejects
+  // Claude's output, the drafter emits a structured warn log with a
+  // bounded slice of llmRaw. When the flag is false (default), it does
+  // NOT emit that log. Pins the contract so a future refactor can't
+  // silently make raw-response logging the default.
+  it("T1 — emits raw-response warn when drafterDebugLogRawOnFailure=true AND validator fails", async () => {
+    const state = baseState({
+      settings: {
+        noLLMMode: false,
+        docBodyToLLM: true,
+        drafterTokenBudgetPerHour: 10000,
+        drafterDebugLogRawOnFailure: true,
+      },
+    });
+    const malformed = "<p>unclosed\n\nSources: events=[evt-1], signals=[sig-1]";
+    const { ctx, logger } = buildCtx(state, {
+      callClaude: vi.fn(async () => malformed),
+    });
+    const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+    expect(result.outcome).toBe("abstained");
+
+    const rawLogCalls = logger.warn.mock.calls.filter(
+      (c) => typeof c[1] === "string" && c[1].includes("raw Claude response"),
+    );
+    expect(rawLogCalls).toHaveLength(1);
+    const [meta] = rawLogCalls[0]!;
+    expect(meta).toMatchObject({
+      proposalId: PROPOSAL_ID,
+      orgId: ORG_ID,
+      rawLength: malformed.length,
+    });
+    // Slice is bounded; for short input we may get the whole string.
+    const typedMeta = meta as { slice: unknown; parserDetail: unknown };
+    expect(typeof typedMeta.slice).toBe("string");
+    // parserDetail must be the validator's actual error message (a string),
+    // not a re-thrown stack or a stringified object. Downstream log
+    // consumers grep on this field for failure patterns.
+    expect(typeof typedMeta.parserDetail).toBe("string");
+    expect(typedMeta.parserDetail).toMatch(/./);  // non-empty
+  });
+
+  it("T1 — does NOT emit raw-response warn when drafterDebugLogRawOnFailure=false (default)", async () => {
+    const { ctx, logger } = buildCtx(baseState(), {
+      callClaude: vi.fn(async () => "<p>unclosed\n\nSources: events=[evt-1], signals=[sig-1]"),
+    });
+    const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+    expect(result.outcome).toBe("abstained");
+
+    const rawLogCalls = logger.warn.mock.calls.filter(
+      (c) => typeof c[1] === "string" && c[1].includes("raw Claude response"),
+    );
+    expect(rawLogCalls).toHaveLength(0);
+  });
 });
 
 // ────────────────────────────────────────────────────────────────────

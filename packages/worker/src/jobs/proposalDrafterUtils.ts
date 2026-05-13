@@ -499,3 +499,46 @@ export function abstainReasonForValidation(
       return "invalid-output";
   }
 }
+
+/** T1 — return a bounded ~400-char window of `raw` around the byte offset
+ *  implied by a parser-error string like "...:line 4 column 950". If the
+ *  detail string doesn't include a parseable position, return the first
+ *  400 chars of `raw`. Used by the drafter's validator-failure log line
+ *  to surface what Claude actually emitted, without dumping the whole
+ *  response into logs.
+ *
+ *  Pure / deterministic. Never throws on weird input. */
+export const SLICE_AROUND_ERROR_RADIUS = 200;
+export function sliceAroundError(raw: string, parserDetail: string | undefined): string {
+  const total = raw.length;
+  if (total === 0) return "";
+  const window = SLICE_AROUND_ERROR_RADIUS * 2;
+  // Pattern matches both `line 4 column 950` and `4:950` forms.
+  const m =
+    /line\s+(\d+)\s+column\s+(\d+)/i.exec(parserDetail ?? "") ??
+    /:(\d+):(\d+)\b/.exec(parserDetail ?? "");
+  if (m === null) return raw.slice(0, window);
+  const targetLine = Number(m[1]);
+  const targetCol = Number(m[2]);
+  if (!Number.isFinite(targetLine) || !Number.isFinite(targetCol)) {
+    return raw.slice(0, window);
+  }
+  // Walk the string counting line breaks (\n) to find the offset of line
+  // `targetLine`. Lines are 1-indexed in parser output; col is also 1-indexed.
+  let offset = 0;
+  let line = 1;
+  while (line < targetLine && offset < total) {
+    const nextNl = raw.indexOf("\n", offset);
+    if (nextNl < 0) {
+      offset = total;
+      break;
+    }
+    offset = nextNl + 1;
+    line++;
+  }
+  // Add (col - 1) to land on the column. Clamp to bounds.
+  const center = Math.min(total, offset + Math.max(0, targetCol - 1));
+  const start = Math.max(0, center - SLICE_AROUND_ERROR_RADIUS);
+  const end = Math.min(total, center + SLICE_AROUND_ERROR_RADIUS);
+  return raw.slice(start, end);
+}

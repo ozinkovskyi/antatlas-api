@@ -47,6 +47,7 @@ import {
   extractMacros,
   reinjectMacros,
   SentinelMismatchError,
+  sliceAroundError,
   type ExtractedMacro,
 } from "./proposalDrafterUtils.js";
 
@@ -150,6 +151,9 @@ interface DrafterConsent {
   // K3 — per-org body-size override. Falls back to ctx.policy.draftMaxBytes
   // (the global MAX_DRAFT_BODY_BYTES default) when unset.
   maxBodyBytes: number;
+  // T1 — when true, emit a bounded slice of Claude's raw response on
+  // validator-failure abstain. Operator-only diagnostic. Default OFF.
+  debugLogRawOnFailure: boolean;
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -339,6 +343,23 @@ export async function generateDocUpdateDraft(
 
   const bodyValidation = validateDraftBody(bodyOnly);
   if (!bodyValidation.ok) {
+    // T1 — operator-only diagnostic: when the per-org flag is on, emit a
+    // bounded slice of Claude's raw output around the parser's reported
+    // failure position. Gives us a real artifact to diagnose
+    // `invalid-output` recurrences without dumping whole responses into
+    // logs by default.
+    if (consent.debugLogRawOnFailure) {
+      ctx.logger.warn(
+        {
+          proposalId,
+          orgId: loaded.orgId,
+          rawLength: llmRaw.length,
+          parserDetail: bodyValidation.detail,
+          slice: sliceAroundError(llmRaw, bodyValidation.detail),
+        },
+        "drafter.run: raw Claude response (validator failed)",
+      );
+    }
     return await abstain(
       ctx,
       loaded,
@@ -480,6 +501,7 @@ async function loadConsent(ctx: DrafterContext, orgId: string): Promise<DrafterC
     docBodyToLLM: settings?.docBodyToLLM ?? false,
     tokenBudgetPerHour: settings?.drafterTokenBudgetPerHour ?? ctx.policy.tokenBudgetPerHour,
     maxBodyBytes: settings?.drafterMaxBodyBytes ?? ctx.policy.draftMaxBytes,
+    debugLogRawOnFailure: settings?.drafterDebugLogRawOnFailure ?? false,
   };
 }
 

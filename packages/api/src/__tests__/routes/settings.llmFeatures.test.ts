@@ -74,6 +74,8 @@ describe("GET /api/v1/settings/llm-features (D1)", () => {
       drafterTokenBudgetPerHour: 10000,
       // K3 — default body cap is 100KB; test env reflects schema default.
       drafterMaxBodyBytes: 100000,
+      // T1 — default OFF; operator opts in per-org when diagnosing.
+      drafterDebugLogRawOnFailure: false,
       // F2 — read-only env-flag echo; test env defaults to false.
       confluenceWritebackEnabled: false,
     });
@@ -85,6 +87,7 @@ describe("GET /api/v1/settings/llm-features (D1)", () => {
       docBodyToLLM: true,
       drafterTokenBudgetPerHour: 25000,
       drafterMaxBodyBytes: 200000,
+      drafterDebugLogRawOnFailure: true,
     });
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({ method: "GET", url: "/api/v1/settings/llm-features" });
@@ -94,6 +97,7 @@ describe("GET /api/v1/settings/llm-features (D1)", () => {
       docBodyToLLM: true,
       drafterTokenBudgetPerHour: 25000,
       drafterMaxBodyBytes: 200000,
+      drafterDebugLogRawOnFailure: true,
       confluenceWritebackEnabled: false,
     });
     await app.close();
@@ -153,6 +157,7 @@ describe("GET /api/v1/settings/llm-features (D1)", () => {
       docBodyToLLM: false,
       drafterTokenBudgetPerHour: 10000,
       drafterMaxBodyBytes: 200000,
+      drafterDebugLogRawOnFailure: false,
     });
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     await app.inject({
@@ -163,6 +168,37 @@ describe("GET /api/v1/settings/llm-features (D1)", () => {
     const upsertCall = mockPrisma.organizationSettings.upsert.mock.calls[0]?.[0];
     expect(upsertCall?.update).toEqual({ drafterMaxBodyBytes: 200000 });
     expect(upsertCall?.update).not.toHaveProperty("docBodyToLLM");
+    expect(upsertCall?.update).not.toHaveProperty("drafterTokenBudgetPerHour");
+    expect(upsertCall?.update).not.toHaveProperty("drafterDebugLogRawOnFailure");
+    await app.close();
+  });
+
+  // T1 — opt-in diagnostic for logging Claude's raw response on validator-
+  // failure abstain. Default-off behavior was asserted in the GET-with-no-
+  // settings test above. Here we pin the PUT round-trip + partial-update
+  // contract: setting this flag alone must not touch the other LLM fields.
+  it("T1 — accepts drafterDebugLogRawOnFailure=true + persists it", async () => {
+    mockPrisma.organizationSettings.upsert.mockResolvedValue({});
+    mockPrisma.organizationSettings.findUnique.mockResolvedValue({
+      docBodyToLLM: false,
+      drafterTokenBudgetPerHour: 10000,
+      drafterMaxBodyBytes: 100000,
+      drafterDebugLogRawOnFailure: true,
+    });
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "PUT",
+      url: "/api/v1/settings/llm-features",
+      payload: { drafterDebugLogRawOnFailure: true },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body)).toMatchObject({
+      drafterDebugLogRawOnFailure: true,
+    });
+    const upsertCall = mockPrisma.organizationSettings.upsert.mock.calls[0]?.[0];
+    expect(upsertCall?.update).toEqual({ drafterDebugLogRawOnFailure: true });
+    expect(upsertCall?.update).not.toHaveProperty("docBodyToLLM");
+    expect(upsertCall?.update).not.toHaveProperty("drafterMaxBodyBytes");
     expect(upsertCall?.update).not.toHaveProperty("drafterTokenBudgetPerHour");
     await app.close();
   });
@@ -186,6 +222,7 @@ describe("PUT /api/v1/settings/llm-features (D1)", () => {
       docBodyToLLM: true,
       drafterTokenBudgetPerHour: 10000,
       drafterMaxBodyBytes: 100000,
+      drafterDebugLogRawOnFailure: false,
     });
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({
@@ -198,6 +235,7 @@ describe("PUT /api/v1/settings/llm-features (D1)", () => {
       docBodyToLLM: true,
       drafterTokenBudgetPerHour: 10000,
       drafterMaxBodyBytes: 100000,
+      drafterDebugLogRawOnFailure: false,
     });
     expect(mockPrisma.organizationSettings.upsert).toHaveBeenCalledWith(
       expect.objectContaining({

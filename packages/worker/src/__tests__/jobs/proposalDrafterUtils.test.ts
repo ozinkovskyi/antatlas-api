@@ -13,6 +13,8 @@ import {
   SentinelMismatchError,
   MACRO_SENTINEL_PREFIX,
   MACRO_SENTINEL_SUFFIX,
+  sliceAroundError,
+  SLICE_AROUND_ERROR_RADIUS,
 } from "../../jobs/proposalDrafterUtils.js";
 import { PROPOSAL_DRAFT_SYSTEM_PROMPT } from "../../integrations/claude.client.js";
 
@@ -296,6 +298,23 @@ describe("PROPOSAL_DRAFT_SYSTEM_PROMPT", () => {
   it("permits the model to abstain by returning the body unchanged with empty Sources", () => {
     expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/Sources: events=\[\], signals=\[\]/);
   });
+
+  // T2 (Post-F3 follow-up) — pin the strict-XHTML guidance so a future
+  // prompt edit can't silently drop it. Claude defaults to HTML5
+  // conventions (HTML5-style boolean attributes, unclosed <br>) which
+  // our XHTML validator correctly rejects — the prompt MUST tell the
+  // model the output parses as XHTML.
+  it("T2 — pins the STRICT XHTML section header", () => {
+    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/STRICT XHTML/);
+  });
+
+  it("T2 — pins the explicit <br/> guidance (most-likely Claude regression)", () => {
+    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/<br\/>` not `<br>/);
+  });
+
+  it("T2 — pins the no-boolean-attribute rule (the cc_api failure mode)", () => {
+    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/boolean attributes/i);
+  });
 });
 
 // ────────────────────────────────────────────────────────────────────
@@ -477,5 +496,94 @@ describe("reinjectMacros (L2)", () => {
       expect(msg).toContain(`${MACRO_SENTINEL_PREFIX}1${MACRO_SENTINEL_SUFFIX}`);
       expect(msg).toContain(`${MACRO_SENTINEL_PREFIX}2${MACRO_SENTINEL_SUFFIX}`);
     }
+  });
+});
+
+// T1 (Post-F3 follow-up) — sliceAroundError is the helper backing the
+// drafter's validator-fail diagnostic log. It must (a) deterministically
+// return a bounded slice (~2 * SLICE_AROUND_ERROR_RADIUS chars), (b) center
+// on the parser's reported position when one is available, (c) degrade
+// gracefully when the position can't be parsed, and (d) never throw.
+describe("sliceAroundError (T1)", () => {
+  it("returns empty string for empty input", () => {
+    expect(sliceAroundError("", "line 4 column 950")).toBe("");
+  });
+
+  it("returns the whole input when shorter than the window", () => {
+    const raw = "short body";
+    expect(sliceAroundError(raw, undefined)).toBe(raw);
+  });
+
+  it("falls back to the first 2*RADIUS chars when detail has no position", () => {
+    const raw = "x".repeat(2000);
+    const slice = sliceAroundError(raw, "totally opaque parser message");
+    expect(slice).toHaveLength(SLICE_AROUND_ERROR_RADIUS * 2);
+    expect(slice).toBe(raw.slice(0, SLICE_AROUND_ERROR_RADIUS * 2));
+  });
+
+  it("falls back to the first 2*RADIUS chars when detail is undefined", () => {
+    const raw = "x".repeat(2000);
+    const slice = sliceAroundError(raw, undefined);
+    expect(slice).toHaveLength(SLICE_AROUND_ERROR_RADIUS * 2);
+  });
+
+  it("parses 'line N column M' form and centers the window on that offset", () => {
+    // Build content with 4 lines; line 4 has a marker we'll target.
+    const line1 = "first line\n";
+    const line2 = "second line\n";
+    const line3 = "third line\n";
+    const prefix = line1 + line2 + line3;
+    const line4Padding = "z".repeat(300);
+    const marker = "MARKER";
+    const line4Trail = "y".repeat(300);
+    const raw = prefix + line4Padding + marker + line4Trail;
+    const markerCol = line4Padding.length + 1; // 1-indexed col of M
+    const detail = `boolean attribute 'foo' is not allowed.:4:${markerCol}`;
+    const slice = sliceAroundError(raw, detail);
+    expect(slice).toContain(marker);
+    expect(slice.length).toBeLessThanOrEqual(SLICE_AROUND_ERROR_RADIUS * 2);
+  });
+
+  it("parses 'N:M' compact form (matches our validator's actual format)", () => {
+    const raw = "line1\nline2\nline3\n" + "padding-".repeat(50) + "BANG" + "z".repeat(200);
+    const detail = "boolean attribute 'data-table</antatlas-root' is not allowed.:4:401";
+    const slice = sliceAroundError(raw, detail);
+    expect(slice).toContain("BANG");
+  });
+
+  it("clamps gracefully when reported position is past end of input", () => {
+    const raw = "short";
+    const slice = sliceAroundError(raw, "line 99 column 9999");
+    // Should not throw; should return something derived from raw
+    expect(slice).toBe("short");
+  });
+
+  it("ignores non-numeric position groups", () => {
+    const raw = "x".repeat(2000);
+    const slice = sliceAroundError(raw, "line abc column xyz");
+    expect(slice).toHaveLength(SLICE_AROUND_ERROR_RADIUS * 2);
+  });
+
+  it("falls back gracefully when parserDetail is the literal null (not just undefined)", () => {
+    // The drafter passes `bodyValidation.detail` which is typed as
+    // `string | undefined` — but a future caller might pass `null`. Pin
+    // the contract so a null doesn't slip past the regex check.
+    const raw = "x".repeat(2000);
+    // @ts-expect-error — exercising runtime null path
+    const slice = sliceAroundError(raw, null);
+    expect(slice).toHaveLength(SLICE_AROUND_ERROR_RADIUS * 2);
+  });
+
+  it("handles multibyte chars without throwing (JS string slicing is code-unit, not byte)", () => {
+    // Confluence pages can contain emoji / non-ASCII. The helper must
+    // not throw on multibyte input; we don't promise byte-accurate
+    // windowing, just that the slice is well-formed and bounded.
+    const prefix = "first line\n".repeat(3);
+    const emoji = "🎉".repeat(100); // 100 grapheme clusters, each = 2 code units
+    const raw = prefix + emoji + "tail";
+    const slice = sliceAroundError(raw, "line 4 column 50");
+    expect(typeof slice).toBe("string");
+    expect(slice.length).toBeLessThanOrEqual(SLICE_AROUND_ERROR_RADIUS * 2);
+    expect(slice.length).toBeGreaterThan(0);
   });
 });
