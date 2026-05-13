@@ -379,7 +379,8 @@ describe("GET /api/v1/freshness/pages", () => {
           commitHeadline: "feat: add /items endpoint",
           authorLogin: "alice",
           authoredAt: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000),
-          repo: { name: "widgets" },
+          repo: { name: "widgets", fullName: "acme/widgets" },
+          fileSignals: [],
         },
       ]);
       const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
@@ -402,6 +403,42 @@ describe("GET /api/v1/freshness/pages", () => {
       await app.close();
     });
 
+    // Impact-1 — the events carry filesChanged so the dashboard Impact
+    // column has a real file count + repoFullName for commit URLs.
+    it("topEvidence: events carry filesChanged + repoFullName (Impact column)", async () => {
+      mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
+      mockPrisma.freshnessScore.count.mockResolvedValue(1);
+      mockPrisma.docFreshnessState.findMany.mockResolvedValue([
+        { docSourceId: "ds-1", state: "stale", reason: "x", evidenceEventIds: ["evt-1"], evidenceSignalIds: [] },
+      ]);
+      mockPrisma.repoChangeEvent.findMany.mockResolvedValue([
+        {
+          id: "evt-1",
+          commitSha: "sha-abc",
+          commitHeadline: "feat: x",
+          authorLogin: "alice",
+          authoredAt: new Date(),
+          repo: { name: "widgets", fullName: "acme/widgets" },
+          fileSignals: [{ filePath: "src/api/items.ts" }, { filePath: "src/api/widgets.ts" }],
+        },
+      ]);
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({ method: "GET", url: "/api/v1/freshness/pages" });
+      const body = JSON.parse(res.body);
+      const ev = body.items[0].topEvidence.events[0];
+      expect(ev.repoFullName).toBe("acme/widgets");
+      expect(ev.filesChanged).toEqual(["src/api/items.ts", "src/api/widgets.ts"]);
+      // Backward-compat: repoName basename still on the wire.
+      expect(ev.repoName).toBe("widgets");
+      // Impact-1 trust verify: query selected fileSignals with take:20.
+      const selectArgs = mockPrisma.repoChangeEvent.findMany.mock.calls[0]![0];
+      expect(selectArgs.select.fileSignals).toEqual({
+        select: { filePath: true },
+        take: 20,
+      });
+      await app.close();
+    });
+
     it("topEvidence: returns top-3 events + top-3 signals for hover preview", async () => {
       mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
       mockPrisma.freshnessScore.count.mockResolvedValue(1);
@@ -413,9 +450,9 @@ describe("GET /api/v1/freshness/pages", () => {
         },
       ]);
       mockPrisma.repoChangeEvent.findMany.mockResolvedValue([
-        { id: "evt-1", commitSha: "a", commitHeadline: "h1", authorLogin: "a1", authoredAt: new Date(), repo: { name: "r" } },
-        { id: "evt-2", commitSha: "b", commitHeadline: "h2", authorLogin: "a2", authoredAt: new Date(), repo: { name: "r" } },
-        { id: "evt-3", commitSha: "c", commitHeadline: "h3", authorLogin: "a3", authoredAt: new Date(), repo: { name: "r" } },
+        { id: "evt-1", commitSha: "a", commitHeadline: "h1", authorLogin: "a1", authoredAt: new Date(), repo: { name: "r", fullName: "o/r" }, fileSignals: [{ filePath: "src/a.ts" }] },
+        { id: "evt-2", commitSha: "b", commitHeadline: "h2", authorLogin: "a2", authoredAt: new Date(), repo: { name: "r", fullName: "o/r" }, fileSignals: [{ filePath: "src/b.ts" }, { filePath: "src/c.ts" }] },
+        { id: "evt-3", commitSha: "c", commitHeadline: "h3", authorLogin: "a3", authoredAt: new Date(), repo: { name: "r", fullName: "o/r" }, fileSignals: [] },
       ]);
       mockPrisma.specChangeSignal.findMany.mockResolvedValue([
         { id: "sig-1", changeType: "endpoint_removed", pointer: "GET /a" },
@@ -605,6 +642,7 @@ describe("GET /api/v1/freshness/pages/:id", () => {
         prNumber: 842,
         source: "pr_merge",
         repo: { fullName: "acme/api-service" },
+        fileSignals: [{ filePath: "src/routes/orders.ts" }],
       },
       {
         id: "evt-2",
@@ -615,6 +653,7 @@ describe("GET /api/v1/freshness/pages/:id", () => {
         prNumber: null,
         source: "push",
         repo: { fullName: "acme/api-service" },
+        fileSignals: [],
       },
     ]);
     mockPrisma.specChangeSignal.findMany.mockResolvedValue([
@@ -646,7 +685,11 @@ describe("GET /api/v1/freshness/pages/:id", () => {
       prNumber: 842,
       source: "pr_merge",
       repoFullName: "acme/api-service",
+      // Impact-1 — filesChanged is on the detail route too. The mock for
+      // evt-1 has one file; evt-2 has zero (legitimate empty case).
+      filesChanged: ["src/routes/orders.ts"],
     });
+    expect(body.evidence.events[1].filesChanged).toEqual([]);
     expect(body.evidence.signals).toHaveLength(1);
     expect(body.evidence.signals[0]).toMatchObject({
       id: "sig-1",

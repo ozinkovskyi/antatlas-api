@@ -1,7 +1,7 @@
 import { Worker, type Job, type Queue } from "bullmq";
 import pino from "pino";
 import { PrismaClient } from "@prisma/client";
-import { JOBS, QUEUES, reapStuckSyncs, reapStuckSyncJobs } from "@antatlas/shared";
+import { JOBS, QUEUES, reapStuckSyncs, reapStuckSyncJobs, reapStuckProposals } from "@antatlas/shared";
 import {
   connection,
   confluenceQueue,
@@ -18,6 +18,8 @@ import { processExtractDependencies } from "./jobs/extractDependencies.js";
 import { process as processConfluenceIngestion } from "./jobs/ingestConfluence.js";
 import { process as processLLMAnalysis } from "./jobs/linkDocsToCode.js";
 import { process as processFreshness } from "./jobs/computeFreshness.js";
+import { processProposalDraft } from "./jobs/generateDocUpdateDraft.runner.js";
+import { processWriteProposalDraft } from "./jobs/writeProposalDraftToConfluence.runner.js";
 import { process as processWebhook } from "./jobs/processWebhook.js";
 import { processPushEvent } from "./jobs/processPushEvent.js";
 import { processConfluencePageEvent } from "./jobs/processConfluencePageEvent.js";
@@ -65,6 +67,13 @@ function runWithOrgLock<T>(
     const sj = await reapStuckSyncJobs(startupPrisma);
     if (sj.reaped > 0) {
       logger.warn({ reaped: sj.reaped }, "Reaped stuck SyncJob rows at startup");
+    }
+    // F3 (B4): DocUpdateProposal rows stranded in `applying` (worker
+    // crashed between status flip and Confluence PUT). Reset to `open`
+    // with applyError set so the UI shows Retry rather than a spinner.
+    const props = await reapStuckProposals(startupPrisma);
+    if (props.reaped > 0) {
+      logger.warn({ reaped: props.reaped }, "Reaped stuck DocUpdateProposal rows at startup");
     }
   } catch (err) {
     logger.error({ err }, "Startup stuck-sync reaper failed — continuing boot");
@@ -133,10 +142,24 @@ new Worker(
   },
   { connection, concurrency: 5 },
 );
+// LLM_ANALYSIS queue handles three job types:
+//   • LINK_DOCS_TO_CODE — match docs to code (F1/F2)
+//   • GENERATE_DOC_UPDATE_DRAFT — draft a proposed body update (F3 B1)
+//   • WRITE_PROPOSAL_DRAFT_TO_CONFLUENCE — F3 F1; writeback does NOT call
+//     Claude but shares the per-org lock with the drafter so a stale
+//     proposal can't race its own writeback (drafter could supersede).
+// Dispatch by job.name. All run under the DOC_PIPELINE_SCOPE org lock.
 new Worker(
   QUEUES.LLM_ANALYSIS,
-  (job: Job<{ orgId?: string }>) =>
-    runWithOrgLock(DOC_PIPELINE_SCOPE, job, () => processLLMAnalysis(job as Job<never>)),
+  async (job: Job<{ orgId?: string }>) => {
+    if (job.name === JOBS.GENERATE_DOC_UPDATE_DRAFT) {
+      return runWithOrgLock(DOC_PIPELINE_SCOPE, job, () => processProposalDraft(job as Job<never>));
+    }
+    if (job.name === JOBS.WRITE_PROPOSAL_DRAFT_TO_CONFLUENCE) {
+      return runWithOrgLock(DOC_PIPELINE_SCOPE, job, () => processWriteProposalDraft(job as Job<never>));
+    }
+    return runWithOrgLock(DOC_PIPELINE_SCOPE, job, () => processLLMAnalysis(job as Job<never>));
+  },
   { connection, concurrency: 3 },
 );
 new Worker(QUEUES.SLACK_ALERTS, processSlackAlert, { connection, concurrency: 5 });

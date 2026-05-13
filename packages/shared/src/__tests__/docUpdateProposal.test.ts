@@ -429,3 +429,154 @@ describe("maybeCreateProposal — drift detection", () => {
     });
   });
 });
+
+// F3 (A1) — schema-level contract for the new drafter + apply columns.
+// These default values are load-bearing: B1 (drafter) and F2 (write-back)
+// rely on null defaults to detect "drafter hasn't run yet" / "approve
+// hasn't been clicked yet" without an extra status check. Default-array
+// for the ID pointer fields means F3a callers can safely iterate without
+// null-guards.
+describe("DocUpdateProposal — F3 column defaults (A1)", () => {
+  it("created proposal defaults: drafter state null, apply state null, ID arrays empty", async () => {
+    const result = await maybeCreateProposal(prisma, {
+      orgId, matchId, docSourceId,
+      previousState: "fresh",
+      newState: "stale",
+      changeSummary: "test",
+    });
+    expect(result.reason).toBe("created");
+    const row = await prisma.docUpdateProposal.findUniqueOrThrow({
+      where: { id: result.created!.id },
+    });
+    // Drafter state: every field NULL or default-empty until the drafter runs.
+    expect(row.draftBody).toBeNull();
+    expect(row.draftBodyHash).toBeNull();
+    expect(row.draftedAt).toBeNull();
+    expect(row.draftModel).toBeNull();
+    expect(row.draftError).toBeNull();
+    expect(row.draftEventIds).toEqual([]);
+    expect(row.draftSignalIds).toEqual([]);
+    // Apply state: every field NULL until approve is clicked.
+    expect(row.applyingAt).toBeNull();
+    expect(row.appliedAt).toBeNull();
+    expect(row.confluenceDraftLink).toBeNull();
+    expect(row.applyError).toBeNull();
+    // Reject state: category null until user rejects with a structured reason.
+    expect(row.dismissedCategory).toBeNull();
+  });
+
+  it("dismissedCategory round-trips when set; coexists with free-text dismissedReason", async () => {
+    // F3 E3 — the API approve handler writes a structured reject category
+    // alongside the free-text reason. Reject UX: dropdown + optional note.
+    // This test pins the schema-level coexistence; route-level validation
+    // (Zod enum of allowed values) lives at C2/E3 time.
+    const result = await maybeCreateProposal(prisma, {
+      orgId, matchId, docSourceId,
+      previousState: "fresh",
+      newState: "drifting",
+    });
+    expect(result.reason).toBe("created");
+
+    const updated = await prisma.docUpdateProposal.update({
+      where: { id: result.created!.id },
+      data: {
+        status: "dismissed",
+        dismissedCategory: "low-confidence",
+        dismissedReason: "Match scored 0.55, want to re-link manually first",
+      },
+    });
+    expect(updated.dismissedCategory).toBe("low-confidence");
+    expect(updated.dismissedReason).toContain("0.55");
+    expect(updated.status).toBe("dismissed");
+  });
+
+  it("draftSignalIds + draftEventIds accept and round-trip non-empty arrays", async () => {
+    // B1 will populate these from the proposal's relatedEventIds at draft
+    // time. Empty-array default already covered above; here we lock the
+    // non-empty write path so a Prisma type-shift can't silently lose data.
+    const result = await maybeCreateProposal(prisma, {
+      orgId, matchId, docSourceId,
+      previousState: "fresh",
+      newState: "stale",
+    });
+    expect(result.reason).toBe("created");
+
+    const events = ["evt-aaaa", "evt-bbbb", "evt-cccc"];
+    const signals = ["sig-xxxx", "sig-yyyy"];
+    const updated = await prisma.docUpdateProposal.update({
+      where: { id: result.created!.id },
+      data: {
+        draftBody: "<p>placeholder</p>",
+        draftBodyHash: "deadbeef",
+        draftedAt: new Date(),
+        draftModel: "claude-sonnet-4-test",
+        draftEventIds: events,
+        draftSignalIds: signals,
+      },
+    });
+    expect(updated.draftBody).toBe("<p>placeholder</p>");
+    expect(updated.draftBodyHash).toBe("deadbeef");
+    expect(updated.draftedAt).toBeInstanceOf(Date);
+    expect(updated.draftEventIds).toEqual(events);
+    expect(updated.draftSignalIds).toEqual(signals);
+  });
+
+  it("apply lifecycle round-trip: applyingAt → appliedAt → confluenceDraftLink", async () => {
+    // C2 (approve) sets applyingAt + status=applying.
+    // F1 (writeback worker) on success sets appliedAt + confluenceDraftLink + status=applied.
+    // This test pins the column independence — no DB-level constraint forces
+    // any ordering; the WORKER enforces it. So we verify the schema accepts
+    // each step without complaint.
+    const result = await maybeCreateProposal(prisma, {
+      orgId, matchId, docSourceId,
+      previousState: "fresh",
+      newState: "stale",
+    });
+    expect(result.reason).toBe("created");
+
+    // Step 1: approve flips to applying
+    const applying = await prisma.docUpdateProposal.update({
+      where: { id: result.created!.id },
+      data: { status: "applying", applyingAt: new Date() },
+    });
+    expect(applying.status).toBe("applying");
+    expect(applying.applyingAt).toBeInstanceOf(Date);
+    expect(applying.appliedAt).toBeNull();
+
+    // Step 2: writeback success flips to applied
+    const applied = await prisma.docUpdateProposal.update({
+      where: { id: result.created!.id },
+      data: {
+        status: "applied",
+        appliedAt: new Date(),
+        confluenceDraftLink: "https://example.atlassian.net/wiki/spaces/X/pages/123",
+      },
+    });
+    expect(applied.status).toBe("applied");
+    expect(applied.appliedAt).toBeInstanceOf(Date);
+    expect(applied.confluenceDraftLink).toContain("atlassian.net");
+  });
+
+  it("applyError path: status returns to 'open' with the error reason recorded", async () => {
+    // F1 — when writeback fails with a recoverable error (e.g. 409 twice or
+    // 401), the worker returns the proposal to status=open with applyError
+    // set. UI shows the error and offers Retry. This test pins the column
+    // shape; the worker logic itself ships in F1.
+    const result = await maybeCreateProposal(prisma, {
+      orgId, matchId, docSourceId,
+      previousState: "fresh",
+      newState: "stale",
+    });
+    const recovered = await prisma.docUpdateProposal.update({
+      where: { id: result.created!.id },
+      data: {
+        status: "open",
+        applyingAt: null,
+        applyError: "version-conflict",
+      },
+    });
+    expect(recovered.status).toBe("open");
+    expect(recovered.applyError).toBe("version-conflict");
+    expect(recovered.applyingAt).toBeNull();
+  });
+});

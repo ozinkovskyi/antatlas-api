@@ -32,6 +32,33 @@ const ALLOW_LIST: ReadonlyArray<{ model: string; column: string; reason: string 
   // If a future change widens this to include surrounding code, drop the
   // entry and the test will block the regression.
   { model: "Dependency", column: "rawImportPath", reason: "single `import …` statement string, not file body" },
+  // F3 (A1) — AI-drafted proposed update body. XHTML storage format,
+  // produced by generateDocUpdateDraft (worker job) from:
+  //   • the current Confluence page body (transmitted to Claude ONLY when
+  //     OrganizationSettings.docBodyToLLM=true — see memo
+  //     project_impact_feature_system_design.md §2 for the trust-gate matrix)
+  //   • RepoChangeEvent/SpecChangeSignal evidence metadata
+  // Cap 50KB enforced at the writer (proposalDrafterUtils.validateDraftBody);
+  // bodies that would exceed the cap cause the drafter to abstain rather
+  // than truncate. Cleared by the 90-day post-close retention sweep
+  // (RetentionSweepRun). This is the body the user reviews via the diff
+  // view and that the F3b worker PUTs to Confluence as a draft revision.
+  // If a future change widens this to allow >50KB or removes the consent
+  // gate, drop the entry and the test will block the regression.
+  { model: "DocUpdateProposal", column: "draftBody",
+    reason: "F3 drafter output — XHTML body, ≤50KB at writer, gated on OrganizationSettings.docBodyToLLM=true, 90-day retention post-close" },
+  // F3 (A1) — sha256 of draftBody, used for cheap change detection on the
+  // wire (avoid re-fetching draftBody when the hash is unchanged). Not the
+  // body itself. Matches the existing contentHash pattern.
+  { model: "DocUpdateProposal", column: "draftBodyHash",
+    reason: "F3 — sha256(draftBody), not the body itself; same pattern as ConfluencePage.contentHash" },
+  // F3 (A1) — boolean consent flag for transmitting full doc bodies to
+  // Claude (used only by the drafter). The "body" substring matches the
+  // forbidden pattern only because the consent's data class IS body
+  // transmission — the column itself is a single boolean, not content.
+  // Allow-listing here documents the consent surface name.
+  { model: "OrganizationSettings", column: "docBodyToLLM",
+    reason: "F3 — Boolean consent flag governing body-to-LLM transmission; the column itself stores no body content" },
 ];
 
 const SCHEMA_PATH = join(__dirname, "..", "..", "prisma", "schema.prisma");

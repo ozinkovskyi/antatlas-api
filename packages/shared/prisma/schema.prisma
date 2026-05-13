@@ -103,6 +103,22 @@ model OrganizationSettings {
   // deterministic-only paths. The matcher still works (deterministic
   // signals are unchanged); doc-generation refuses the request.
   noLLMMode       Boolean @default(false)
+  // F3 — consent for transmitting the FULL Confluence page body to Claude
+  // (only the drafter does this). This is a NEW outbound data class,
+  // distinct from `noLLMMode` which governs metadata-only LLM calls.
+  // Default OFF; the drafter abstains with draftError="no-consent" when
+  // this is false. Customer-visible toggle lives on the Confluence
+  // connection card. Re-using `noLLMMode` for body transmission would
+  // silently widen consent granted for a smaller data class — see the
+  // refined system design at memory/project_impact_feature_system_design.md §2.
+  docBodyToLLM    Boolean @default(false)
+  // F3 — rolling 1-hour token cap for the drafter. When the org has used
+  // ≥ this many tokens in the last hour, the drafter abstains with
+  // draftError="budget-exhausted". Prevents Claude cost runaway when a
+  // single org has many simultaneous stale-state transitions (e.g. after
+  // an onboarding mass-import). Default 10K tokens/hour ~ enough for ~20
+  // drafter runs per hour at typical doc sizes.
+  drafterTokenBudgetPerHour Int @default(10000)
   // P2.7 — per-org retention TTLs in days. NULL on any field falls back
   // to the shared default (RepoChangeEvent=365, TrailEvent=365,
   // SourceFetchAudit=90, MatchDecisionLog=indefinite — represented as
@@ -708,9 +724,13 @@ enum DocProposalStatus {
   open
   dismissed
   applied
+  // F3 — proposal lifecycle extensions:
+  applying      // user clicked Approve; write-back worker job in flight
+  superseded    // drafter saw a new breaking signal OR Confluence page was deleted mid-flight
 }
 
 model DocUpdateProposal {
+  // ── identity + lifecycle (existing) ─────────────────────────────
   id               String            @id @default(uuid())
   orgId            String
   matchId          String
@@ -724,6 +744,38 @@ model DocUpdateProposal {
   // commit metadata at read time instead of carrying a snapshot.
   relatedEventIds  String[]          @default([])
   dismissedReason  String?
+  // F3 — structured reject category (parallel to dismissedReason free text).
+  // Enables G2 readiness script to compute accept-rate without parsing free-text.
+  // Values handled at the API layer (Zod):
+  //   "wrong-scope" | "low-confidence" | "out-of-date" | "other"
+  // Kept as String? rather than a Prisma enum so adding a category later
+  // doesn't require a schema migration.
+  dismissedCategory String?
+
+  // ── F3 drafter state (set by generateDocUpdateDraft) ────────────
+  // All fields nullable: drafter may abstain, or may not have run yet.
+  // `draftBody` is allow-listed in schemaForbiddenColumns.test.ts with
+  // the trust-gate reasoning. Cap 50KB enforced at the writer.
+  draftBody         String?
+  draftBodyHash     String?    // sha256(draftBody) — cheap change detection
+  draftedAt         DateTime?
+  draftSignalIds    String[]   @default([])
+  draftEventIds     String[]   @default([])
+  draftModel        String?    // "claude-sonnet-4-…" — for cross-model eval
+  // Abstain reason when drafter declined to write a body:
+  //   "no-consent" | "low-confidence" | "evergreen" | "macro-bearing"
+  //   | "oversized" | "budget-exhausted" | "invalid-output"
+  draftError        String?
+
+  // ── F3 apply state (set by approve + writeProposalDraftToConfluence) ─
+  applyingAt           DateTime?
+  appliedAt            DateTime?
+  confluenceDraftLink  String?
+  // Apply error when Confluence write fails or stale-applying reaper fires:
+  //   "target-deleted" | "version-conflict" | "auth-failed"
+  //   | "rate-limited" | "stuck-applying-reaped"
+  applyError           String?
+
   createdAt        DateTime          @default(now())
   updatedAt        DateTime          @updatedAt
 

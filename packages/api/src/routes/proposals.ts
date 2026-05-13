@@ -1,20 +1,50 @@
 import type { FastifyInstance } from "fastify";
 import { PrismaClient } from "@prisma/client";
 import { z } from "zod";
-import { NotFoundError } from "@antatlas/shared";
+import {
+  NotFoundError,
+  getValidToken,
+  getPageContent,
+  withEphemeralFetch,
+  isFreshnessEligible,
+  JOBS,
+  type WriteProposalDraftToConfluencePayload,
+} from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
+import { config } from "../config.js";
+import { llmQueue } from "../services/queue.service.js";
 
 const prisma = new PrismaClient();
 
-const dismissSchema = z.object({ reason: z.string().min(1) });
+// E3 — `category` is a structured reject reason (`wrong-scope` /
+// `low-confidence` / `out-of-date` / `other`). Kept open as `String?` in
+// the schema so adding a new category later doesn't require a migration;
+// Zod enforces the closed set at the API boundary so eval-rubric parsers
+// (G1/G2) can rely on canonical values.
+const DISMISS_CATEGORIES = ["wrong-scope", "low-confidence", "out-of-date", "other"] as const;
+const dismissSchema = z.object({
+  reason: z.string().min(1),
+  category: z.enum(DISMISS_CATEGORIES).optional(),
+});
+
+// C1 — sentinel reason strings the route surfaces in `currentBodyError`.
+// Trust note: we deliberately do NOT echo the upstream `err.message` in the
+// response. `getValidToken`'s error path echoes Atlassian's OAuth response
+// body, which could contain unexpected bytes; the sentinel keeps the API
+// surface deterministic and operator-debuggable via server logs instead.
+const PROVIDER_UNSUPPORTED = "provider-unsupported-for-current-body-fetch";
+const CONFLUENCE_NOT_CONNECTED = "confluence-not-connected";
+const CURRENT_BODY_FETCH_FAILED = "current-body-fetch-failed";
 
 export async function proposalsRoutes(fastify: FastifyInstance) {
   fastify.register(async (app) => {
     app.addHook("onRequest", app.authenticate);
     app.addHook("onRequest", orgContext);
 
-    // GET /api/v1/proposals — list open proposals for the org.
-    app.get<{ Querystring: { matchId?: string; status?: "open" | "dismissed" | "applied" } }>(
+    // GET /api/v1/proposals — list proposals for the org. Extended in C1 to
+    // surface F3 draft metadata fields. `draftBody` is NEVER on the list
+    // payload (~50KB × N rows); fetch via GET /:id when needed.
+    app.get<{ Querystring: { matchId?: string; status?: "open" | "dismissed" | "applied" | "applying" | "superseded" } }>(
       "/api/v1/proposals",
       async (request, reply) => {
         const { matchId, status } = request.query;
@@ -25,12 +55,185 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
             status: status ?? "open",
           },
           orderBy: { createdAt: "desc" },
+          omit: { draftBody: true },
           include: {
             docSource: { select: { id: true, title: true, url: true } },
             match: { select: { id: true, status: true, repoId: true, specId: true, serviceId: true } },
           },
         });
         return reply.send({ proposals });
+      },
+    );
+
+    // GET /api/v1/proposals/:id — detail view used by the diff renderer.
+    // Returns the full proposal + `draftBody` (from DB) + `currentBody`
+    // (fetched ephemerally from Confluence; never persisted by this route).
+    //
+    // Returns 404 (NOT 403) on cross-org access, matching the codebase
+    // convention in matches.test.ts — avoids existence disclosure.
+    app.get<{ Params: { id: string } }>(
+      "/api/v1/proposals/:id",
+      async (request, reply) => {
+        const proposal = await prisma.docUpdateProposal.findUnique({
+          where: { id: request.params.id },
+          include: {
+            docSource: {
+              select: { id: true, title: true, url: true, provider: true, externalId: true },
+            },
+            match: {
+              select: { id: true, status: true, repoId: true, specId: true, serviceId: true, score: true },
+            },
+          },
+        });
+        if (!proposal || proposal.orgId !== request.org.id) {
+          throw new NotFoundError("Proposal not found");
+        }
+
+        let currentBody: string | null = null;
+        let currentBodyError: string | null = null;
+
+        if (proposal.docSource.provider !== "confluence") {
+          currentBodyError = PROVIDER_UNSUPPORTED;
+        } else {
+          const connection = await prisma.confluenceConnection.findUnique({
+            where: { orgId: request.org.id },
+            select: { id: true },
+          });
+          if (!connection) {
+            currentBodyError = CONFLUENCE_NOT_CONNECTED;
+          } else {
+            try {
+              currentBody = await withEphemeralFetch(
+                {
+                  orgId: request.org.id,
+                  jobId: "api-proposal-detail",
+                  jobName: "api-proposal-detail",
+                  provider: "confluence",
+                  resource: proposal.docSource.externalId,
+                },
+                async () => {
+                  const { token, cloudId } = await getValidToken(request.org.id);
+                  return getPageContent(cloudId, proposal.docSource.externalId, token);
+                },
+                (content) => content,
+              );
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              fastify.log.warn(
+                { orgId: request.org.id, proposalId: proposal.id, err: msg },
+                "GET /proposals/:id — currentBody fetch failed",
+              );
+              currentBody = null;
+              currentBodyError = CURRENT_BODY_FETCH_FAILED;
+            }
+          }
+        }
+
+        return reply.send({
+          proposal,
+          draftBody: proposal.draftBody,
+          currentBody,
+          currentBodyError,
+        });
+      },
+    );
+
+    // POST /api/v1/proposals/:id/approve — F3a behavior.
+    //
+    // Flips an open + drafted proposal to `applying` and returns 202. We do
+    // NOT enqueue the Confluence write-back yet — F2 wires that behind the
+    // ENABLE_CONFLUENCE_DRAFT_WRITEBACK env flag once the eval gate clears.
+    //
+    // Validation order — fail fastest, leak least:
+    //   404  → proposal not found OR cross-org (existence-disclosure guard)
+    //   400  → draftBody is null (drafter abstained or hasn't run yet)
+    //   400  → match status not freshness-eligible
+    //   403  → org has docBodyToLLM=false (consent not granted)
+    //   409  → atomic flip failed (concurrent approve / status moved off `open`)
+    //   202  → flipped to `applying`
+    //
+    // Trust verify: the flip uses `updateMany { where: { id, status: "open" } }`
+    // so a concurrent click can't double-apply — only one writer sees count=1.
+    app.post<{ Params: { id: string } }>(
+      "/api/v1/proposals/:id/approve",
+      async (request, reply) => {
+        const proposal = await prisma.docUpdateProposal.findUnique({
+          where: { id: request.params.id },
+          include: { match: { select: { status: true } } },
+        });
+        if (!proposal || proposal.orgId !== request.org.id) {
+          throw new NotFoundError("Proposal not found");
+        }
+        if (proposal.draftBody === null) {
+          return reply.code(400).send({
+            error: "NO_DRAFT_BODY",
+            message: "Proposal has no drafted body to apply.",
+          });
+        }
+        if (!isFreshnessEligible(proposal.match.status)) {
+          return reply.code(400).send({
+            error: "MATCH_NOT_FRESHNESS_ELIGIBLE",
+            message: "The underlying match is not freshness-eligible.",
+          });
+        }
+        const settings = await prisma.organizationSettings.findUnique({
+          where: { orgId: request.org.id },
+          select: { docBodyToLLM: true },
+        });
+        if (!settings?.docBodyToLLM) {
+          return reply.code(403).send({
+            error: "CONSENT_REQUIRED",
+            message: "docBodyToLLM consent is required to apply AI-drafted updates.",
+          });
+        }
+
+        // Atomic flip. updateMany filter includes `status: "open"` — if the
+        // row already moved (concurrent approve / superseded / dismissed),
+        // count returns 0 and we 409 instead of double-applying.
+        const flip = await prisma.docUpdateProposal.updateMany({
+          where: { id: proposal.id, status: "open" },
+          data: { status: "applying", applyingAt: new Date() },
+        });
+        if (flip.count === 0) {
+          return reply.code(409).send({
+            error: "STATUS_CONFLICT",
+            message: "Proposal is no longer in open state (concurrent action?).",
+          });
+        }
+
+        // F2 — when the env flag is on, enqueue the actual write-back.
+        // Otherwise the row sits in `applying` until the stuck-applying
+        // reaper (B4) sweeps it back to `open` after 10 minutes. That's
+        // the F3a → F3b gating boundary: ops flips the flag per G2 runbook.
+        if (config.ENABLE_CONFLUENCE_DRAFT_WRITEBACK) {
+          try {
+            await llmQueue.add(JOBS.WRITE_PROPOSAL_DRAFT_TO_CONFLUENCE, {
+              orgId: request.org.id,
+              proposalId: proposal.id,
+            } satisfies WriteProposalDraftToConfluencePayload);
+          } catch (err) {
+            // Enqueue failure: roll the flip back so the UI doesn't show
+            // a stuck spinner. The reaper would catch it eventually, but
+            // surfacing it immediately is the kinder UX.
+            fastify.log.error(
+              { err, proposalId: proposal.id },
+              "approve: failed to enqueue writeback — rolling back applying flip",
+            );
+            await prisma.docUpdateProposal.updateMany({
+              where: { id: proposal.id, status: "applying" },
+              data: { status: "open", applyingAt: null, applyError: "enqueue-failed" },
+            });
+            return reply.code(503).send({
+              error: "ENQUEUE_FAILED",
+              message: "Failed to schedule the Confluence write-back. Try again shortly.",
+            });
+          }
+        }
+
+        return reply.code(202).send({
+          applying: true,
+          writebackEnabled: config.ENABLE_CONFLUENCE_DRAFT_WRITEBACK,
+        });
       },
     );
 
@@ -47,7 +250,11 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
         }
         const updated = await prisma.docUpdateProposal.update({
           where: { id: proposal.id },
-          data: { status: "dismissed", dismissedReason: body.reason },
+          data: {
+            status: "dismissed",
+            dismissedReason: body.reason,
+            ...(body.category ? { dismissedCategory: body.category } : {}),
+          },
         });
         return reply.send(updated);
       },

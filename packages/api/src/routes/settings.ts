@@ -52,6 +52,23 @@ const championSchema = z.object({
   serviceName: z.string().min(1),
 });
 
+// D1 — LLM-features consent payload. Both fields are optional (PUT lets the
+// caller toggle one without sending the other). `drafterTokenBudgetPerHour`
+// is bounded to keep accidental "10x your bill" misclicks rare. Trust note:
+// `docBodyToLLM` is a NEW outbound data class, NOT folded into noLLMMode —
+// see schema comment at OrganizationSettings.docBodyToLLM.
+const LLM_FEATURES_BUDGET_MIN = 0;
+const LLM_FEATURES_BUDGET_MAX = 1_000_000;
+const llmFeaturesSchema = z.object({
+  docBodyToLLM: z.boolean().optional(),
+  drafterTokenBudgetPerHour: z
+    .number()
+    .int()
+    .min(LLM_FEATURES_BUDGET_MIN)
+    .max(LLM_FEATURES_BUDGET_MAX)
+    .optional(),
+});
+
 export async function settingsRoutes(fastify: FastifyInstance) {
   fastify.register(async (app) => {
     app.addHook("onRequest", app.authenticate);
@@ -221,6 +238,56 @@ export async function settingsRoutes(fastify: FastifyInstance) {
         where: { orgId: request.org.id },
       });
       return reply.send({ resolved: resolveFreshnessConfig(settings) });
+    });
+
+    // GET /api/v1/settings/llm-features — D1 + F2. Returns:
+    //   • docBodyToLLM             — per-org consent flag (default false)
+    //   • drafterTokenBudgetPerHour — per-org hourly budget (default 10K)
+    //   • confluenceWritebackEnabled — read-only, server-wide env flag.
+    //     The frontend uses this to decide whether to enable the Approve
+    //     button. The server-side approve route is authoritative — it
+    //     re-checks the flag and returns 503 if the env flag flips off
+    //     between page-load and click.
+    app.get("/api/v1/settings/llm-features", async (request, reply) => {
+      const settings = await prisma.organizationSettings.findUnique({
+        where: { orgId: request.org.id },
+        select: { docBodyToLLM: true, drafterTokenBudgetPerHour: true },
+      });
+      return reply.send({
+        docBodyToLLM: settings?.docBodyToLLM ?? false,
+        drafterTokenBudgetPerHour: settings?.drafterTokenBudgetPerHour ?? 10000,
+        confluenceWritebackEnabled: config.ENABLE_CONFLUENCE_DRAFT_WRITEBACK,
+      });
+    });
+
+    // PUT /api/v1/settings/llm-features — D1. Mutates either field. Only
+    // sent keys are written (partial update). docBodyToLLM is a SEPARATE
+    // consent from noLLMMode — see system design memo §2.
+    app.put("/api/v1/settings/llm-features", async (request, reply) => {
+      const body = llmFeaturesSchema.parse(request.body ?? {});
+      const data: { docBodyToLLM?: boolean; drafterTokenBudgetPerHour?: number } = {};
+      if ("docBodyToLLM" in body && body.docBodyToLLM !== undefined) {
+        data.docBodyToLLM = body.docBodyToLLM;
+      }
+      if (
+        "drafterTokenBudgetPerHour" in body &&
+        body.drafterTokenBudgetPerHour !== undefined
+      ) {
+        data.drafterTokenBudgetPerHour = body.drafterTokenBudgetPerHour;
+      }
+      await prisma.organizationSettings.upsert({
+        where: { orgId: request.org.id },
+        create: { orgId: request.org.id, ...data },
+        update: data,
+      });
+      const settings = await prisma.organizationSettings.findUnique({
+        where: { orgId: request.org.id },
+        select: { docBodyToLLM: true, drafterTokenBudgetPerHour: true },
+      });
+      return reply.send({
+        docBodyToLLM: settings?.docBodyToLLM ?? false,
+        drafterTokenBudgetPerHour: settings?.drafterTokenBudgetPerHour ?? 10000,
+      });
     });
 
     // GET /api/v1/settings/retention/last-run — P3.B.7. Returns the most

@@ -160,7 +160,13 @@ export function assertSourcesAreSubset(summary: string, input: SummaryInput): vo
   }
 }
 
-function extractSourcesLine(summary: string): string | null {
+/**
+ * Pull the trailing `Sources: events=[…], signals=[…]` line out of an LLM
+ * output, returning the matched line (or null when no footer is present).
+ * Exported so the F3 drafter (B1) can also strip the footer before running
+ * body-level validation — both LLM surfaces share the contract.
+ */
+export function extractSourcesLine(summary: string): string | null {
   const m = /(?:^|\n)Sources:\s*events=\[[^\]]*\],\s*signals=\[[^\]]*\]\s*$/i.exec(summary);
   return m ? m[0]!.trim() : null;
 }

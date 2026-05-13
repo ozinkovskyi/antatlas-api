@@ -39,6 +39,18 @@ const envSchema = z.object({
 
   // Encryption
   ENCRYPTION_KEY: z.string().length(64, "ENCRYPTION_KEY must be 64 hex chars (32 bytes)"),
+
+  // F3 (F2) — feature flag gating Confluence write-back. Default off so
+  // every environment ships F3a behavior (Approve returns 202 + applying
+  // status, no enqueue) until the eval gate (G2) clears. Flip to "true"
+  // per the runbook AFTER the readiness script gives a GO across all
+  // criteria. Note: env-flag-checked at request time, not boot time —
+  // ops can flip without restart, but the worker still needs to be
+  // running to drain the queue once enabled.
+  ENABLE_CONFLUENCE_DRAFT_WRITEBACK: z
+    .union([z.literal("true"), z.literal("false"), z.literal("")])
+    .default("false")
+    .transform((v) => v === "true"),
 });
 
 const result = envSchema.safeParse(process.env);

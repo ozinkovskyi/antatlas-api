@@ -36,6 +36,16 @@ export const JOBS = {
   NIGHTLY_FULL_SYNC: "nightly-full-sync",
   GENERATE_DOCS: "generate-docs",
   REAP_RETENTION: "reap-retention",
+  // F3 (B2) — enqueued by computeFreshness when a doc transitions → stale.
+  // Lives on the LLM_ANALYSIS queue (same as link-docs-to-code) because
+  // it shares the per-org docBodyToLLM consent gate and the Claude rate
+  // budget.
+  GENERATE_DOC_UPDATE_DRAFT: "generate-doc-update-draft",
+  // F3 (F1) — enqueued by POST /:id/approve when the env flag is on.
+  // Performs the actual Confluence PUT for the drafted body. Lives on
+  // the LLM_ANALYSIS queue because the org-lock scope is the same as
+  // the drafter, but the job itself does NOT call Claude.
+  WRITE_PROPOSAL_DRAFT_TO_CONFLUENCE: "write-proposal-draft-to-confluence",
 } as const;
 
 // Sync job statuses

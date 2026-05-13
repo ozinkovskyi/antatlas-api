@@ -17,6 +17,7 @@ import {
   type CommitKind,
   type ComputeFreshnessPayload,
   type FreshnessScore,
+  type GenerateDocUpdateDraftPayload,
   type RelevantEventInput,
 } from "@antatlas/shared";
 import { callClaude, SUMMARY_SYSTEM_PROMPT } from "../integrations/claude.client.js";
@@ -25,6 +26,7 @@ import {
   type EventEvidence,
   type SignalEvidence,
 } from "./freshnessSummary.js";
+import { llmQueue } from "../queues.js";
 
 const prisma = new PrismaClient();
 const logger = pino({ name: "computeFreshness" });
@@ -179,6 +181,28 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
           };
         })
         .filter((e) => e.weight >= cfg.relevanceThreshold);
+    }
+
+    // Single source of truth (post-Impact-3): when event-driven evidence
+    // exists, derive `codeLastChangedAt` from the most recent relevant
+    // RepoChangeEvent rather than from per-file `File.lastCommitDate`.
+    //
+    // Why: the legacy file-driven path only sees commits when the matched
+    // page has explicit `DocCodeRef → File` rows AND the GitHub ingestion
+    // pipeline updated `File.lastCommitDate` for that file. New pushes
+    // delivered via webhook update `RepoChangeEvent` + `ChangedFileSignal`,
+    // but they don't (currently) bump `File.lastCommitDate` on every
+    // touched path — so the legacy `FreshnessScore.score` lagged behind
+    // the new `DocFreshnessState.state`. Two tables, one job, drifting
+    // outputs. The fix: prefer the event-driven date here so the legacy
+    // score column reflects the same evidence as the new state column.
+    //
+    // Back-compat: when relevantEvents is empty (e.g. a repo whose
+    // ingestion never produced events, or a spec-only match), we fall
+    // through to the file-derived `codeLastChangedAt` computed above so
+    // we don't silently drop existing drift signal.
+    if (relevantEvents.length > 0) {
+      codeLastChangedAt = relevantEvents[0]!.authoredAt;
     }
 
     if (match?.specId && docLastUpdatedAt) {
@@ -396,6 +420,31 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
           { orgId, matchId: match.id, docSourceId: page.docSourceId, pageId: page.id },
           "Drift detected on a match that became untrusted mid-compute — proposal suppressed",
         );
+      }
+      // F3 (B2) — fire the drafter when a NEW proposal was created on a
+      // → stale transition. Drifting transitions skip the drafter (system
+      // design §3 — drifting is too noisy; the dashboard already surfaces
+      // it). The drafter's own abstain gate (B1) re-checks consent + token
+      // budget + match quality, so the enqueue is cheap when those fail.
+      // Defensive null-check on result.created: the maybeCreateProposal
+      // contract guarantees non-null when reason="created", but tests with
+      // unmocked prisma.docUpdateProposal.create can violate that contract.
+      const createdProposalId = result.reason === "created" ? result.created?.id : null;
+      if (createdProposalId && newFreshnessState.state === "stale") {
+        try {
+          await llmQueue.add(JOBS.GENERATE_DOC_UPDATE_DRAFT, {
+            orgId,
+            proposalId: createdProposalId,
+          } satisfies GenerateDocUpdateDraftPayload);
+        } catch (err) {
+          // BullMQ enqueue failure shouldn't fail computeFreshness — the
+          // drafter is a downstream surface; the freshness state is the
+          // authoritative output of this job. Log and move on.
+          logger.warn(
+            { err, orgId, proposalId: createdProposalId },
+            "Failed to enqueue drafter — freshness state still written",
+          );
+        }
       }
     }
   }

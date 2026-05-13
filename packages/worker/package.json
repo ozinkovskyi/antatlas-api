@@ -18,6 +18,7 @@
     "@antatlas/shared": "workspace:*",
     "@prisma/client": "^6.0.0",
     "bullmq": "^5.0.0",
+    "fast-xml-parser": "^5.8.0",
     "ioredis": "^5.4.0",
     "pino": "^9.0.0",
     "yaml": "^2.8.3",

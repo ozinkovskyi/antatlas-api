@@ -26,7 +26,12 @@ export * from "./matching/orgConfig.js";
 
 // Sync
 export * from "./sync/reapStuckSyncs.js";
+export * from "./sync/reapStuckProposals.js";
 export * from "./sync/reapRetention.js";
+
+// Integrations (C1 — moved from worker so API and worker share one client)
+export * from "./integrations/withEphemeralFetch.js";
+export * from "./integrations/confluence.client.js";
 
 // Types
 export type * from "./types/api.js";

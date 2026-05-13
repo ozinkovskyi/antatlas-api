@@ -25,6 +25,23 @@ export interface ComputeFreshnessPayload {
   pageIds?: string[]; // if undefined, compute for all pages in org
 }
 
+// F3 (B2) — drafter trigger payload. Just the proposal id; the drafter
+// re-loads everything it needs (proposal, match, docSource, settings,
+// evidence). orgId is included for the org-lock dispatcher; the drafter
+// re-derives it from the proposal but the lock needs it without DB I/O.
+export interface GenerateDocUpdateDraftPayload {
+  orgId: string;
+  proposalId: string;
+}
+
+// F3 (F1) — write-back job payload. Enqueued by POST /:id/approve when
+// the writeback env flag is on. The worker reloads proposal/match/connection
+// from the DB; orgId is included for the org-lock dispatcher.
+export interface WriteProposalDraftToConfluencePayload {
+  orgId: string;
+  proposalId: string;
+}
+
 export interface ProcessPRWebhookPayload {
   orgId: string;
   repoId: string;

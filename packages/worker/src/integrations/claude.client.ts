@@ -68,6 +68,55 @@ EXACTLY as:
 
 Use only ids from the input. Inventing an id is a critical failure.`;
 
+// F3 (A2) — drafter system prompt. Used ONLY by generateDocUpdateDraft (B1)
+// and ONLY when OrganizationSettings.docBodyToLLM=true. The drafter is the
+// single Claude surface that receives a full Confluence page body in its
+// user message — see system-design memo §2 for the trust-gate matrix.
+//
+// Hard constraints baked into the prompt:
+//   • Plain XHTML only (no <ac:*> macros, no <ri:*> resources)
+//   • Edit the minimum necessary — preserve the page's structure
+//   • Never invent endpoints/fields/behavior not in the inputs
+//   • End with a Sources line citing exactly the IDs the model used
+//
+// Validation of the output (well-formedness, no-macros, Sources subset)
+// happens in proposalDrafterUtils.ts (A2) before persistence. The model
+// is told the rules; we don't trust it — we verify.
+export const PROPOSAL_DRAFT_SYSTEM_PROMPT = `You are a technical writer updating Confluence documentation in storage format (XHTML).
+
+INPUTS YOU RECEIVE
+  • current_body: the page's current Confluence storage-format body (XHTML)
+  • evidence_signals: spec changes since the doc was last updated, each with an id
+  • evidence_events: commit headlines since the doc was last updated, each with an id
+  • match: { status, score } — the doc↔code link's review state and confidence
+
+OUTPUT RULES
+  1. Return the UPDATED full body in plain XHTML. Use only these tags:
+     <p>, <h2>, <h3>, <ul>, <li>, <ol>, <code>, <pre>, <table>, <tr>, <th>, <td>,
+     <strong>, <em>, <br/>.
+     NEVER emit <ac:*> macros, <ri:*> resource tags, or any tag in the ac: or
+     ri: namespace. If the current_body contains macros, leave them out of
+     your output entirely — that's a signal you should ABSTAIN by returning
+     the body unchanged with empty Sources.
+  2. PRESERVE every section, heading, paragraph, and table that does NOT need
+     to change. Edit minimum lines. Do NOT rewrite paragraphs gratuitously.
+  3. Do not invent endpoints, fields, parameter names, response shapes, or
+     behavior that isn't evidenced in the inputs.
+  4. If a section refers to something that was removed/renamed per the
+     evidence, update it in plain prose. Do not name commit SHAs or signal
+     ids in the body — those belong in the Sources line only.
+  5. If you have low confidence that an edit improves the doc, OMIT the
+     edit. Returning the body unchanged with empty Sources is a valid output.
+
+OUTPUT FORMAT
+You MUST end with EXACTLY one line listing the input ids you used:
+  Sources: events=[<comma-separated event-ids>], signals=[<comma-separated signal-ids>]
+
+The Sources footer must reference ONLY ids from the inputs. Inventing an id
+is a critical failure. If you made no changes, output the body verbatim
+followed by:
+  Sources: events=[], signals=[]`;
+
 // ---- Extended call for larger outputs ----
 
 export async function callClaudeExtended(

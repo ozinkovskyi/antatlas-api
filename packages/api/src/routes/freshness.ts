@@ -273,12 +273,23 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
                   commitHeadline: true,
                   authorLogin: true,
                   authoredAt: true,
-                  repo: { select: { name: true } },
+                  repo: { select: { name: true, fullName: true } },
+                  // Impact-1 — join per-file change signals so the dashboard's
+                  // Impact column has real file paths + count. Capped at 20
+                  // per event to bound the payload — anything larger is
+                  // surfaced via the per-page detail endpoint or a future
+                  // /api/v1/events/:id/files audit view.
+                  fileSignals: {
+                    select: { filePath: true },
+                    take: 20,
+                  },
                 },
               })
             : Promise.resolve([] as Array<{
                 id: string; commitSha: string; commitHeadline: string | null;
-                authorLogin: string | null; authoredAt: Date; repo: { name: string };
+                authorLogin: string | null; authoredAt: Date;
+                repo: { name: string; fullName: string };
+                fileSignals: { filePath: string }[];
               }>),
           allSignalIds.length > 0
             ? prisma.specChangeSignal.findMany({
@@ -350,6 +361,11 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
                   authorLogin: e.authorLogin,
                   authoredAt: e.authoredAt.toISOString(),
                   repoName: e.repo.name,
+                  // Impact-1 — `repoFullName` (owner/repo) lets the frontend
+                  // build a commit URL without a second fetch. `repoName`
+                  // (just basename) stays for back-compat.
+                  repoFullName: e.repo.fullName,
+                  filesChanged: e.fileSignals.map((s) => s.filePath),
                 })),
                 signals: topSignals.map((s) => ({
                   id: s.id,
@@ -797,6 +813,11 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
                   prNumber: true,
                   source: true,
                   repo: { select: { fullName: true } },
+                  // Impact-1 — same join as the list route, same 20-file cap.
+                  fileSignals: {
+                    select: { filePath: true },
+                    take: 20,
+                  },
                 },
                 orderBy: { authoredAt: "desc" },
               })
@@ -855,6 +876,8 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
               prNumber: e.prNumber,
               source: e.source,
               repoFullName: e.repo.fullName,
+              // Impact-1 — file paths joined from ChangedFileSignal (capped 20).
+              filesChanged: e.fileSignals.map((s) => s.filePath),
             })),
             signals: evidenceSignals.map((s) => ({
               id: s.id,

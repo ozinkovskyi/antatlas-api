@@ -50,6 +50,22 @@ vi.mock("bullmq", () => ({
   Queue: vi.fn(() => ({ add: vi.fn(), close: vi.fn() })),
 }));
 
+// F3 (B2) — mock the queues module so we can assert llmQueue.add calls
+// from the drafter trigger. The bullmq mock above only intercepts NEW
+// Queue() calls; queues.ts constructs its instances at module load, so
+// we replace the module wholesale.
+const mockLlmQueueAdd = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+vi.mock("../../queues.js", () => ({
+  llmQueue: { add: mockLlmQueueAdd, close: vi.fn() },
+  freshnessQueue: { add: vi.fn(), close: vi.fn() },
+  webhookQueue: { add: vi.fn(), close: vi.fn() },
+  confluenceQueue: { add: vi.fn(), close: vi.fn() },
+  githubQueue: { add: vi.fn(), close: vi.fn() },
+  architectureQueue: { add: vi.fn(), close: vi.fn() },
+  docGenerationQueue: { add: vi.fn(), close: vi.fn() },
+  connection: {},
+}));
+
 vi.mock("../../config.js", () => ({
   config: { REDIS_HOST: "localhost", REDIS_PORT: 6379 },
 }));
@@ -215,6 +231,209 @@ describe("computeFreshness — trusted matches produce a FreshnessScore", () => 
         data: expect.objectContaining({ score: "fresh", staleDays: 0 }),
       }),
     );
+  });
+
+  // Impact-3 — single source of truth: when RepoChangeEvent rows exist
+  // for the matched repo, codeLastChangedAt is derived from the most
+  // recent event's authoredAt, not from File.lastCommitDate. This is
+  // the fix for the cc_api regression where the new event-driven state
+  // (DocFreshnessState.state) flipped to drifting/stale but the legacy
+  // FreshnessScore.score stayed `fresh` because per-file `lastCommitDate`
+  // wasn't updated by the webhook → ingestion path.
+  describe("Impact-3 — event-driven codeLastChangedAt overrides per-file date", () => {
+    it("event authoredAt overrides per-file lastCommitDate when both exist", async () => {
+      const docDate = new Date("2024-06-01T00:00:00Z");
+      const oldFileDate = new Date("2024-06-02T00:00:00Z"); // 1 day after doc
+      const newEventDate = new Date("2024-08-01T00:00:00Z"); // 61 days after doc → stale
+      (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+        makePage({ lastUpdatedAt: docDate, codeDate: oldFileDate }),
+      ]);
+      setMatchStatus(prisma, "auto_linked");
+      (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+        {
+          id: "evt-new",
+          authoredAt: newEventDate,
+          commitKind: null,
+          commitHeadline: "add ping endpoint",
+          authorLogin: "alice",
+          fileSignals: [{ weight: 1.0, category: "api" }],
+        },
+      ]);
+
+      await process(makeJob({ orgId: "org-1" }));
+
+      // codeLastChangedAt = newEventDate (61 days after doc), so the legacy
+      // score path computes staleDays = 61 → stale, NOT staleDays = 1 → fresh.
+      expect(prisma.freshnessScore.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            score: "stale",
+            staleDays: 61,
+            codeLastChangedAt: newEventDate,
+          }),
+        }),
+      );
+    });
+
+    it("falls back to per-file lastCommitDate when no relevant events exist (back-compat)", async () => {
+      const docDate = new Date("2024-06-01T00:00:00Z");
+      const fileDate = new Date("2024-08-01T00:00:00Z");
+      (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+        makePage({ lastUpdatedAt: docDate, codeDate: fileDate }),
+      ]);
+      setMatchStatus(prisma, "auto_linked");
+      // Empty repoChangeEvent — legacy file-driven path is the only signal.
+      (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+      (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue("legacy summary");
+
+      await process(makeJob({ orgId: "org-1" }));
+
+      expect(prisma.freshnessScore.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            score: "stale",
+            codeLastChangedAt: fileDate,
+          }),
+        }),
+      );
+    });
+
+    it("events filtered out by relevance threshold do NOT override the file date", async () => {
+      const docDate = new Date("2024-06-01T00:00:00Z");
+      const fileDate = new Date("2024-06-02T00:00:00Z"); // fresh
+      const eventDate = new Date("2024-08-01T00:00:00Z"); // would-be stale
+      (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+        makePage({ lastUpdatedAt: docDate, codeDate: fileDate }),
+      ]);
+      setMatchStatus(prisma, "auto_linked");
+      // Event has weight 0.1 — below the default 0.4 relevance threshold —
+      // so it's filtered out by relevantEvents.filter(weight ≥ threshold).
+      // codeLastChangedAt should fall back to the file date.
+      (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+        {
+          id: "evt-irrelevant",
+          authoredAt: eventDate,
+          commitKind: null,
+          commitHeadline: "ci: lint",
+          authorLogin: "ci",
+          fileSignals: [{ weight: 0.1, category: "ci" }],
+        },
+      ]);
+
+      await process(makeJob({ orgId: "org-1" }));
+
+      expect(prisma.freshnessScore.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            codeLastChangedAt: fileDate, // NOT eventDate
+            score: "fresh",
+          }),
+        }),
+      );
+    });
+
+    // Impact-3 regression guard — the cc_api bug. Pre-fix, the two
+    // freshness tables silently disagreed: DocFreshnessState would flip
+    // to drifting/stale via the event-driven path, while FreshnessScore
+    // stayed `fresh` because per-file `File.lastCommitDate` wasn't
+    // updated. With the fix, both must agree.
+    it("FreshnessScore.score and DocFreshnessState.state agree when events are the load-bearing signal", async () => {
+      const docDate = new Date("2024-06-01T00:00:00Z");
+      const oldFileDate = new Date("2024-06-02T00:00:00Z"); // would imply fresh
+      const newEventDate = new Date("2024-08-01T00:00:00Z"); // 61 days → stale
+      (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+        makePage({ lastUpdatedAt: docDate, codeDate: oldFileDate }),
+      ]);
+      setMatchStatus(prisma, "auto_linked");
+      (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+        {
+          id: "evt-cc-api",
+          authoredAt: newEventDate,
+          commitKind: null,
+          commitHeadline: "add /api/test/ping endpoint",
+          authorLogin: "ozinkovskyi",
+          fileSignals: [{ weight: 1.0, category: "api" }],
+        },
+      ]);
+      (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue("cc_api churn");
+
+      await process(makeJob({ orgId: "org-1" }));
+
+      // Legacy table: score=stale per the event date.
+      const scoreCall = (prisma.freshnessScore.create as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+      expect(scoreCall.data.score).toBe("stale");
+
+      // New event-driven table: state=stale per decideFreshnessFromEvents.
+      const stateCall = (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+      expect(stateCall.create.state).toBe("stale");
+      expect(stateCall.update.state).toBe("stale");
+
+      // Hard invariant: the two surfaces must point at the same code date.
+      expect(scoreCall.data.codeLastChangedAt).toEqual(newEventDate);
+    });
+
+    // Spec-only matches have no RepoChangeEvent — relevantEvents is empty.
+    // The Impact-3 fix guards on `relevantEvents.length > 0`, so spec-only
+    // matches must still hit the legacy file-date / spec-date path
+    // unchanged. This is the back-compat assertion.
+    it("spec-only match (no repoId, no events) preserves spec-driven staleDays", async () => {
+      const docDate = new Date("2024-01-01T00:00:00Z");
+      const specChangedAt = new Date("2024-02-15T00:00:00Z"); // 45 days → stale
+      (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+        makePage({ id: "page-spec-only", lastUpdatedAt: docDate, codeDate: null }),
+      ]);
+      setMatchStatus(prisma, "auto_linked", { repoId: null, specId: "spec-1" });
+      (prisma.spec.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+        lastModifiedAt: specChangedAt,
+      });
+      // Critically: no RepoChangeEvent rows (mock returns empty by default
+      // for this prisma fixture). The Impact-3 fix's `relevantEvents.length > 0`
+      // guard means we should NOT touch codeLastChangedAt — and since
+      // codeLastChangedAt was null to begin with (no linked files), the
+      // legacy fallback uses specLastChangedAt instead.
+      (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue("spec churn");
+
+      await process(makeJob({ orgId: "org-1" }));
+
+      const scoreCall = (prisma.freshnessScore.create as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+      // Stale is driven by the spec date (45 days), not by any event.
+      expect(scoreCall.data.score).toBe("stale");
+      expect(scoreCall.data.codeLastChangedAt).toBeNull();
+    });
+
+    // The legacy file-date wins when it's MORE recent than any event —
+    // back-compat for orgs that have file-level data but haven't fully
+    // adopted event ingestion yet. Skip this path: post-fix, events
+    // always win when present. Document the trade-off so a future
+    // reviewer doesn't reinstate a max-of-the-two without thought.
+    it("event date wins even when file date is more recent (events ARE the source of truth)", async () => {
+      const docDate = new Date("2024-06-01T00:00:00Z");
+      const newerFileDate = new Date("2024-09-01T00:00:00Z"); // 92 days → dead
+      const olderEventDate = new Date("2024-07-01T00:00:00Z"); // 30 days → drifting
+      (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+        makePage({ lastUpdatedAt: docDate, codeDate: newerFileDate }),
+      ]);
+      setMatchStatus(prisma, "auto_linked");
+      (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+        {
+          id: "evt-older",
+          authoredAt: olderEventDate,
+          commitKind: null,
+          commitHeadline: "feat: x",
+          authorLogin: "alice",
+          fileSignals: [{ weight: 1.0, category: "api" }],
+        },
+      ]);
+
+      await process(makeJob({ orgId: "org-1" }));
+
+      const scoreCall = (prisma.freshnessScore.create as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+      // Events win deterministically — single source of truth. If we
+      // wanted "max of both", that would silently let a stale file row
+      // override fresh event evidence (the cc_api bug in reverse).
+      expect(scoreCall.data.codeLastChangedAt).toEqual(olderEventDate);
+      expect(scoreCall.data.score).toBe("drifting");
+    });
   });
 });
 
@@ -957,5 +1176,163 @@ describe("computeFreshness — Phase 2 integration (settings + downweights)", ()
     await process(makeJob({ orgId: "org-1" }));
 
     expect(callClaude).toHaveBeenCalledTimes(1);
+  });
+});
+
+// F3 (B2) — drafter trigger wire-up. computeFreshness enqueues a drafter
+// job onto llmQueue when a proposal is created on a → stale transition.
+// Drifting transitions and "already_open" repeats must NOT enqueue.
+describe("computeFreshness — F3 drafter trigger (B2)", () => {
+  let prisma: ReturnType<typeof makePrisma>;
+
+  const DOC_UPDATED = new Date("2026-04-01T00:00:00Z");
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma = makePrisma();
+    // Default: trusted match, page exists.
+    setMatchStatus(prisma, "auto_linked");
+  });
+
+  function seedStaleTransition(): void {
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({
+        id: "page-stale",
+        docSourceId: "ds-stale",
+        lastUpdatedAt: DOC_UPDATED,
+        codeDate: new Date(DOC_UPDATED.getTime() + 60 * 86400_000),
+      }),
+    ]);
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "evt-stale-1",
+        authoredAt: new Date(DOC_UPDATED.getTime() + 60 * 86400_000),
+        commitKind: "feat",
+        commitHeadline: "feat: rename endpoint",
+        authorLogin: "alice",
+        fileSignals: [{ weight: 1.0, category: "api" }],
+      },
+    ]);
+    // persistDocFreshness will return state=stale (60 days drift > 30d threshold).
+    (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "dfs-stale",
+      state: "stale",
+      evidenceEventIds: ["evt-stale-1"],
+      evidenceSignalIds: [],
+    });
+    // maybeCreateProposal needs match.status to pass the trust gate.
+    (prisma.docCodeMatch.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      status: "auto_linked",
+    });
+    // No existing open proposal → maybeCreateProposal creates one.
+    (prisma.docUpdateProposal.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    (prisma.docUpdateProposal.create as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "prop-stale-1",
+      orgId: "org-1",
+      matchId: "match-1",
+      status: "open",
+    });
+  }
+
+  it("enqueues GENERATE_DOC_UPDATE_DRAFT when a proposal is created on a → stale transition", async () => {
+    seedStaleTransition();
+    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue("a summary");
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(mockLlmQueueAdd).toHaveBeenCalledWith(
+      "generate-doc-update-draft",
+      expect.objectContaining({
+        orgId: "org-1",
+        proposalId: "prop-stale-1",
+      }),
+    );
+  });
+
+  it("does NOT enqueue the drafter on a → drifting transition (system-design §3 — drifting is too noisy)", async () => {
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({
+        id: "page-drifting",
+        docSourceId: "ds-drifting",
+        lastUpdatedAt: DOC_UPDATED,
+        // 14d drift → drifting per shared FRESHNESS.DRIFTING_MAX_DAYS=30
+        codeDate: new Date(DOC_UPDATED.getTime() + 14 * 86400_000),
+      }),
+    ]);
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "evt-drift-1",
+        authoredAt: new Date(DOC_UPDATED.getTime() + 14 * 86400_000),
+        commitKind: "feat",
+        commitHeadline: "feat: small change",
+        authorLogin: "alice",
+        fileSignals: [{ weight: 1.0, category: "api" }],
+      },
+    ]);
+    (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "dfs-drift",
+      state: "drifting",
+      evidenceEventIds: ["evt-drift-1"],
+      evidenceSignalIds: [],
+    });
+    (prisma.docCodeMatch.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      status: "auto_linked",
+    });
+    (prisma.docUpdateProposal.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    (prisma.docUpdateProposal.create as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "prop-drift-1",
+      orgId: "org-1",
+      matchId: "match-1",
+      status: "open",
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const drafterCalls = mockLlmQueueAdd.mock.calls.filter(
+      (c) => c[0] === "generate-doc-update-draft",
+    );
+    expect(drafterCalls).toHaveLength(0);
+  });
+
+  it("does NOT enqueue when an open proposal already exists (already_open dedup)", async () => {
+    seedStaleTransition();
+    // Existing open proposal triggers already_open dedup, returns reason !== "created".
+    (prisma.docUpdateProposal.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "prop-existing",
+      status: "open",
+      triggeringState: "stale",
+      relatedCommits: null,
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const drafterCalls = mockLlmQueueAdd.mock.calls.filter(
+      (c) => c[0] === "generate-doc-update-draft",
+    );
+    expect(drafterCalls).toHaveLength(0);
+  });
+
+  it("enqueue failures do NOT fail the freshness write (drafter is downstream)", async () => {
+    seedStaleTransition();
+    mockLlmQueueAdd.mockRejectedValueOnce(new Error("Redis unavailable"));
+
+    // Should not throw — the freshness state was already persisted by the
+    // time the drafter enqueue is attempted. The catch in computeFreshness
+    // logs + swallows.
+    await expect(process(makeJob({ orgId: "org-1" }))).resolves.not.toThrow();
+    expect(mockLlmQueueAdd).toHaveBeenCalledTimes(1);
+    // FreshnessScore was still created.
+    expect(prisma.freshnessScore.create).toHaveBeenCalled();
+  });
+
+  it("payload contains orgId + proposalId, nothing else (no body content in queue payload)", async () => {
+    seedStaleTransition();
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const call = mockLlmQueueAdd.mock.calls.find((c) => c[0] === "generate-doc-update-draft");
+    expect(call).toBeDefined();
+    const payload = call![1] as Record<string, unknown>;
+    expect(Object.keys(payload).sort()).toEqual(["orgId", "proposalId"]);
   });
 });
