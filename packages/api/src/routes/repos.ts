@@ -3,7 +3,7 @@ import { PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import { NotFoundError, JOBS, SYNC_STATUS } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
-import { githubQueue } from "../services/queue.service.js";
+import { githubQueue, validateIngestReposPayload } from "../services/queue.service.js";
 
 const prisma = new PrismaClient();
 
@@ -78,12 +78,14 @@ export async function reposRoutes(fastify: FastifyInstance) {
         data: { orgId: request.org.id, scope: "repo", repoId: repo.id },
       });
 
-      await githubQueue.add(JOBS.INGEST_REPOS, {
+      const enqueuePayload = {
         orgId: request.org.id,
         installationId: Number(repo.org.githubConnection.installationId),
         repoIds: [repo.id],
         syncJobId: syncJob.id,
-      });
+      };
+      validateIngestReposPayload(enqueuePayload);
+      await githubQueue.add(JOBS.INGEST_REPOS, enqueuePayload);
 
       return reply.code(202).send({ status: "sync_started", syncJobId: syncJob.id });
     });

@@ -15,6 +15,7 @@ import {
   githubQueue,
   confluenceQueue,
   freshnessQueue,
+  validateIngestReposPayload,
 } from "../services/queue.service.js";
 
 const prisma = new PrismaClient();
@@ -424,11 +425,13 @@ export async function settingsRoutes(fastify: FastifyInstance) {
         const syncJob = await prisma.syncJob.create({
           data: { orgId: request.org.id, scope: "org" },
         });
-        await githubQueue.add(JOBS.INGEST_REPOS, {
+        const enqueuePayload = {
           orgId: request.org.id,
           installationId: Number(github.installationId),
           syncJobId: syncJob.id,
-        });
+        };
+        validateIngestReposPayload(enqueuePayload);
+        await githubQueue.add(JOBS.INGEST_REPOS, enqueuePayload);
         jobs.push("github_ingestion");
       }
 

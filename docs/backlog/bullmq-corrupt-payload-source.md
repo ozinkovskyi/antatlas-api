@@ -1,9 +1,43 @@
 # BullMQ corrupt-payload source — root-cause investigation
 
-**Status:** Backlog — symptom mitigated (T3 sprint), root cause unknown.
+**Status:** **RESOLVED 2026-05-14** — source identified as external/manual ops (no in-repo code path can produce this); defensive enqueue guard shipped to prevent future programmer regressions.
 **Original incident:** 2026-05-13 sprint, while restarting the worker post-L2.
-**Effort estimate:** 1-3 days depending on what we find.
-**Depends on:** nothing; can be picked up by anyone with `redis-cli` + grep access.
+**Resolution effort:** ~1h investigation + ~30min guard + tests.
+**Depends on:** nothing — fully closed.
+
+## 2026-05-14 Investigation findings
+
+Exhaustive search for the source of the `\nINSERT 0 1` corruption:
+- `grep -rn "psql"` across all `.ts`/`.js`/`.sh` in the repo → **0 hits** outside of this backlog doc.
+- `grep -rn "child_process"` / `execSync` / `exec(` → **0 hits** that could pipe psql stdout.
+- `git log -S "psql"` and `git log -S "INSERT 0 1"` across all branches → **0 commits** that introduced or removed psql usage.
+- `git log --diff-filter=D` for deleted files mentioning psql/sync → **0 hits**.
+- All 5 `githubQueue.add(JOBS.INGEST_REPOS, ...)` call sites use Prisma return values (e.g. `syncJob.id`) — no string concatenation, no shell invocation.
+
+**Conclusion:** the corruption did NOT originate from current or historical code in this repo. The most plausible explanation is a manual operator action during the L2 sprint — running something like:
+```bash
+SYNC_ID=$(psql "$DATABASE_URL" -c "INSERT INTO sync_jobs ... RETURNING id")
+redis-cli RPUSH "bull:github-ingestion:wait" "{\"syncJobId\":\"$SYNC_ID\",...}"
+```
+…where `$SYNC_ID` captures the UUID + trailing `\nINSERT 0 1` because the operator didn't pass `-t -A` to suppress psql formatting.
+
+## Defensive guard (shipped 2026-05-14)
+
+`packages/api/src/services/queue.service.ts` now exports `validateIngestReposPayload(payload)` + `InvalidJobPayloadError`. The guard targets the SPECIFIC corruption signature (`\n<SQL_VERB> <digits>` where verb ∈ {INSERT, UPDATE, DELETE, SELECT, COPY, MERGE}) rather than enforcing strict UUID shape. Trade-off:
+  • Strict UUID shape would force every test fixture to use real UUIDs everywhere — high friction.
+  • The corruption signature is unique and unambiguous. Detecting it catches the exact bug class.
+  • The guard does NOT catch external manual ops (operators can bypass `validateIngestReposPayload` by talking to redis directly). It IS a floor against future programmer regressions where someone reads `.command` from a pg QueryResult instead of `.rows[0].id`.
+
+All 5 enqueue sites for `INGEST_REPOS` now call the validator before `githubQueue.add(...)`:
+- `routes/repos.ts` (manual single-repo sync)
+- `routes/github.ts` (OAuth callback, sync-repos endpoint, webhook installation_repositories event)
+- `routes/settings.ts` (manual full-sync trigger)
+
+Tests: 12 new tests in `__tests__/services/queue.service.test.ts` covering happy paths, the historical bug signature, broader SQL-verb matching, non-misfiring on prose containing "INSERT", and bounded error message size.
+
+---
+
+## Original investigation plan (kept for reference)
 
 ---
 

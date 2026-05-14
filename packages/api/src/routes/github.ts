@@ -9,7 +9,7 @@ import {
   truncateCommitHeadline,
 } from "@antatlas/shared";
 import { generateInstallUrl, verifyWebhookSignature, getInstallationToken, getInstallation, listInstallationRepos } from "../services/github.service.js";
-import { githubQueue, webhookQueue } from "../services/queue.service.js";
+import { githubQueue, webhookQueue, validateIngestReposPayload } from "../services/queue.service.js";
 import { orgContext, resolveOrg } from "../middleware/orgContext.js";
 import type {
   GitHubInstallationPayload,
@@ -220,12 +220,14 @@ export async function githubRoutes(fastify: FastifyInstance) {
           data: { orgId: request.org.id, scope: "org" },
         });
         syncJobId = syncJob.id;
-        await githubQueue.add(JOBS.INGEST_REPOS, {
+        const enqueuePayload = {
           orgId: request.org.id,
           installationId: Number(connection.installationId),
           syncJobId: syncJob.id,
           githubRepoIds: newGithubRepoIds,
-        });
+        };
+        validateIngestReposPayload(enqueuePayload);
+        await githubQueue.add(JOBS.INGEST_REPOS, enqueuePayload);
       }
 
       const repos = await prisma.repository.findMany({
@@ -310,11 +312,13 @@ export async function githubRoutes(fastify: FastifyInstance) {
         data: { orgId: request.org.id, scope: "org" },
       });
 
-      await githubQueue.add(JOBS.INGEST_REPOS, {
+      const enqueuePayload = {
         orgId: request.org.id,
         installationId: body.installationId,
         syncJobId: syncJob.id,
-      });
+      };
+      validateIngestReposPayload(enqueuePayload);
+      await githubQueue.add(JOBS.INGEST_REPOS, enqueuePayload);
 
       return reply.code(202).send({ status: "ingestion_started", syncJobId: syncJob.id });
     });
@@ -506,10 +510,12 @@ export async function githubRoutes(fastify: FastifyInstance) {
 
         // Trigger ingestion for newly added repos
         if (repoPayload.repositories_added.length > 0) {
-          await githubQueue.add(JOBS.INGEST_REPOS, {
+          const enqueuePayload = {
             orgId: connection.orgId,
             installationId: repoPayload.installation.id,
-          });
+          };
+          validateIngestReposPayload(enqueuePayload);
+          await githubQueue.add(JOBS.INGEST_REPOS, enqueuePayload);
           fastify.log.info(
             { added: repoPayload.repositories_added.map((r) => r.full_name) },
             "Triggered ingestion for new repos",
