@@ -627,6 +627,90 @@ describe("POST /api/v1/webhooks/github", () => {
     await app.close();
   });
 
+  // P2.2 (2026-05-14) — the parseCommitKind heuristic rescues commits
+  // whose headlines aren't conventional but whose filesChanged are
+  // unambiguous. This test pins the route-boundary wiring: the webhook
+  // must union added+removed+modified into a single paths list before
+  // calling parseCommitKind, and the inferred kind must land in the
+  // enqueued job payload.
+  it("infers commitKind from filesChanged when the headline is non-conventional (P2.2)", async () => {
+    const repo = { id: "repo-1", orgId: "org-1", githubRepoId: BigInt(555) };
+    mockPrisma.repository.findFirst.mockResolvedValue(repo);
+
+    const payload = JSON.stringify({
+      ref: "refs/heads/main",
+      before: "before",
+      after: "c4sha",
+      commits: [
+        // Non-conventional headline, ALL-markdown files → "docs".
+        {
+          id: "c1sha",
+          message: "Update README and changelog",
+          timestamp: "2026-05-01T12:00:00Z",
+          author: { name: "Alice", username: "alice" },
+          added: ["docs/intro.md"], removed: [], modified: ["README.md"],
+        },
+        // Non-conventional headline, ALL-test files → "test". The
+        // union spans added (Go test) + modified (TS test).
+        {
+          id: "c2sha",
+          message: "WIP test coverage",
+          timestamp: "2026-05-01T12:01:00Z",
+          author: { name: "Alice", username: "alice" },
+          added: ["pkg/auth_test.go"], removed: [], modified: ["src/handler.test.ts"],
+        },
+        // Non-conventional headline, ALL-lockfile files → "chore".
+        {
+          id: "c3sha",
+          message: "bump deps",
+          timestamp: "2026-05-01T12:02:00Z",
+          author: { name: "Alice", username: "alice" },
+          added: [], removed: [], modified: ["package.json", "pnpm-lock.yaml"],
+        },
+        // Non-conventional headline, ALL-workflow files → "ci".
+        {
+          id: "c4sha",
+          message: "rebuild matrix",
+          timestamp: "2026-05-01T12:03:00Z",
+          author: { name: "Alice", username: "alice" },
+          added: [], removed: [], modified: [".github/workflows/test.yml"],
+        },
+        // Non-conventional headline + MIXED files → null (no signal).
+        // Pins that the route doesn't accidentally fall back to a wrong kind.
+        {
+          id: "c5sha",
+          message: "wip",
+          timestamp: "2026-05-01T12:04:00Z",
+          author: { name: "Alice", username: "alice" },
+          added: ["README.md"], removed: [], modified: ["src/handler.ts"],
+        },
+      ],
+      head_commit: null,
+      repository: { id: 555, name: "api-service", full_name: "acme/api-service" },
+    });
+
+    const app = await buildTestServer();
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/webhooks/github",
+      headers: { "content-type": "application/json", "x-github-event": "push", "x-hub-signature-256": sign(payload) },
+      payload,
+    });
+
+    expect(res.statusCode).toBe(200);
+    const enqueued = mockQueueAdd.mock.calls.find((c) => c[0] === "process-push-event")![1] as {
+      commits: Array<{ sha: string; commitKind: string | null }>;
+    };
+    expect(enqueued.commits.map((c) => ({ sha: c.sha, commitKind: c.commitKind }))).toEqual([
+      { sha: "c1sha", commitKind: "docs" },
+      { sha: "c2sha", commitKind: "test" },
+      { sha: "c3sha", commitKind: "chore" },
+      { sha: "c4sha", commitKind: "ci" },
+      { sha: "c5sha", commitKind: null },
+    ]);
+    await app.close();
+  });
+
   // S1.1 — the trimmed commit headline is forwarded alongside commitKind
   // so the freshness LLM summary has real intent instead of "(see GitHub
   // for message)". Body is still dropped.

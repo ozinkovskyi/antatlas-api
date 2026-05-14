@@ -118,6 +118,26 @@ describe("parseCommitKind", () => {
       // the source.
       expect(parseCommitKind("xx", [".github/workflows/release.yml"])).toBe("ci");
     });
+
+    it("ci wins over docs on a REAL overlap: .github/workflows/foo.md", () => {
+      // A markdown file inside .github/workflows/ matches BOTH isCiPath
+      // (workflows path) AND isDocsPath (.md extension). The all-files
+      // ordering is ci → docs → test → chore, so ci wins. Pins the
+      // contract: if a workflow happens to be documented as .md, it
+      // still classifies as ci, not docs.
+      expect(parseCommitKind("xx", [".github/workflows/release-notes.md"])).toBe("ci");
+    });
+
+    it("ci wins on overlap WITH a non-overlapping ci sibling (every() must match cleanly)", () => {
+      // [.github/workflows/x.md, .github/workflows/y.yml] —
+      //   - both match isCiPath → every() = true → returns "ci"
+      //   - only x.md matches isDocsPath → every() = false → not "docs"
+      // So ci wins not by ordering but by being the ONLY all-match.
+      expect(parseCommitKind("xx", [
+        ".github/workflows/release-notes.md",
+        ".github/workflows/build.yml",
+      ])).toBe("ci");
+    });
   });
 });
 

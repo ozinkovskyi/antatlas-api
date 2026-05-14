@@ -265,6 +265,44 @@ describe("backfillRepoChangeEvents (P1.2d)", () => {
     expect(data.authorLogin).toBeNull();
   });
 
+  // P2.2 (2026-05-14) — backfill must pass detail.files into
+  // parseCommitKind so a non-conventional message still gets the
+  // filesChanged-heuristic kind. The route-boundary test in
+  // github.routes.test.ts covers the push-webhook caller; this one
+  // covers the backfill caller. Both call sites must wire filesChanged
+  // — a missed one would silently regress the heuristic for the
+  // backfill path.
+  it("infers commitKind from detail.files when message is non-conventional (P2.2)", async () => {
+    // commit() helper defaults message to "wip" → not conventional.
+    mockListCommits.mockResolvedValue([commit("c1", "2026-04-29T00:00:00Z")]);
+    mockGetCommitDetail.mockResolvedValue(
+      detail("c1", [
+        { filename: "README.md", status: "modified" },
+        { filename: "docs/intro.md", status: "added" },
+      ]),
+    );
+
+    await backfillRepoChangeEvents("ghs_token", REPO);
+
+    const data = mockPrisma.repoChangeEvent.create.mock.calls[0]![0].data;
+    expect(data.commitKind).toBe("docs");
+  });
+
+  it("leaves commitKind=null on backfill when files are mixed (no single category)", async () => {
+    mockListCommits.mockResolvedValue([commit("c1", "2026-04-29T00:00:00Z")]);
+    mockGetCommitDetail.mockResolvedValue(
+      detail("c1", [
+        { filename: "README.md", status: "modified" },
+        { filename: "src/handler.ts", status: "modified" },
+      ]),
+    );
+
+    await backfillRepoChangeEvents("ghs_token", REPO);
+
+    const data = mockPrisma.repoChangeEvent.create.mock.calls[0]![0].data;
+    expect(data.commitKind).toBeNull();
+  });
+
   it("onProgress: called with monotonically increasing fractions, last call = 1.0", async () => {
     // 20 commits → throttled every 5% step → expect ~5-6 onProgress calls.
     const dates = Array.from({ length: 20 }, (_, i) =>
