@@ -7,7 +7,12 @@ vi.mock("../orgLock.js", () => ({
   withOrgLock: withOrgLockMock,
 }));
 
-import { runWithOrgLock, MAX_LOCK_BUSY_RETRIES } from "../runWithOrgLock.js";
+import {
+  runWithOrgLock,
+  MAX_LOCK_BUSY_RETRIES,
+  DOC_PIPELINE_SCOPE,
+  PROPOSAL_PIPELINE_SCOPE,
+} from "../runWithOrgLock.js";
 
 function fakeJob(overrides: Partial<Job<{ orgId?: string; _lockBusyRetries?: number }>> = {}): Job<{ orgId?: string; _lockBusyRetries?: number }> {
   return {
@@ -108,5 +113,19 @@ describe("runWithOrgLock — B5.8 lock-busy retry", () => {
     );
     expect(result).toBeUndefined();
     expect(queue.add).not.toHaveBeenCalled();
+  });
+});
+
+// Contract pin for the 2026-05-14 P0 fix: the drafter ran under
+// DOC_PIPELINE_SCOPE before this change, which let a 3-8min Claude call
+// block ingest/link/compute and silently drop the refresh job after the
+// 12-retry exhaust window. Splitting drafter+writeback into their own
+// scope is the unblocker. If a future refactor collapses them back, this
+// regression test fires.
+describe("scope constants", () => {
+  it("drafter scope is distinct from refresh-chain scope (P0 2026-05-14 split)", () => {
+    expect(PROPOSAL_PIPELINE_SCOPE).not.toBe(DOC_PIPELINE_SCOPE);
+    expect(PROPOSAL_PIPELINE_SCOPE).toBe("proposal-pipeline");
+    expect(DOC_PIPELINE_SCOPE).toBe("doc-pipeline");
   });
 });

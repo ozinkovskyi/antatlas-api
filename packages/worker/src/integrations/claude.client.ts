@@ -1,7 +1,28 @@
+import { Agent } from "undici";
 import { config } from "../config.js";
 
 const CLAUDE_API_URL = "https://api.anthropic.com/v1/messages";
 const MODEL = "claude-sonnet-4-20250514";
+
+/**
+ * Drafter-grade undici timeouts. Anthropic returns the full response in one
+ * shot (we're not streaming), and Sonnet 4 generating ~20-30K output tokens
+ * on a 60-100KB input regularly takes 3-7 minutes. The undici defaults
+ * (`headersTimeout`/`bodyTimeout` = 5 min each) kill that mid-flight as
+ * `fetch failed`, which the drafter then logs as `invalid-output`.
+ *
+ * Set both to 10 min — gives Claude full Sonnet-4 generation headroom
+ * for any body the abstain gate admits, with a clean upper bound so a
+ * truly hung connection still terminates.
+ *
+ * Scoped to `callClaudeExtended` only; `callClaude` keeps the undici
+ * defaults because it's used for the short metadata-only summary path.
+ */
+const EXTENDED_CLAUDE_TIMEOUT_MS = 600_000;
+const extendedDispatcher = new Agent({
+  headersTimeout: EXTENDED_CLAUDE_TIMEOUT_MS,
+  bodyTimeout: EXTENDED_CLAUDE_TIMEOUT_MS,
+});
 
 export async function callClaude(systemPrompt: string, userMessage: string): Promise<string> {
   const resp = await fetch(CLAUDE_API_URL, {
@@ -149,6 +170,13 @@ export async function callClaudeExtended(
       system: systemPrompt,
       messages: [{ role: "user", content: userMessage }],
     }),
+    // Drafter-grade dispatcher with extended timeouts (see top of file).
+    // `dispatcher` is Node.js's undici extension; @types/node bundles its
+    // own `undici-types` copy that conflicts with our installed `undici`
+    // package, so we cast around the type-system disagreement. Runtime
+    // accepts the Agent — fetch IS undici under the hood.
+    // @ts-expect-error — bundled undici-types vs installed undici disagree
+    dispatcher: extendedDispatcher,
   });
 
   if (!resp.ok) {

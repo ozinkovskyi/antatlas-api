@@ -10,6 +10,24 @@ const logger = pino({ name: "runWithOrgLock" });
 // scopes → independent locks). github/architecture/doc-generation are a
 // separate chain and keep their own scopes.
 export const DOC_PIPELINE_SCOPE = "doc-pipeline";
+
+// Drafter + writeback share their own scope. Previously bundled into
+// `DOC_PIPELINE_SCOPE`, but the drafter's Claude call regularly takes
+// 3-8 minutes (Tier 1 output rate-limit + 100KB body), which blocked
+// the refresh chain (ingest/link/compute, ~30-60s total) on every
+// proposal touched. Race-safety analysis:
+//   • Drafter and refresh write to disjoint tables — drafter touches
+//     `DocUpdateProposal.draftBody`, refresh touches `DocFreshnessState`,
+//     `DocCodeRef`, `MatchDecision`, `ConfluencePage`.
+//   • The only cross-table read is `DocUpdateProposal.status`; the drafter
+//     guards on `status==="open"` and persists transactionally, so a
+//     concurrent auto-close (compute → dismissed) loses at most the
+//     drafter's writes to an already-closed row (cleaned by 90-day reaper).
+//   • Drafter ↔ writeback ordering MUST still serialize per-org so a
+//     supersede can't race its own writeback (see worker/index.ts comment).
+//     Keeping them in the SAME scope preserves that guarantee.
+export const PROPOSAL_PIPELINE_SCOPE = "proposal-pipeline";
+
 export const LOCK_BUSY_DELAY_MS = 5_000;
 export const MAX_LOCK_BUSY_RETRIES = 12; // ~60s total backoff before giving up
 

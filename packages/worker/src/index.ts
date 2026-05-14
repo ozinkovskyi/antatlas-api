@@ -12,7 +12,11 @@ import {
   docGenerationQueue,
 } from "./queues.js";
 import { setupScheduler } from "./scheduler.js";
-import { runWithOrgLock as runWithOrgLockBase, DOC_PIPELINE_SCOPE } from "./runWithOrgLock.js";
+import {
+  runWithOrgLock as runWithOrgLockBase,
+  DOC_PIPELINE_SCOPE,
+  PROPOSAL_PIPELINE_SCOPE,
+} from "./runWithOrgLock.js";
 import { processGitHubIngestion } from "./jobs/ingestRepos.js";
 import { processExtractDependencies } from "./jobs/extractDependencies.js";
 import { process as processConfluenceIngestion } from "./jobs/ingestConfluence.js";
@@ -142,21 +146,27 @@ new Worker(
   },
   { connection, concurrency: 5 },
 );
-// LLM_ANALYSIS queue handles three job types:
-//   • LINK_DOCS_TO_CODE — match docs to code (F1/F2)
-//   • GENERATE_DOC_UPDATE_DRAFT — draft a proposed body update (F3 B1)
-//   • WRITE_PROPOSAL_DRAFT_TO_CONFLUENCE — F3 F1; writeback does NOT call
-//     Claude but shares the per-org lock with the drafter so a stale
-//     proposal can't race its own writeback (drafter could supersede).
-// Dispatch by job.name. All run under the DOC_PIPELINE_SCOPE org lock.
+// LLM_ANALYSIS queue handles three job types under TWO different scopes:
+//   • LINK_DOCS_TO_CODE — match docs to code (F1/F2). Runs under
+//     DOC_PIPELINE_SCOPE alongside ingest + compute so the refresh
+//     chain is end-to-end serialized.
+//   • GENERATE_DOC_UPDATE_DRAFT (F3 B1) and
+//     WRITE_PROPOSAL_DRAFT_TO_CONFLUENCE (F3 F1) — run under
+//     PROPOSAL_PIPELINE_SCOPE so a 3-8min Claude-bound drafter can't
+//     block the refresh chain (ingest/link/compute, ~30-60s).
+//     Writeback shares the drafter's scope so a stale proposal can't
+//     race its own writeback (drafter could supersede).
+// Dispatch by job.name. The scope split was P0 fix on 2026-05-14 after
+// a refresh job got dropped by the lock-busy-exhaust path during an
+// 8-minute drafter run.
 new Worker(
   QUEUES.LLM_ANALYSIS,
   async (job: Job<{ orgId?: string }>) => {
     if (job.name === JOBS.GENERATE_DOC_UPDATE_DRAFT) {
-      return runWithOrgLock(DOC_PIPELINE_SCOPE, job, () => processProposalDraft(job as Job<never>));
+      return runWithOrgLock(PROPOSAL_PIPELINE_SCOPE, job, () => processProposalDraft(job as Job<never>));
     }
     if (job.name === JOBS.WRITE_PROPOSAL_DRAFT_TO_CONFLUENCE) {
-      return runWithOrgLock(DOC_PIPELINE_SCOPE, job, () => processWriteProposalDraft(job as Job<never>));
+      return runWithOrgLock(PROPOSAL_PIPELINE_SCOPE, job, () => processWriteProposalDraft(job as Job<never>));
     }
     return runWithOrgLock(DOC_PIPELINE_SCOPE, job, () => processLLMAnalysis(job as Job<never>));
   },
