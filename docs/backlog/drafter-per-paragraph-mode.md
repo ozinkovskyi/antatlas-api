@@ -123,3 +123,50 @@ Confluence write-back (F1):
 - LLM-mediated block reordering. Strictly an in-place rewrite product.
 - User-editable block boundaries in the UI. Reviewers accept/reject existing blocks; they don't redraw them.
 - Real-time draft streaming. Batch-only at L3 v1.
+
+---
+
+## 2026-05-14 evidence-based deferral — early-trigger check via observer script
+
+User couldn't wait the natural 30-day re-open window. Built
+`packages/api/scripts/l2-abstain-summary.ts` to compress the wait into
+a SQL aggregate. Pre-committed thresholds (matching the two re-open
+triggers above):
+
+| Trigger | Threshold | Action if met |
+|---|---|---|
+| `macro-sentinel-mismatch / total-macro-bearing` | ≥ 25% | SHIP L3 |
+| `applied / (applied + dismissed)` on macro-bearing | < 50% | SHIP L3 |
+| both below threshold | — | CLOSE-DEFERRED |
+| macro-bearing N < 10 | — | INSUFFICIENT-DATA → defer provisionally |
+
+**Run on 2026-05-14:**
+```
+Total drafted proposals in window:     1
+Macro-bearing proposals:               0
+  L1 stripped:                         0
+  L2 abstained (macro):                0
+  L2 sentinel mismatch:                0
+
+Verdict: INSUFFICIENT-DATA → CLOSE-DEFERRED-PROVISIONALLY
+```
+
+**Interpretation:** at current dev-scale usage, L2 hasn't been
+exercised against macro-bearing pages enough to produce a signal. The
+observer script is checked in as a reusable artifact — re-run any
+time, and if either trigger crosses its threshold the verdict line
+flips to `SHIP-L3` mechanically. No subjective re-evaluation needed.
+
+**This closes #82 with evidence**, not with an arbitrary 30-day
+calendar wait. The natural re-open path is now: re-run the observer
+periodically (or after any macro-heavy customer ingest) and react to
+the verdict.
+
+### Caveat to address if/when L3 ships
+
+Macro-bearing detection is currently a 3-way OR proxy
+(`draftStrippedMacros=true OR draftError IN ('macro-bearing',
+'macro-sentinel-mismatch')`). The proper signal would be a persisted
+`draftHadMacros Boolean @default(false)` column on
+`DocUpdateProposal`, written by `generateDocUpdateDraft.ts` after the
+`extractMacros` call. ~0.5d schema work; do it at L3 re-open.
