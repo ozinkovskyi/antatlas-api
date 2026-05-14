@@ -44,6 +44,7 @@ import {
   validateDraftBody,
   MAX_DRAFT_BODY_BYTES,
   FORBIDDEN_TAG_PREFIXES,
+  computeMaxOutputTokens,
   extractMacros,
   reinjectMacros,
   SentinelMismatchError,
@@ -84,8 +85,15 @@ export interface PageBodyFetcher {
 }
 
 /** The LLM bridge abstraction — same shape as `produceSummary`'s deps in
- *  freshnessSummary.ts so the test patterns match. */
-export type CallClaudeFn = (system: string, user: string) => Promise<string>;
+ *  freshnessSummary.ts so the test patterns match. `maxTokens` is optional
+ *  so existing call sites that don't need it (and test mocks) can ignore
+ *  it; the drafter passes a value derived from `consent.maxBodyBytes` so
+ *  Claude never truncates a body that the abstain gate just admitted. */
+export type CallClaudeFn = (
+  system: string,
+  user: string,
+  maxTokens?: number,
+) => Promise<string>;
 
 /** Aggregate dependencies the drafter needs. The job wrapper (B1.b)
  *  constructs the production instance; tests construct mocks. */
@@ -308,7 +316,15 @@ export async function generateDocUpdateDraft(
   let llmRaw: string;
   let estimatedTokens = 0;
   try {
-    llmRaw = await ctx.callClaude(PROPOSAL_DRAFT_SYSTEM_PROMPT, userMessage);
+    // Cap the Claude response at enough tokens to safely return any body
+    // the abstain gate just admitted. The gate enforces input body ≤
+    // `consent.maxBodyBytes`; the drafter is instructed to edit minimum
+    // lines so output ≈ input size. Use 3 chars/token (conservative; the
+    // tokenizer averages closer to 4) plus headroom for the Sources
+    // footer and small expansions. Avoids the `max_tokens=2000` cliff
+    // that was producing mid-attribute XHTML truncations on long pages.
+    const maxOutputTokens = computeMaxOutputTokens(consent.maxBodyBytes);
+    llmRaw = await ctx.callClaude(PROPOSAL_DRAFT_SYSTEM_PROMPT, userMessage, maxOutputTokens);
     // Conservative token estimate: 1 token ≈ 4 chars (English). This is the
     // upper-bound the ledger records; B3 can refine when the Claude client
     // exposes the actual `usage.input_tokens + usage.output_tokens`.

@@ -416,6 +416,7 @@ describe("GET /api/v1/freshness/pages", () => {
           id: "evt-1",
           commitSha: "sha-abc",
           commitHeadline: "feat: x",
+          commitKind: "feat",
           authorLogin: "alice",
           authoredAt: new Date(),
           repo: { name: "widgets", fullName: "acme/widgets" },
@@ -436,6 +437,67 @@ describe("GET /api/v1/freshness/pages", () => {
         select: { filePath: true },
         take: 20,
       });
+      await app.close();
+    });
+
+    // P1.1 — server-parsed commit kind is selected from RepoChangeEvent
+    // and shipped on each topEvidence.events[] row. The frontend uses this
+    // in preference to its own regex re-parse — see
+    // antatlas-app/src/lib/freshness.ts:parseCommitType.
+    it("topEvidence: events carry the server-parsed commitKind (P1.1)", async () => {
+      mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
+      mockPrisma.freshnessScore.count.mockResolvedValue(1);
+      mockPrisma.docFreshnessState.findMany.mockResolvedValue([
+        { docSourceId: "ds-1", state: "stale", reason: "x", evidenceEventIds: ["evt-1"], evidenceSignalIds: [] },
+      ]);
+      mockPrisma.repoChangeEvent.findMany.mockResolvedValue([
+        {
+          id: "evt-1",
+          commitSha: "sha-abc",
+          commitHeadline: "fix:no-space-after-colon",
+          // Server parser tolerates the missing space; client's regex
+          // would otherwise classify this as "other". Shipping commitKind
+          // is the fix.
+          commitKind: "fix",
+          authorLogin: "alice",
+          authoredAt: new Date(),
+          repo: { name: "widgets", fullName: "acme/widgets" },
+          fileSignals: [],
+        },
+      ]);
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({ method: "GET", url: "/api/v1/freshness/pages" });
+      const body = JSON.parse(res.body);
+      const ev = body.items[0].topEvidence.events[0];
+      expect(ev.commitKind).toBe("fix");
+      // Trust verify: the Prisma SELECT now requests `commitKind`.
+      const selectArgs = mockPrisma.repoChangeEvent.findMany.mock.calls[0]![0];
+      expect(selectArgs.select.commitKind).toBe(true);
+      await app.close();
+    });
+
+    it("topEvidence: commitKind is null on the wire when the server couldn't parse it", async () => {
+      mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
+      mockPrisma.freshnessScore.count.mockResolvedValue(1);
+      mockPrisma.docFreshnessState.findMany.mockResolvedValue([
+        { docSourceId: "ds-1", state: "stale", reason: "x", evidenceEventIds: ["evt-1"], evidenceSignalIds: [] },
+      ]);
+      mockPrisma.repoChangeEvent.findMany.mockResolvedValue([
+        {
+          id: "evt-1",
+          commitSha: "sha-abc",
+          commitHeadline: "Merge pull request #99",
+          commitKind: null,  // non-conventional → server stored null
+          authorLogin: "alice",
+          authoredAt: new Date(),
+          repo: { name: "widgets", fullName: "acme/widgets" },
+          fileSignals: [],
+        },
+      ]);
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({ method: "GET", url: "/api/v1/freshness/pages" });
+      const body = JSON.parse(res.body);
+      expect(body.items[0].topEvidence.events[0].commitKind).toBeNull();
       await app.close();
     });
 

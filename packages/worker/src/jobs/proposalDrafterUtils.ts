@@ -50,6 +50,43 @@ export const MAX_DRAFT_BODY_BYTES = 100_000;
  */
 export const FORBIDDEN_TAG_PREFIXES = ["ac:", "ri:"] as const;
 
+/**
+ * Bytes-per-token estimate for sizing Claude's `max_tokens` cap.
+ *
+ * Claude's tokenizer averages closer to 4 chars/token for English/XHTML,
+ * but XHTML can be slightly denser (short tags like `<p>` are individual
+ * tokens). We deliberately under-estimate (3 chars/token) so the cap is
+ * always comfortably larger than the body could possibly need.
+ */
+export const OUTPUT_BYTES_PER_TOKEN_ESTIMATE = 3;
+
+/**
+ * Headroom added to `Math.ceil(bytes / OUTPUT_BYTES_PER_TOKEN_ESTIMATE)`
+ * to cover the trailing `Sources: events=[...], signals=[...]` line and
+ * any small expansion the model might do when restructuring a paragraph.
+ *
+ * 1024 tokens ≈ 750 English words ≈ enough Sources footer for hundreds
+ * of evidence ids. Generous and round.
+ */
+export const OUTPUT_TOKEN_HEADROOM = 1024;
+
+/**
+ * Compute the `max_tokens` value to pass to Claude for a drafter run.
+ *
+ * The abstain gate enforces input body ≤ `maxBodyBytes`. The drafter
+ * prompt instructs Claude to edit minimum lines, so output size ≈ input
+ * size. We size `max_tokens` so Claude can ALWAYS emit a full body that
+ * the abstain gate just admitted — closing the cliff where Claude would
+ * truncate mid-attribute and the validator would reject.
+ *
+ * For `MAX_DRAFT_BODY_BYTES = 100,000` → ~34,357 tokens, well below
+ * Claude Sonnet 4's 64K output cap. For per-org overrides, the formula
+ * scales automatically.
+ */
+export function computeMaxOutputTokens(maxBodyBytes: number): number {
+  return Math.ceil(maxBodyBytes / OUTPUT_BYTES_PER_TOKEN_ESTIMATE) + OUTPUT_TOKEN_HEADROOM;
+}
+
 // ────────────────────────────────────────────────────────────────────
 // Validation
 // ────────────────────────────────────────────────────────────────────

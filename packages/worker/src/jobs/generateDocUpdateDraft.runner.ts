@@ -4,7 +4,11 @@
 // (`generateDocUpdateDraft`). Constructs a real DrafterContext with:
 //   • prisma — singleton client (Prisma's default pattern)
 //   • fetcher — wraps confluence.client.getPageContent via withEphemeralFetch
-//   • callClaude — the real Anthropic bridge
+//   • callClaude — the real Anthropic bridge. We inject `callClaudeExtended`
+//     (configurable max_tokens) rather than `callClaude` (hardcoded 2000)
+//     because long drafted bodies need a cap matching `consent.maxBodyBytes`
+//     to avoid mid-attribute truncation. The orchestrator passes the
+//     computed token cap; the production fn forwards it to Anthropic.
 //   • ledger — InMemoryTokenLedger for now; B3 swaps to a backed impl
 //   • logger — Pino, scoped to drafter.run events
 //
@@ -20,7 +24,7 @@ import pino from "pino";
 import { JOBS, type GenerateDocUpdateDraftPayload } from "@antatlas/shared";
 import { config } from "../config.js";
 import {
-  callClaude as callClaudeReal,
+  callClaudeExtended as callClaudeExtendedReal,
 } from "../integrations/claude.client.js";
 import {
   getValidToken,
@@ -81,7 +85,7 @@ export async function processProposalDraft(
   const ctx = makeDrafterContext({
     prisma,
     fetcher: productionFetcher,
-    callClaude: callClaudeReal,
+    callClaude: callClaudeExtendedReal,
     ledger,
     now: () => new Date(),
     logger,

@@ -1,9 +1,28 @@
 # Drafter — `max_tokens=2000` truncates Claude on real pages
 
-**Status:** Backlog — root cause confirmed; one-config fix.
+**Status:** **RESOLVED 2026-05-14.** Drafter now sizes `max_tokens` from `consent.maxBodyBytes` via `computeMaxOutputTokens()`. For default 100KB cap → 34,358 tokens (was 2,000).
 **Discovered:** 2026-05-13, during T1/T2 verification retry.
-**Effort estimate:** <1 day (one binding change + regression test).
+**Effort estimate:** <1 day (delivered same-day).
 **Depends on:** nothing.
+
+## Resolution
+
+Landed:
+- `proposalDrafterUtils.ts` — new pure helper `computeMaxOutputTokens(maxBodyBytes)` returning `Math.ceil(maxBodyBytes / 3) + 1024`. Constants `OUTPUT_BYTES_PER_TOKEN_ESTIMATE=3` and `OUTPUT_TOKEN_HEADROOM=1024` exported for reasoning.
+- `generateDocUpdateDraft.ts` — `CallClaudeFn` widened to `(system, user, maxTokens?) => Promise<string>`. Drafter call site passes `computeMaxOutputTokens(consent.maxBodyBytes)`.
+- `generateDocUpdateDraft.runner.ts` — production binding swapped from `callClaude` to `callClaudeExtended` so the cap actually reaches Anthropic.
+
+Tests:
+- `proposalDrafterUtils.test.ts` — 5 tests on `computeMaxOutputTokens` (cap correctness, linearity, no-truncation invariant, regression guard against the 2000 cliff, exported-constants pin).
+- `generateDocUpdateDraft.test.ts` — 3 drafter-level tests confirming `max_tokens` is passed and scales with `consent.drafterMaxBodyBytes`.
+
+Audit count unchanged at 4 (call site pattern `ctx.callClaude(...)` still matches the regex).
+
+The next time proposal `e2841229-f009-48e0-a0bd-8df2796b4c37` is enqueued, the drafter will have headroom for the entire cc_api page. Flip `drafterDebugLogRawOnFailure` back to `false` once a fresh retry succeeds (still ON for `org 32a1d3f1-…`).
+
+---
+
+## Original report (kept for context)
 
 ---
 

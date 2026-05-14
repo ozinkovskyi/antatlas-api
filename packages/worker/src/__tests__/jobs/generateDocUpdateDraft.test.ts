@@ -119,7 +119,7 @@ function baseState(over: Partial<MockPrismaState> = {}): MockPrismaState {
 }
 
 function buildCtx(state: MockPrismaState, opts: {
-  callClaude?: (system: string, user: string) => Promise<string>;
+  callClaude?: (system: string, user: string, maxTokens?: number) => Promise<string>;
   fetchPageBody?: PageBodyFetcher["fetchPageBody"];
   now?: () => Date;
   ledger?: InMemoryTokenLedger;
@@ -185,6 +185,70 @@ describe("generateDocUpdateDraft — happy path", () => {
       ctx.now(),
     );
     expect(used).toBeGreaterThan(0);
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────
+// max_tokens cap — the Claude response size is sized to `consent.maxBodyBytes`
+// (replaces the pre-fix hardcoded max_tokens=2000 cliff that was truncating
+// mid-attribute on long pages and producing `invalid-output` abstains).
+// ────────────────────────────────────────────────────────────────────
+
+describe("generateDocUpdateDraft — Claude max_tokens cap", () => {
+  it("passes a max_tokens derived from consent.maxBodyBytes to ctx.callClaude", async () => {
+    const state = baseState();
+    const callClaude = vi.fn(async () =>
+      "<p>updated body</p>\n\nSources: events=[evt-1], signals=[sig-1]",
+    );
+    const { ctx } = buildCtx(state, { callClaude });
+
+    await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+
+    expect(callClaude).toHaveBeenCalledOnce();
+    const [, , maxTokens] = callClaude.mock.calls[0]!;
+    // Default consent.maxBodyBytes = MAX_DRAFT_BODY_BYTES (100KB).
+    // Formula: ceil(100_000 / 3) + 1024 = 34_358.
+    expect(maxTokens).toBe(34_358);
+  });
+
+  it("scales the cap with the per-org drafterMaxBodyBytes override", async () => {
+    const overrideBytes = 25_000;
+    const state = baseState({
+      settings: {
+        noLLMMode: false,
+        docBodyToLLM: true,
+        drafterTokenBudgetPerHour: 10_000,
+        // K3 per-org override — drafter must use this, not the default cap.
+        drafterMaxBodyBytes: overrideBytes,
+      },
+    });
+    const callClaude = vi.fn(async () =>
+      "<p>updated body</p>\n\nSources: events=[evt-1], signals=[sig-1]",
+    );
+    const { ctx } = buildCtx(state, { callClaude });
+
+    await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+
+    expect(callClaude).toHaveBeenCalledOnce();
+    const [, , maxTokens] = callClaude.mock.calls[0]!;
+    // ceil(25_000 / 3) + 1024 = 8_334 + 1024 = 9_358.
+    expect(maxTokens).toBe(9_358);
+  });
+
+  it("always passes a cap above the pre-fix 2000 cliff (regression guard)", async () => {
+    const state = baseState();
+    const callClaude = vi.fn(async () =>
+      "<p>updated body</p>\n\nSources: events=[evt-1], signals=[sig-1]",
+    );
+    const { ctx } = buildCtx(state, { callClaude });
+
+    await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+
+    const [, , maxTokens] = callClaude.mock.calls[0]!;
+    // The bug: hardcoded 2000 truncated 6KB outputs mid-attribute. The
+    // fix must always produce a cap materially larger so this regression
+    // cannot recur silently.
+    expect(maxTokens).toBeGreaterThan(2_000);
   });
 });
 

@@ -271,6 +271,12 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
                   id: true,
                   commitSha: true,
                   commitHeadline: true,
+                  // P1.1 (Impact-2 follow-up) — commitKind is already parsed
+                  // at webhook-ingest time (P2.8) and persisted on this row.
+                  // Surfacing it here means the client no longer needs to
+                  // re-parse the commit headline with its own regex — see
+                  // antatlas-api/docs/backlog/impact-commit-type-flow-audit.md.
+                  commitKind: true,
                   authorLogin: true,
                   authoredAt: true,
                   repo: { select: { name: true, fullName: true } },
@@ -287,6 +293,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
               })
             : Promise.resolve([] as Array<{
                 id: string; commitSha: string; commitHeadline: string | null;
+                commitKind: string | null;
                 authorLogin: string | null; authoredAt: Date;
                 repo: { name: string; fullName: string };
                 fileSignals: { filePath: string }[];
@@ -358,6 +365,11 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
                   id: e.id,
                   commitSha: e.commitSha,
                   commitHeadline: e.commitHeadline,
+                  // P1.1 — server-parsed commit kind (`feat`/`fix`/...).
+                  // The client uses this in preference to its own regex
+                  // re-parse, eliminating the cross-layer regex divergence
+                  // documented in docs/system-designs/impact-commit-type-flow.md.
+                  commitKind: e.commitKind,
                   authorLogin: e.authorLogin,
                   authoredAt: e.authoredAt.toISOString(),
                   repoName: e.repo.name,

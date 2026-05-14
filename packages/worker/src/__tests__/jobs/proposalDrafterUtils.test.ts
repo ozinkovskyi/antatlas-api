@@ -15,6 +15,9 @@ import {
   MACRO_SENTINEL_SUFFIX,
   sliceAroundError,
   SLICE_AROUND_ERROR_RADIUS,
+  computeMaxOutputTokens,
+  OUTPUT_BYTES_PER_TOKEN_ESTIMATE,
+  OUTPUT_TOKEN_HEADROOM,
 } from "../../jobs/proposalDrafterUtils.js";
 import { PROPOSAL_DRAFT_SYSTEM_PROMPT } from "../../integrations/claude.client.js";
 
@@ -585,5 +588,52 @@ describe("sliceAroundError (T1)", () => {
     expect(typeof slice).toBe("string");
     expect(slice.length).toBeLessThanOrEqual(SLICE_AROUND_ERROR_RADIUS * 2);
     expect(slice.length).toBeGreaterThan(0);
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────
+// computeMaxOutputTokens — replaces the hardcoded max_tokens=2000 cliff
+// ────────────────────────────────────────────────────────────────────
+
+describe("computeMaxOutputTokens", () => {
+  it("covers a 100KB body (the current MAX_DRAFT_BODY_BYTES cap) with headroom", () => {
+    // 100_000 / 3 = 33_334 (ceil)  → + 1024 headroom = 34_358
+    // Well inside Claude Sonnet 4's 64K output ceiling.
+    expect(computeMaxOutputTokens(MAX_DRAFT_BODY_BYTES)).toBe(34_358);
+  });
+
+  it("scales linearly with the byte cap (per-org override path)", () => {
+    // 50KB → 50_000/3 = 16_667 (ceil) + 1024 = 17_691
+    expect(computeMaxOutputTokens(50_000)).toBe(17_691);
+    // 200KB hypothetical raise → 200_000/3 = 66_667 (ceil) + 1024 = 67_691
+    // (note: 67_691 > 64K Sonnet ceiling; if the cap rises we revisit the
+    // model or pass the beta extended-output header — this test pins the
+    // formula, not the model's runtime ceiling)
+    expect(computeMaxOutputTokens(200_000)).toBe(67_691);
+  });
+
+  it("always exceeds the no-truncation threshold (bytes/3) so output of size N bytes fits", () => {
+    for (const bytes of [10_000, 25_000, 50_000, 75_000, 100_000]) {
+      const tokens = computeMaxOutputTokens(bytes);
+      // Conservative inverse: tokens × 3 chars ≥ bytes
+      expect(tokens * OUTPUT_BYTES_PER_TOKEN_ESTIMATE).toBeGreaterThanOrEqual(bytes);
+      // …with headroom for the Sources footer + small expansions.
+      expect(tokens - Math.ceil(bytes / OUTPUT_BYTES_PER_TOKEN_ESTIMATE)).toBe(OUTPUT_TOKEN_HEADROOM);
+    }
+  });
+
+  it("is materially larger than the pre-fix hardcoded 2000 cliff for the body sizes where the bug actually bit", () => {
+    // The bug: callClaude hardcoded max_tokens=2000. A 6KB+ body output
+    // truncated mid-attribute at ~2000 tokens (≈6000 chars). The fix must
+    // produce a cap materially larger for every body size at or above the
+    // truncation cliff so this regression cannot recur silently.
+    expect(computeMaxOutputTokens(6_000)).toBeGreaterThan(2_000);
+    expect(computeMaxOutputTokens(10_000)).toBeGreaterThan(2_000);
+    expect(computeMaxOutputTokens(MAX_DRAFT_BODY_BYTES)).toBeGreaterThan(2_000 * 10);
+  });
+
+  it("exports the formula constants so callers can reason about adjustments", () => {
+    expect(OUTPUT_BYTES_PER_TOKEN_ESTIMATE).toBe(3);
+    expect(OUTPUT_TOKEN_HEADROOM).toBe(1024);
   });
 });
