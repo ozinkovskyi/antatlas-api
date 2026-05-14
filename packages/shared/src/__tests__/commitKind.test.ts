@@ -148,6 +148,39 @@ describe("parseCommitKind", () => {
       expect(parseCommitKind("xx", ["docs/intro.Markdown"])).toBe("docs");
       expect(parseCommitKind("xx", ["src/foo.SPEC.TS"])).toBe("test");
     });
+
+    // 2026-05-14 — extended after live telemetry surfaced 2 events
+    // whose only file was `.github/CODEOWNERS` and parseCommitKind
+    // returned null. Real-repo discovery: governance config files like
+    // CODEOWNERS, .gitignore, .editorconfig, .prettierrc, .eslintrc
+    // touch low-impact intent — team conventions tag them as `chore`.
+    it("classifies `.github/CODEOWNERS` (and top-level `CODEOWNERS`) as chore", () => {
+      expect(parseCommitKind("update codeowners", [".github/CODEOWNERS"])).toBe("chore");
+      expect(parseCommitKind("xx", ["CODEOWNERS"])).toBe("chore");
+    });
+
+    it("classifies common project-governance dotfiles as chore", () => {
+      expect(parseCommitKind("xx", [".gitignore"])).toBe("chore");
+      expect(parseCommitKind("xx", [".gitattributes"])).toBe("chore");
+      expect(parseCommitKind("xx", [".editorconfig"])).toBe("chore");
+      expect(parseCommitKind("xx", [".npmrc"])).toBe("chore");
+      expect(parseCommitKind("xx", [".nvmrc"])).toBe("chore");
+    });
+
+    it("classifies Prettier + ESLint config files as chore", () => {
+      expect(parseCommitKind("xx", [".prettierrc"])).toBe("chore");
+      expect(parseCommitKind("xx", [".prettierrc.json"])).toBe("chore");
+      expect(parseCommitKind("xx", [".prettierrc.yml"])).toBe("chore");
+      expect(parseCommitKind("xx", [".prettierignore"])).toBe("chore");
+      expect(parseCommitKind("xx", [".eslintrc.json"])).toBe("chore");
+      expect(parseCommitKind("xx", [".eslintignore"])).toBe("chore");
+    });
+
+    it("mixed governance + src still returns null (no false-positive)", () => {
+      // `.gitignore` change paired with a real src file is ambiguous —
+      // do NOT confidently classify either way.
+      expect(parseCommitKind("xx", [".gitignore", "src/handler.ts"])).toBeNull();
+    });
   });
 });
 

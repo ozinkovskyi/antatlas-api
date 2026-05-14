@@ -43,17 +43,25 @@ function isTestPath(p: string): boolean {
   if (/(^|\/)test_[^/]+\.py$/i.test(p)) return true; // Python: test_foo.py
   return false;
 }
-/** chore: dependency manifests + lockfiles + container build glue. */
+/** chore: dependency manifests + lockfiles + container build glue +
+ *  project governance config (CODEOWNERS, .gitignore, .editorconfig,
+ *  etc.). 2026-05-14 — extended after live telemetry surfaced 2 events
+ *  whose only file was `.github/CODEOWNERS` and the original heuristic
+ *  returned null. CODEOWNERS isn't CI (no workflow runs) and isn't deps
+ *  (not a manifest); team convention is `chore: update codeowners`. */
 function isChorePath(p: string): boolean {
+  // Whole-path matches (some governance files live in subdirs).
+  if (p === ".github/CODEOWNERS") return true;
+  if (p === "CODEOWNERS") return true; // alternative top-level location
+
+  // Basename matches.
   const base = p.split("/").pop() ?? "";
   return (
+    // Dep manifests + lockfiles.
     base === "package.json" ||
     base === "pnpm-lock.yaml" ||
     base === "yarn.lock" ||
     base === "package-lock.json" ||
-    base === "Dockerfile" ||
-    base === ".dockerignore" ||
-    /^Dockerfile\..+$/.test(base) ||
     base === "Cargo.toml" ||
     base === "Cargo.lock" ||
     base === "go.mod" ||
@@ -62,7 +70,28 @@ function isChorePath(p: string): boolean {
     base === "Pipfile" ||
     base === "Pipfile.lock" ||
     base === "Gemfile" ||
-    base === "Gemfile.lock"
+    base === "Gemfile.lock" ||
+    // Container / build glue.
+    base === "Dockerfile" ||
+    base === ".dockerignore" ||
+    /^Dockerfile\..+$/.test(base) ||
+    // Project governance / repo-wide config.
+    base === ".gitignore" ||
+    base === ".gitattributes" ||
+    base === ".editorconfig" ||
+    base === ".npmrc" ||
+    base === ".nvmrc" ||
+    base === ".node-version" ||
+    base === ".prettierrc" ||
+    base === ".prettierrc.json" ||
+    base === ".prettierrc.yml" ||
+    base === ".prettierrc.yaml" ||
+    base === ".prettierignore" ||
+    base === ".eslintrc" ||
+    base === ".eslintrc.json" ||
+    base === ".eslintrc.yml" ||
+    base === ".eslintrc.yaml" ||
+    base === ".eslintignore"
   );
 }
 /** ci: GitHub Actions / CircleCI / GitLab CI / generic .ci dirs. */
