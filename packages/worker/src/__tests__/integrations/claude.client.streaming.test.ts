@@ -252,6 +252,24 @@ describe("streamClaude (P2 SSE primitive)", () => {
     // second call here — the contract is the early-break itself works.)
   });
 
+  it("returns accumulated text when stream closes without a final message_delta event", async () => {
+    // Defensive edge: Anthropic could in theory close the connection
+    // mid-stream (network blip, server restart). The reader's done=true
+    // signal arrives before message_delta. Whatever text we already
+    // accumulated should still resolve — never throw, never return
+    // undefined. This is the "graceful degradation" floor.
+    mockFetchOk([
+      sseFrame({ type: "message_start", message: { usage: { input_tokens: 10 } } }),
+      sseFrame({ type: "content_block_delta", delta: { type: "text_delta", text: "partial " } }),
+      sseFrame({ type: "content_block_delta", delta: { type: "text_delta", text: "before close" } }),
+      // NO message_delta — connection effectively dropped here.
+    ].join(""));
+
+    const { callClaudeExtended } = await import("../../integrations/claude.client.js");
+    const result = await callClaudeExtended("sys", "user", 100);
+    expect(result).toBe("partial before close");
+  });
+
   it("legacy callClaude (short-output, non-streaming) is unchanged by the streaming refactor", async () => {
     // Backward-compat smoke: `callClaude` is used by linkDocsToCode +
     // freshnessSummary for small JSON-shaped outputs. It still POSTs a

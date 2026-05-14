@@ -138,6 +138,16 @@ describe("parseCommitKind", () => {
         ".github/workflows/build.yml",
       ])).toBe("ci");
     });
+
+    it("matches file extensions case-insensitively (README.MD, Module.SPEC.TS, etc.)", () => {
+      // Many real repos have inconsistent casing — README.md, README.MD,
+      // README.Md all coexist in the wild. The /i flag on the regexes
+      // handles this; pin the contract so a future refactor that drops
+      // /i doesn't silently regress half the docs commits.
+      expect(parseCommitKind("xx", ["README.MD"])).toBe("docs");
+      expect(parseCommitKind("xx", ["docs/intro.Markdown"])).toBe("docs");
+      expect(parseCommitKind("xx", ["src/foo.SPEC.TS"])).toBe("test");
+    });
   });
 });
 
