@@ -183,6 +183,96 @@ describe("streamClaude (P2 SSE primitive)", () => {
     }).rejects.toThrow(/429/);
   });
 
+  it("returns empty string when Anthropic emits no text_delta events", async () => {
+    // Edge: Claude can decide to emit nothing (low-confidence abstain
+    // path on the drafter prompt explicitly allows this). The
+    // accumulator must resolve to "" without crashing on the empty
+    // result.
+    mockFetchOk([
+      sseFrame({ type: "message_start", message: { usage: { input_tokens: 10 } } }),
+      sseFrame({ type: "content_block_start", index: 0 }),
+      sseFrame({ type: "content_block_stop", index: 0 }),
+      sseFrame({ type: "message_delta", usage: { output_tokens: 0 } }),
+    ].join(""));
+
+    const { callClaudeExtended } = await import("../../integrations/claude.client.js");
+    const result = await callClaudeExtended("sys", "user", 100);
+    expect(result).toBe("");
+  });
+
+  it("handles the last frame missing a trailing blank line (stream-end edge)", async () => {
+    // The SSE spec says frames are terminated by \n\n, but some HTTP
+    // libraries close the connection right after the last data line.
+    // The parser should still emit the final delta even without the
+    // closing blank line — or, defensively, lose the final partial
+    // frame without crashing. We assert the "no crash" floor.
+    mockFetchOk([
+      sseFrame({ type: "message_start", message: { usage: {} } }),
+      sseFrame({ type: "content_block_delta", delta: { type: "text_delta", text: "complete frame" } }),
+      // Final frame has only single \n, not the required \n\n.
+      `data: ${JSON.stringify({ type: "message_delta", usage: { output_tokens: 1 } })}\n`,
+    ].join(""));
+
+    const { streamClaude } = await import("../../integrations/claude.client.js");
+    const deltas: string[] = [];
+    // Must not throw.
+    for await (const c of streamClaude("sys", "user", 100)) {
+      if (c.delta) deltas.push(c.delta);
+    }
+    // The properly-terminated frame is parsed; the truncated one is
+    // dropped silently. That's the defensive contract.
+    expect(deltas).toEqual(["complete frame"]);
+  });
+
+  it("releases the reader even when the consumer breaks out early", async () => {
+    // The drafter could `for await` and `break` on the first chunk
+    // (e.g. on cancel). Without `finally { reader.releaseLock() }` the
+    // underlying ReadableStream stays locked and a subsequent caller
+    // would throw "Invalid state: ReadableStreamDefaultReader has been
+    // released". This test depends on Node's stream impl; the smoke
+    // shape is "doesn't throw on early break."
+    mockFetchOk([
+      sseFrame({ type: "message_start", message: { usage: {} } }),
+      sseFrame({ type: "content_block_delta", delta: { type: "text_delta", text: "first" } }),
+      sseFrame({ type: "content_block_delta", delta: { type: "text_delta", text: "second" } }),
+      sseFrame({ type: "message_delta", usage: { output_tokens: 2 } }),
+    ].join(""));
+
+    const { streamClaude } = await import("../../integrations/claude.client.js");
+    let firstSeen = "";
+    for await (const c of streamClaude("sys", "user", 100)) {
+      if (c.delta) {
+        firstSeen = c.delta;
+        break; // simulate cancel
+      }
+    }
+    expect(firstSeen).toBe("first");
+    // No exception on the break. (If finally{} weren't there, the next
+    // streamClaude call could fail on lock state. We don't probe a
+    // second call here — the contract is the early-break itself works.)
+  });
+
+  it("legacy callClaude (short-output, non-streaming) is unchanged by the streaming refactor", async () => {
+    // Backward-compat smoke: `callClaude` is used by linkDocsToCode +
+    // freshnessSummary for small JSON-shaped outputs. It still POSTs a
+    // non-streaming request and reads `.json()`. The streaming refactor
+    // must NOT touch it.
+    globalThis.fetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({ content: [{ type: "text", text: "small response" }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    ) as unknown as typeof fetch;
+
+    const { callClaude } = await import("../../integrations/claude.client.js");
+    const result = await callClaude("sys", "user");
+    expect(result).toBe("small response");
+    // Confirm the request was NOT a stream request.
+    const init = ((globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0]![1] ?? {}) as RequestInit;
+    const body = JSON.parse(init.body as string);
+    expect(body.stream).toBeUndefined();
+  });
+
   it("sends stream:true and accept:event-stream headers to Anthropic", async () => {
     const fetchMock = mockFetchOk([
       sseFrame({ type: "message_start", message: { usage: {} } }),

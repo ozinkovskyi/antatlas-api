@@ -909,6 +909,13 @@ describe("POST /api/v1/freshness/refresh/cancel", () => {
     setupAuth();
   });
 
+  it("returns 401 without auth (symmetric with the /refresh endpoint guard)", async () => {
+    const app = await buildTestServer({ getUserId: () => null });
+    const res = await app.inject({ method: "POST", url: "/api/v1/freshness/refresh/cancel" });
+    expect(res.statusCode).toBe(401);
+    await app.close();
+  });
+
   it("returns 400 when no Confluence connection is configured", async () => {
     mockPrisma.confluenceConnection.findUnique.mockResolvedValue(null);
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });

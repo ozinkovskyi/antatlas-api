@@ -1864,6 +1864,32 @@ describe("ingestConfluence — parallel listPages (P2 2026-05-14)", () => {
     expect(maxInFlight).toBeLessThanOrEqual(5);
     expect(listPages).toHaveBeenCalledTimes(12);
   });
+
+  it("handles zero spaces (newly-connected org) cleanly: no listPages calls, syncStage=done", async () => {
+    // A freshly-connected Confluence org may have zero spaces (or zero
+    // accessible spaces under the OAuth grant). The parallel-chunked
+    // loop must iterate 0 chunks. Combined with the incremental-linking
+    // short-circuit (changedPageIds.length === 0), the ingest writes
+    // syncStage="done" directly without enqueueing link.
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(listPages).not.toHaveBeenCalled();
+    // syncStage=done write happened (final short-circuit branch).
+    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
+    const doneCall = updateCalls.find((c) => c[0]?.data?.syncStage === "done");
+    expect(doneCall).toBeDefined();
+    // No link job enqueued.
+    const bullmq = await import("bullmq");
+    const results = (bullmq.Queue as ReturnType<typeof vi.fn>).mock.results;
+    for (const r of results) {
+      const addSpy = r.value.add as ReturnType<typeof vi.fn>;
+      for (const call of addSpy.mock.calls) {
+        expect(call[0]).not.toBe("link-docs-to-code");
+      }
+    }
+  });
 });
 
 // P1 incremental linking (2026-05-14) — ingest must scope the downstream

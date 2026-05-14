@@ -197,6 +197,32 @@ describe("GET /api/v1/confluence/status", () => {
     await app.close();
   });
 
+  // P1 progress + cancel (2026-05-14): the status endpoint MUST surface
+  // these three columns or the UI stepper goes blank during refresh. The
+  // earlier "surfaces syncDroppedAt + syncDroppedReason" test pinned the
+  // drop pair; this is the parallel pin for the progress + cancel triple.
+  it("surfaces syncPageTotal + syncPageProcessed + syncCancelRequestedAt", async () => {
+    setupOrg();
+    const cancelRequestedAt = new Date("2026-05-14T10:30:00Z");
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({
+      ...MOCK_CONNECTION,
+      syncStage: "ingesting",
+      syncPageTotal: 26,
+      syncPageProcessed: 14,
+      syncCancelRequestedAt: cancelRequestedAt,
+    });
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/confluence/status" });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.syncPageTotal).toBe(26);
+    expect(body.syncPageProcessed).toBe(14);
+    expect(body.syncCancelRequestedAt).toBe(cancelRequestedAt.toISOString());
+    await app.close();
+  });
+
   // Sprint item 4 — multi-org: when Clerk reports an active org id, the
   // status endpoint must resolve THAT org, not the first one owned by the
   // Clerk user. Regression suite for the silent wrong-org payload that
