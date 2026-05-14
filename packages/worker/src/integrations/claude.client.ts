@@ -150,44 +150,144 @@ is a critical failure. If you made no changes, output the body verbatim
 followed by:
   Sources: events=[], signals=[]`;
 
-// ---- Extended call for larger outputs ----
+// ---- Streaming primitive ----
 
-export async function callClaudeExtended(
+export interface ClaudeStreamChunk {
+  /** Newly-arrived text fragment from a content_block_delta event.
+   *  Empty for non-delta events that still carry metadata (e.g. final
+   *  message_delta with output_tokens usage). */
+  delta: string;
+  /** Cumulative input tokens seen so far (populated on message_start). */
+  inputTokens?: number;
+  /** Cumulative output tokens (populated on the final message_delta). */
+  outputTokens?: number;
+}
+
+/**
+ * Stream Claude's response as Server-Sent Events. Each yielded chunk is
+ * a `delta` text fragment plus optional usage metadata. The full output
+ * text is the concatenation of all `delta` values.
+ *
+ * Why this exists (P2 2026-05-14): the prior blocking `callClaudeExtended`
+ * held a connection open for the full generation duration (3-8 min on
+ * Tier 1 output-rate-limited orgs). Undici's default 5-min
+ * headersTimeout/bodyTimeout would fire mid-generation, surfacing as
+ * `fetch failed`. Streaming keeps the connection continuously active —
+ * each SSE event resets the body timeout, so a long generation never
+ * looks idle to undici.
+ *
+ * The accumulating wrapper `callClaudeExtended` preserves the existing
+ * `Promise<string>` contract so callers don't change.
+ */
+export async function* streamClaude(
   systemPrompt: string,
   userMessage: string,
   maxTokens = 4096,
-): Promise<string> {
+): AsyncGenerator<ClaudeStreamChunk, void, void> {
   const resp = await fetch(CLAUDE_API_URL, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       "x-api-key": config.ANTHROPIC_API_KEY,
       "anthropic-version": "2023-06-01",
+      accept: "text/event-stream",
     },
     body: JSON.stringify({
       model: MODEL,
       max_tokens: maxTokens,
+      stream: true,
       system: systemPrompt,
       messages: [{ role: "user", content: userMessage }],
     }),
-    // Drafter-grade dispatcher with extended timeouts (see top of file).
-    // `dispatcher` is Node.js's undici extension; @types/node bundles its
-    // own `undici-types` copy that conflicts with our installed `undici`
-    // package, so we cast around the type-system disagreement. Runtime
-    // accepts the Agent — fetch IS undici under the hood.
     // @ts-expect-error — bundled undici-types vs installed undici disagree
     dispatcher: extendedDispatcher,
   });
 
-  if (!resp.ok) {
-    const body = await resp.text();
-    throw new Error(`Claude API error: ${resp.status} ${body}`);
+  if (!resp.ok || !resp.body) {
+    const errBody = resp.body ? await resp.text() : "no body";
+    throw new Error(`Claude API error: ${resp.status} ${errBody}`);
   }
 
-  const data = (await resp.json()) as {
-    content: Array<{ type: string; text: string }>;
-  };
-  return data.content[0]?.text ?? "";
+  let inputTokens = 0;
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      // SSE frames are separated by blank lines (\n\n). Inside a frame,
+      // each line is `field: value`. We only care about `data: <json>`.
+      let frameEnd = buffer.indexOf("\n\n");
+      while (frameEnd !== -1) {
+        const frame = buffer.slice(0, frameEnd);
+        buffer = buffer.slice(frameEnd + 2);
+        frameEnd = buffer.indexOf("\n\n");
+
+        for (const line of frame.split("\n")) {
+          if (!line.startsWith("data:")) continue;
+          const dataStr = line.slice(5).trim();
+          if (!dataStr) continue;
+
+          let event: {
+            type?: string;
+            message?: { usage?: { input_tokens?: number } };
+            delta?: { text?: string; type?: string };
+            usage?: { output_tokens?: number };
+          };
+          try {
+            event = JSON.parse(dataStr);
+          } catch {
+            // Anthropic occasionally sends a stray `event: ping` line
+            // with a non-JSON data payload. Skip silently.
+            continue;
+          }
+
+          if (event.type === "message_start") {
+            inputTokens = event.message?.usage?.input_tokens ?? 0;
+          } else if (event.type === "content_block_delta" && event.delta?.type === "text_delta") {
+            const text = event.delta.text ?? "";
+            if (text) yield { delta: text, inputTokens };
+          } else if (event.type === "message_delta") {
+            yield {
+              delta: "",
+              inputTokens,
+              outputTokens: event.usage?.output_tokens,
+            };
+          }
+          // Ignore content_block_start, content_block_stop, ping, message_stop —
+          // they carry no incremental text or usage we need.
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+// ---- Extended call for larger outputs ----
+
+/**
+ * Same `Promise<string>` contract as before, but now streams under the
+ * hood — eliminates the undici 5-min cliff on long generations. Callers
+ * see no behavioral change other than reliability.
+ *
+ * For mid-flight progress visibility or cancellation, use `streamClaude`
+ * directly (separate follow-up will plumb that into the drafter).
+ */
+export async function callClaudeExtended(
+  systemPrompt: string,
+  userMessage: string,
+  maxTokens = 4096,
+): Promise<string> {
+  let accumulated = "";
+  for await (const chunk of streamClaude(systemPrompt, userMessage, maxTokens)) {
+    accumulated += chunk.delta;
+  }
+  return accumulated;
 }
 
 // ---- Doc Generation Prompts ----
