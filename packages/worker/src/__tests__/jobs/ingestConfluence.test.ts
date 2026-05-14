@@ -2,7 +2,14 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 vi.mock("@prisma/client", () => {
   const mockPrisma = {
-    confluenceConnection: { update: vi.fn() },
+    // P1 cancel (2026-05-14): ingest now polls findUnique to read
+    // syncCancelRequestedAt at chunk boundaries. Defaulted to a benign
+    // "no cancel" shape so legacy tests stay happy-path without
+    // explicitly mocking it.
+    confluenceConnection: {
+      update: vi.fn(),
+      findUnique: vi.fn(async () => ({ syncCancelRequestedAt: null })),
+    },
     confluenceSpace: { upsert: vi.fn(), findMany: vi.fn(), findUnique: vi.fn(), deleteMany: vi.fn() },
     confluencePage: { findMany: vi.fn(), findFirst: vi.fn(), upsert: vi.fn(), update: vi.fn(), deleteMany: vi.fn() },
     docSource: { upsert: vi.fn() },
@@ -300,7 +307,15 @@ describe("ingestConfluence — version-changed short-circuit (bug #1)", () => {
     await expect(process(makeJob({ orgId: "org-1" }))).rejects.toThrow("ingest failed");
     // The catch-block update WAS attempted (so we know the guard ran), and the
     // RecordNotFound did not propagate — the original "ingest failed" did.
-    expect(updateCallCount).toBe(2);
+    // We don't pin the exact count because intermediate progress writes
+    // (syncPageTotal, syncPageProcessed) may have happened before the
+    // catch fired; the guarantee is that there's MORE than one update
+    // (the entry + at least the catch attempt) AND the catch ran.
+    expect(updateCallCount).toBeGreaterThanOrEqual(2);
+    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
+    const lastCallData = updateCalls[updateCalls.length - 1]![0].data;
+    expect(lastCallData.syncStage).toBe("done");
+    expect(lastCallData.syncError).toBe("ingest failed");
   });
 
   it("content-hash short-circuit: same hash after fetch suppresses contentHash + structuralFingerprint columns from upsert", async () => {
@@ -2008,5 +2023,129 @@ describe("ingestConfluence — incremental linking dispatch (P1 2026-05-14)", ()
     const link = getLastLinkEnqueue();
     expect(link).not.toBeNull();
     expect((link!.payload.pageIds as string[]).sort()).toEqual(["db-p-1"]);
+  });
+});
+
+// P1 progress + cancel (2026-05-14): ingest publishes syncPageTotal/
+// syncPageProcessed for the UI stepper, and bails cooperatively when
+// syncCancelRequestedAt is set.
+describe("ingestConfluence — progress + cancel (P1 2026-05-14)", () => {
+  let prisma: ReturnType<typeof makePrisma>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma = makePrisma();
+    (getValidToken as ReturnType<typeof vi.fn>).mockResolvedValue({
+      token: "tok",
+      cloudId: "cloud-1",
+      siteUrl: "https://acme.atlassian.net",
+    });
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "sp-1", key: "ENG", name: "Engineering", type: "global" },
+    ]);
+    (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
+    (prisma.confluenceSpace.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "db-space-1",
+      orgId: "org-1",
+      confluenceSpaceId: "sp-1",
+      key: "ENG",
+      name: "Engineering",
+    });
+    (prisma.confluenceSpace.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.confluencePage.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.confluenceSpace.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.docSource.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "ds-1" });
+    (prisma.confluencePage.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
+    (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "db-p-1",
+      docSourceId: null,
+      contentHash: "h-1",
+    });
+  });
+
+  it("publishes syncPageTotal = sum of pages across successful spaces", async () => {
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "p-1", title: "A", status: "current", version: { number: 1, createdAt: "2026-04-20T00:00:00Z" }, _links: { webui: "/x/p-1" } },
+      { id: "p-2", title: "B", status: "current", version: { number: 1, createdAt: "2026-04-20T00:00:00Z" }, _links: { webui: "/x/p-2" } },
+      { id: "p-3", title: "C", status: "current", version: { number: 1, createdAt: "2026-04-20T00:00:00Z" }, _links: { webui: "/x/p-3" } },
+    ]);
+    (getPageContent as ReturnType<typeof vi.fn>).mockResolvedValue("<p>body</p>");
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
+    const totalCall = updateCalls.find(
+      (c) => c[0]?.data?.syncPageTotal === 3 && c[0]?.data?.syncPageProcessed === 0,
+    );
+    expect(totalCall).toBeDefined();
+  });
+
+  it("bumps syncPageProcessed after each chunk completes", async () => {
+    // 7 pages → 2 chunks (5 + 2). Expect at least 2 processed bumps.
+    const pages = Array.from({ length: 7 }, (_, i) => ({
+      id: `p-${i + 1}`,
+      title: `Page ${i + 1}`,
+      status: "current",
+      version: { number: 1, createdAt: "2026-04-20T00:00:00Z" },
+      _links: { webui: `/x/p-${i + 1}` },
+    }));
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue(pages);
+    (getPageContent as ReturnType<typeof vi.fn>).mockResolvedValue("<p>body</p>");
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
+    const processedValues = updateCalls
+      .map((c) => c[0]?.data?.syncPageProcessed)
+      .filter((v): v is number => typeof v === "number" && v > 0);
+    // At least one intermediate bump above 0.
+    expect(processedValues.length).toBeGreaterThanOrEqual(1);
+    // Final processed value reaches the page count.
+    expect(Math.max(...processedValues)).toBe(7);
+  });
+
+  it("flips syncStage='cancelled' when syncCancelRequestedAt is set mid-flight", async () => {
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "p-1", title: "A", status: "current", version: { number: 1, createdAt: "2026-04-20T00:00:00Z" }, _links: { webui: "/x/p-1" } },
+    ]);
+    // After the listPages phase, isCancelRequested polls the connection.
+    // Make findUnique return a non-null cancelRequestedAt on first call.
+    (prisma.confluenceConnection.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      syncCancelRequestedAt: new Date("2026-05-14T10:30:00Z"),
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
+    const cancelCall = updateCalls.find((c) => c[0]?.data?.syncStage === "cancelled");
+    expect(cancelCall).toBeDefined();
+    expect(cancelCall![0].data.syncFinishedAt).toBeInstanceOf(Date);
+    // The link job MUST NOT be enqueued when cancelled.
+    const bullmq = await import("bullmq");
+    const results = (bullmq.Queue as ReturnType<typeof vi.fn>).mock.results;
+    for (const r of results) {
+      const addSpy = r.value.add as ReturnType<typeof vi.fn>;
+      for (const call of addSpy.mock.calls) {
+        expect(call[0]).not.toBe("link-docs-to-code");
+      }
+    }
+  });
+
+  it("does NOT cancel when syncCancelRequestedAt is null (happy-path control)", async () => {
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "p-1", title: "A", status: "current", version: { number: 1, createdAt: "2026-04-20T00:00:00Z" }, _links: { webui: "/x/p-1" } },
+    ]);
+    (prisma.confluenceConnection.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      syncCancelRequestedAt: null,
+    });
+    (getPageContent as ReturnType<typeof vi.fn>).mockResolvedValue("<p>body</p>");
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
+    const cancelCall = updateCalls.find((c) => c[0]?.data?.syncStage === "cancelled");
+    expect(cancelCall).toBeUndefined();
   });
 });

@@ -744,6 +744,12 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
           // onDropped callback will set them again.
           syncDroppedAt: null,
           syncDroppedReason: null,
+          // P1 progress + cancel (2026-05-14): every refresh starts with
+          // a clean slate so worker-side cancel checks only see cancels
+          // requested DURING this run.
+          syncCancelRequestedAt: null,
+          syncPageTotal: null,
+          syncPageProcessed: null,
         },
       });
 
@@ -761,6 +767,42 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
 
       await confluenceQueue.add(JOBS.INGEST_CONFLUENCE, { orgId: request.org.id });
       return reply.code(202).send({ status: "refresh_started" });
+    });
+
+    // POST /api/v1/freshness/refresh/cancel — cooperative cancellation.
+    // The worker reads syncCancelRequestedAt at safe boundaries (between
+    // chunks / between stages); when set, it flips syncStage="cancelled"
+    // and bails BEFORE starting the next chunk. In-flight Claude calls,
+    // Confluence fetches, and DB writes COMPLETE — there is no kill
+    // signal, just a request to stop after the current step.
+    app.post("/api/v1/freshness/refresh/cancel", async (request, reply) => {
+      const confluence = await prisma.confluenceConnection.findUnique({
+        where: { orgId: request.org.id },
+        select: { id: true, syncStage: true, syncCancelRequestedAt: true },
+      });
+      if (!confluence) {
+        return reply.code(400).send({ error: "No Confluence connection found" });
+      }
+      // Only flip the bit when something is actually in-flight — guards
+      // against a "cancel a not-running refresh" call from a stale UI tab.
+      if (!["ingesting", "linking", "computing"].includes(confluence.syncStage)) {
+        return reply.code(200).send({
+          status: "noop",
+          reason: `syncStage is "${confluence.syncStage}", nothing to cancel`,
+        });
+      }
+      // Idempotent: if cancel was already requested, just acknowledge.
+      if (confluence.syncCancelRequestedAt != null) {
+        return reply.code(200).send({
+          status: "already_requested",
+          requestedAt: confluence.syncCancelRequestedAt,
+        });
+      }
+      await prisma.confluenceConnection.update({
+        where: { orgId: request.org.id },
+        data: { syncCancelRequestedAt: new Date() },
+      });
+      return reply.code(202).send({ status: "cancel_requested" });
     });
 
     // GET /api/v1/freshness/pages/:id

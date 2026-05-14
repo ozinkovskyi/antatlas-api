@@ -314,6 +314,18 @@ model ConfluenceConnection {
   // are cleared whenever a new refresh successfully advances to "done".
   syncDroppedAt     DateTime?
   syncDroppedReason String?
+  // P1 progress (2026-05-14): per-stage counts let the UI show
+  // "Ingesting 14/26 pages" instead of a binary spinner. Both null when
+  // no refresh is in flight; both set during a refresh. They are NOT
+  // reset on "done" — the last successful counts remain for reference
+  // until the next claim starts.
+  syncPageTotal       Int?
+  syncPageProcessed   Int?
+  // Cancellation primitive: the API endpoint sets this when the user
+  // clicks Cancel; job handlers check it at every chunk boundary and
+  // bail early. Once flipped, the chain writes syncStage="cancelled"
+  // on the way out. NULL when no cancel has been requested.
+  syncCancelRequestedAt DateTime?
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 

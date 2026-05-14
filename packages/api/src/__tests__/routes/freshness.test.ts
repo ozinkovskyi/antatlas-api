@@ -882,6 +882,94 @@ describe("POST /api/v1/freshness/refresh", () => {
     expect(body.stage).toBe("linking");
     await app.close();
   });
+
+  // P1 cancel + progress claim (2026-05-14): the refresh claim must clear
+  // progress + cancel columns so every fresh run starts with a clean
+  // slate. Worker cancel checks then only fire on user-initiated cancels.
+  it("clears syncCancelRequestedAt + progress columns + drop visibility on claim", async () => {
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({ id: "cc-1" });
+    mockPrisma.confluenceConnection.updateMany.mockResolvedValue({ count: 1 });
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({ method: "POST", url: "/api/v1/freshness/refresh" });
+
+    const call = mockPrisma.confluenceConnection.updateMany.mock.calls[0]?.[0];
+    expect(call.data.syncCancelRequestedAt).toBeNull();
+    expect(call.data.syncPageTotal).toBeNull();
+    expect(call.data.syncPageProcessed).toBeNull();
+    expect(call.data.syncDroppedAt).toBeNull();
+    expect(call.data.syncDroppedReason).toBeNull();
+    await app.close();
+  });
+});
+
+describe("POST /api/v1/freshness/refresh/cancel", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setupAuth();
+  });
+
+  it("returns 400 when no Confluence connection is configured", async () => {
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue(null);
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "POST", url: "/api/v1/freshness/refresh/cancel" });
+    expect(res.statusCode).toBe(400);
+    await app.close();
+  });
+
+  it("flips syncCancelRequestedAt and returns 202 when a refresh is in flight", async () => {
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({
+      id: "cc-1",
+      syncStage: "ingesting",
+      syncCancelRequestedAt: null,
+    });
+    mockPrisma.confluenceConnection.update.mockResolvedValue({});
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "POST", url: "/api/v1/freshness/refresh/cancel" });
+
+    expect(res.statusCode).toBe(202);
+    expect(JSON.parse(res.body).status).toBe("cancel_requested");
+    const call = mockPrisma.confluenceConnection.update.mock.calls[0]?.[0];
+    expect(call.where.orgId).toBe("org-1");
+    expect(call.data.syncCancelRequestedAt).toBeInstanceOf(Date);
+    await app.close();
+  });
+
+  it("is idempotent — already_requested when a cancel was already set", async () => {
+    const prevRequestedAt = new Date("2026-05-14T10:30:00Z");
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({
+      id: "cc-1",
+      syncStage: "linking",
+      syncCancelRequestedAt: prevRequestedAt,
+    });
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "POST", url: "/api/v1/freshness/refresh/cancel" });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.status).toBe("already_requested");
+    expect(new Date(body.requestedAt).toISOString()).toBe(prevRequestedAt.toISOString());
+    expect(mockPrisma.confluenceConnection.update).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("noop when no refresh is in flight (syncStage='done')", async () => {
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({
+      id: "cc-1",
+      syncStage: "done",
+      syncCancelRequestedAt: null,
+    });
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "POST", url: "/api/v1/freshness/refresh/cancel" });
+
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body).status).toBe("noop");
+    expect(mockPrisma.confluenceConnection.update).not.toHaveBeenCalled();
+    await app.close();
+  });
 });
 
 // ─── /undocumented (the surface a freshly-synced repo lands on if no

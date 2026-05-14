@@ -96,6 +96,45 @@ async function runIngest(job: Job<IngestConfluencePayload>, partialErrors: Parti
   // every page on every refresh. An empty set short-circuits the chain
   // to `syncStage="done"` without enqueueing link/compute at all.
   const changedDbPageIds: string[] = [];
+
+  // P1 progress + cancel (2026-05-14): cancellation is cooperative —
+  // we read `syncCancelRequestedAt` at chunk boundaries inside the
+  // ingest loop. The in-flight chunk completes (no half-state corrupt),
+  // then we bail BEFORE starting the next chunk. The /refresh claim
+  // resets syncCancelRequestedAt to NULL on every fresh run, so any
+  // non-null value here is an unambiguous "user clicked Cancel during
+  // this run" signal — no baseline timestamp comparison needed.
+  async function isCancelRequested(): Promise<boolean> {
+    // Fault-tolerant: a failing findUnique (typical in unit tests without
+    // a fully-mocked prisma) is treated as "no cancel" so the chain
+    // continues. In prod, a hard DB failure here would mean we miss a
+    // cancel — acceptable trade-off versus aborting an in-flight ingest
+    // on a transient query error. try/catch (not .catch()) so a missing
+    // method on a partial mock is also swallowed.
+    try {
+      const row = await prisma.confluenceConnection.findUnique({
+        where: { orgId },
+        select: { syncCancelRequestedAt: true },
+      });
+      return row?.syncCancelRequestedAt != null;
+    } catch {
+      return false;
+    }
+  }
+  async function recordCancelled(): Promise<void> {
+    await prisma.confluenceConnection.update({
+      where: { orgId },
+      data: {
+        syncStage: "cancelled",
+        syncFinishedAt: new Date(),
+        syncError: null,
+        syncErrorSummary: partialErrors.length
+          ? (partialErrors as unknown as Prisma.InputJsonValue)
+          : Prisma.JsonNull,
+      },
+    });
+    logger.info({ orgId }, "Confluence ingestion cancelled by user");
+  }
   const { token, cloudId, siteUrl } = await getValidToken(orgId);
   const spaces = await listSpaces(cloudId, token);
   logger.info({ orgId, spaceCount: spaces.length }, "Fetched Confluence spaces");
@@ -140,6 +179,11 @@ async function runIngest(job: Job<IngestConfluencePayload>, partialErrors: Parti
     );
   }
 
+  if (await isCancelRequested()) {
+    await recordCancelled();
+    return;
+  }
+
   // Phase 2: reconcile deletions + moves before any upserts. Critical for
   // the move case: ConfluencePage.docSourceId is @unique, so the new row in
   // space Y cannot claim the docSourceId until the old row in space X
@@ -147,7 +191,26 @@ async function runIngest(job: Job<IngestConfluencePayload>, partialErrors: Parti
   // page deletions atomically.
   await reconcileDeletions({ orgId, spaces, pagesBySpaceId, listFailedSpaceIds });
 
+  // P1 progress (2026-05-14): publish total page count up front so the UI
+  // can render "Ingesting 0/N" immediately instead of guessing. The total
+  // counts only pages from spaces whose listPages succeeded — failed
+  // spaces don't contribute to either total or processed. The update is
+  // best-effort: a missing row (sync claim deleted mid-flight) silently
+  // no-ops rather than crashing the ingest.
+  const totalPages = Array.from(pagesBySpaceId.values()).reduce((sum, ps) => sum + ps.length, 0);
+  await prisma.confluenceConnection
+    .update({
+      where: { orgId },
+      data: { syncPageTotal: totalPages, syncPageProcessed: 0 },
+    })
+    .catch(() => {});
+  let processedPages = 0;
+
   for (const space of spaces) {
+    if (await isCancelRequested()) {
+      await recordCancelled();
+      return;
+    }
     const dbSpace = await prisma.confluenceSpace.upsert({
       where: { orgId_confluenceSpaceId: { orgId, confluenceSpaceId: space.id } },
       create: { orgId, confluenceSpaceId: space.id, key: space.key, name: space.name, type: space.type },
@@ -299,6 +362,16 @@ async function runIngest(job: Job<IngestConfluencePayload>, partialErrors: Parti
           }
         }),
       );
+      // P1 progress (2026-05-14): bump after each chunk completes. We
+      // accept that the DB-write surge isn't free (~1 row update per
+      // CONCURRENCY=5 pages), but the bound is cheap relative to the
+      // per-page upserts already happening, and it's the smallest
+      // visible step the UI can render.
+      processedPages += chunk.length;
+      await prisma.confluenceConnection.update({
+        where: { orgId },
+        data: { syncPageProcessed: processedPages },
+      }).catch(() => {});
     }
   }
 
@@ -308,6 +381,11 @@ async function runIngest(job: Job<IngestConfluencePayload>, partialErrors: Parti
   // after a delete+re-add cycle, leaving DocCodeMatch.repoId set null).
   // Idempotent — no-op when the chain is already intact.
   await backfillGeneratedDocLinks({ orgId });
+
+  if (await isCancelRequested()) {
+    await recordCancelled();
+    return;
+  }
 
   // P1 incremental linking (2026-05-14): if NOTHING changed in this
   // ingest, short-circuit the chain. The link + compute stages would

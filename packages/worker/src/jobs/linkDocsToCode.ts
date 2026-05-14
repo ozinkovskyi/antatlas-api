@@ -48,6 +48,31 @@ async function runLink(job: Job<LinkDocsToCodePayload>) {
   const { orgId, pageIds, advanceSyncStage } = job.data;
   logger.info({ orgId, targeted: !!pageIds, advanceSyncStage }, "Starting doc-code linking");
 
+  // P1 cancel (2026-05-14): only org-wide / advance-stage chains
+  // participate in cooperative cancellation. Side-channel links (a
+  // webhook edit or single-doc relink) ignore syncCancelRequestedAt
+  // because they're not part of the refresh's user-visible chain.
+  // The check is fault-tolerant (see computeFreshness for rationale).
+  if (!pageIds || advanceSyncStage) {
+    let conn: { syncCancelRequestedAt: Date | null } | null = null;
+    try {
+      conn = await prisma.confluenceConnection.findUnique({
+        where: { orgId },
+        select: { syncCancelRequestedAt: true },
+      });
+    } catch {
+      conn = null;
+    }
+    if (conn?.syncCancelRequestedAt != null) {
+      await prisma.confluenceConnection.update({
+        where: { orgId },
+        data: { syncStage: "cancelled", syncFinishedAt: new Date(), syncError: null },
+      }).catch(() => {});
+      logger.info({ orgId }, "linkDocsToCode cancelled by user — skipping link stage");
+      return;
+    }
+  }
+
   // P2.10 — read org settings up front to gate the LLM fall-through.
   // noLLMMode keeps deterministic linking unchanged; only the LLM
   // assistance for low-coverage pages is suppressed.

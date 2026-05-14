@@ -56,6 +56,31 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
   const { orgId, pageIds, advanceSyncStage } = job.data;
   logger.info({ orgId, targeted: !!pageIds, advanceSyncStage }, "Starting freshness computation");
 
+  // P1 cancel (2026-05-14): mirror linkDocsToCode's gate. Only refresh-
+  // chain computes (no pageIds OR advanceSyncStage=true) participate in
+  // cooperative cancellation. The check is fault-tolerant: a failing
+  // findUnique (typical in unit tests without a fully-mocked prisma)
+  // falls through to the normal compute path rather than throwing.
+  if (!pageIds || advanceSyncStage) {
+    let conn: { syncCancelRequestedAt: Date | null } | null = null;
+    try {
+      conn = await prisma.confluenceConnection.findUnique({
+        where: { orgId },
+        select: { syncCancelRequestedAt: true },
+      });
+    } catch {
+      conn = null;
+    }
+    if (conn?.syncCancelRequestedAt != null) {
+      await prisma.confluenceConnection.update({
+        where: { orgId },
+        data: { syncStage: "cancelled", syncFinishedAt: new Date(), syncError: null },
+      }).catch(() => {});
+      logger.info({ orgId }, "computeFreshness cancelled by user — skipping compute stage");
+      return;
+    }
+  }
+
   // P2.4 / P2.5 / P2.6 — resolve per-org config once per job. Defaults
   // apply when the org hasn't customized anything; explicit overrides
   // win on a per-field basis. Reading at job start (not per-page) is
