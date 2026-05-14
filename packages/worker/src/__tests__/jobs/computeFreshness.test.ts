@@ -29,7 +29,12 @@ vi.mock("@prisma/client", async (importOriginal) => {
     spec: { findUnique: vi.fn().mockResolvedValue(null) },
     // P2.9 — evergreen lookup. Tests that don't care default to false.
     docSource: { findUnique: vi.fn().mockResolvedValue({ evergreen: false }) },
-    confluenceConnection: { update: vi.fn().mockResolvedValue({}) },
+    // P1 cancel: compute polls findUnique to read syncCancelRequestedAt.
+    // Default to "no cancel" so legacy tests stay happy-path.
+    confluenceConnection: {
+      update: vi.fn().mockResolvedValue({}),
+      findUnique: vi.fn().mockResolvedValue({ syncCancelRequestedAt: null }),
+    },
     // P1.4a — event-driven freshness reads
     repoChangeEvent: { findMany: vi.fn().mockResolvedValue([]) },
     specChangeSignal: { findMany: vi.fn().mockResolvedValue([]) },
@@ -882,6 +887,67 @@ describe("B5.1 — targeted compute does not touch ConfluenceConnection.syncStag
         }),
       }),
     );
+  });
+
+  // P1 cancel (2026-05-14): parallel to linkDocsToCode's cancel suite.
+  // Org-wide / advance-stage computes participate in cooperative
+  // cancellation. Side-channel computes (pageIds without
+  // advanceSyncStage) ignore syncCancelRequestedAt.
+  it("org-wide compute cancelled mid-flight: flips syncStage='cancelled' and skips processing", async () => {
+    // Use mockResolvedValueOnce — `clearAllMocks` resets call histories
+    // but NOT mock implementations. mockResolvedValue would leak the
+    // cancelled state into adjacent describe blocks.
+    (prisma.confluenceConnection.findUnique as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      syncCancelRequestedAt: new Date("2026-05-14T10:30:00Z"),
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ syncStage: "cancelled" }),
+      }),
+    );
+    expect(prisma.confluencePage.findMany).not.toHaveBeenCalled();
+  });
+
+  it("advanceSyncStage compute cancelled mid-flight: flips syncStage='cancelled' and skips processing", async () => {
+    (prisma.confluenceConnection.findUnique as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      syncCancelRequestedAt: new Date("2026-05-14T10:30:00Z"),
+    });
+
+    await process(makeJob({ orgId: "org-1", pageIds: ["page-7"], advanceSyncStage: true }));
+
+    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ syncStage: "cancelled" }),
+      }),
+    );
+    expect(prisma.confluencePage.findMany).not.toHaveBeenCalled();
+  });
+
+  it("side-channel compute (pageIds, NO advanceSyncStage) IGNORES syncCancelRequestedAt", async () => {
+    // Critical: do NOT set findUnique.mockResolvedValueOnce here. The
+    // side-channel code path is gated out by `(!pageIds || advanceSyncStage)`
+    // BEFORE findUnique is called — a queued mockResolvedValueOnce would
+    // never be consumed and would leak into the next describe block.
+    // The "ignores cancel" invariant is observable through the side
+    // effects (no syncStage=cancelled write + processing did happen).
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: "page-7", lastUpdatedAt: new Date("2024-06-01"), codeDate: new Date("2024-05-30") }),
+    ]);
+    setMatchStatus(prisma, "auto_linked");
+
+    await process(makeJob({ orgId: "org-1", pageIds: ["page-7"] }));
+
+    // Did NOT write syncStage="cancelled".
+    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
+    const cancelCall = updateCalls.find((c) => c[0]?.data?.syncStage === "cancelled");
+    expect(cancelCall).toBeUndefined();
+    // Did process the page (side channel ran normally).
+    expect(prisma.confluencePage.findMany).toHaveBeenCalled();
+    // Did NOT consult the cancel column (gated out before findUnique).
+    expect(prisma.confluenceConnection.findUnique).not.toHaveBeenCalled();
   });
 });
 

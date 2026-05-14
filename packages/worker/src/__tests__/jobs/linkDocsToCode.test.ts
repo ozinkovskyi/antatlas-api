@@ -11,7 +11,12 @@ vi.mock("@prisma/client", () => {
     repository: { findMany: vi.fn() },
     spec: { findMany: vi.fn() },
     confluencePage: { findMany: vi.fn() },
-    confluenceConnection: { update: vi.fn().mockResolvedValue({}) },
+    // P1 cancel: link polls findUnique to read syncCancelRequestedAt.
+    // Default to "no cancel" so legacy tests stay happy-path.
+    confluenceConnection: {
+      update: vi.fn().mockResolvedValue({}),
+      findUnique: vi.fn().mockResolvedValue({ syncCancelRequestedAt: null }),
+    },
     organizationSettings: { findUnique: vi.fn().mockResolvedValue(null) },
     docCodeRef: txClient.docCodeRef,
     docCodeMatch: txClient.docCodeMatch,
@@ -640,6 +645,69 @@ describe("linkDocsToCode job — syncStage gate (B5.4)", () => {
         data: expect.objectContaining({ syncStage: "done", syncError: "DB blip" }),
       }),
     );
+  });
+
+  // P1 cancel (2026-05-14): when syncCancelRequestedAt is set on the
+  // connection AND this link is part of the refresh chain (no pageIds
+  // OR advanceSyncStage=true), the link bails BEFORE doing any work
+  // and flips syncStage="cancelled". Side-channel links (pageIds but
+  // NOT advanceSyncStage) IGNORE the cancel — they're not the user's
+  // visible refresh.
+  it("org-wide link cancelled mid-flight: flips syncStage='cancelled' and skips processing", async () => {
+    // mockResolvedValueOnce — clearAllMocks resets histories but NOT
+    // implementations, and a leaking cancel mock would poison adjacent
+    // describe blocks.
+    (prisma.confluenceConnection.findUnique as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      syncCancelRequestedAt: new Date("2026-05-14T10:30:00Z"),
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { orgId: "org-1" },
+        data: expect.objectContaining({ syncStage: "cancelled" }),
+      }),
+    );
+    // No page processing happened.
+    expect(prisma.confluencePage.findMany).not.toHaveBeenCalled();
+    // No downstream compute job enqueued.
+    expect(queueAdd).not.toHaveBeenCalledWith("compute-freshness", expect.anything());
+  });
+
+  it("advanceSyncStage link cancelled mid-flight: flips syncStage='cancelled' and skips processing", async () => {
+    (prisma.confluenceConnection.findUnique as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      syncCancelRequestedAt: new Date("2026-05-14T10:30:00Z"),
+    });
+
+    await process(makeJob({ orgId: "org-1", pageIds: ["page-1"], advanceSyncStage: true }));
+
+    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ syncStage: "cancelled" }),
+      }),
+    );
+    expect(prisma.confluencePage.findMany).not.toHaveBeenCalled();
+  });
+
+  it("side-channel link (pageIds, NO advanceSyncStage) IGNORES syncCancelRequestedAt", async () => {
+    // A webhook page-edit relink is NOT user-cancellable from the
+    // refresh button. The side-channel code path is gated out by
+    // `(!pageIds || advanceSyncStage)` BEFORE findUnique is called, so
+    // a queued mockResolvedValueOnce would never be consumed and would
+    // leak into the next describe block.
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      pageRow({ id: "page-1", title: "x", content: "x", docSourceId: "ds-1" }),
+    ]);
+
+    await process(makeJob({ orgId: "org-1", pageIds: ["page-1"] }));
+
+    // Did NOT write syncStage at all (side channel).
+    expect(prisma.confluenceConnection.update).not.toHaveBeenCalled();
+    // DID enqueue compute as a side channel (no advanceSyncStage).
+    expect(queueAdd).toHaveBeenCalledWith("compute-freshness", { orgId: "org-1", pageIds: ["page-1"] });
+    // Did NOT consult the cancel column (gated out before findUnique).
+    expect(prisma.confluenceConnection.findUnique).not.toHaveBeenCalled();
   });
 });
 
