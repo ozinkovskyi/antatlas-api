@@ -172,6 +172,13 @@ export async function backfillRepoChangeEvents(
       // we extract the first line and discard the body, matching the push-route
       // boundary trim. commitKind is parsed from the same headline.
       const rawMessage = commit.commit.message;
+      // P2.2 (2026-05-14) — collect filesChanged BEFORE persisting the
+      // event so the commitKind fallback heuristic can see them. The
+      // `paths` array below already needs the same data — pre-extract
+      // filenames so both consumers (parseCommitKind + downstream
+      // classifyChange enqueue) read the same set.
+      const allFiles = (detail.files ?? []).map((f) => f.filename);
+
       const event = await prisma.repoChangeEvent.create({
         data: {
           orgId: repo.orgId,
@@ -183,7 +190,7 @@ export async function backfillRepoChangeEvents(
           authoredAt,
           source: "backfill",
           prNumber: null,
-          commitKind: parseCommitKind(rawMessage),
+          commitKind: parseCommitKind(rawMessage, allFiles),
           commitHeadline: truncateCommitHeadline(rawMessage),
         },
         select: { id: true },

@@ -432,20 +432,33 @@ export async function githubRoutes(fastify: FastifyInstance) {
       // parent is the `before` sha of the push (null for branch creation).
       // Merge commits have multiple parents; we record only parent[0] (the
       // branch tip), which is what diff-based downstream signals need.
-      const commits: PushCommit[] = pushPayload.commits.map((c, i) => ({
-        sha: c.id,
-        parentSha: i === 0 ? beforeSha : pushPayload.commits[i - 1]!.id,
-        authorLogin: c.author.username ?? null,
-        authoredAt: c.timestamp,
-        // P2.8 — parse commit-kind from the headline.
-        commitKind: parseCommitKind(c.message),
-        // S1.1 — keep the trimmed headline (≤200 chars). Body is dropped
-        // at the route boundary so we never enqueue source-content text.
-        commitHeadline: truncateCommitHeadline(c.message),
-        addedPaths: c.added ?? [],
-        removedPaths: c.removed ?? [],
-        modifiedPaths: c.modified ?? [],
-      }));
+      const commits: PushCommit[] = pushPayload.commits.map((c, i) => {
+        const addedPaths = c.added ?? [];
+        const removedPaths = c.removed ?? [];
+        const modifiedPaths = c.modified ?? [];
+        return {
+          sha: c.id,
+          parentSha: i === 0 ? beforeSha : pushPayload.commits[i - 1]!.id,
+          authorLogin: c.author.username ?? null,
+          authoredAt: c.timestamp,
+          // P2.8 — parse commit-kind from the headline.
+          // P2.2 (2026-05-14) — fall back to filesChanged heuristic when
+          // the headline isn't conventional-commit-shaped. Rescues docs/
+          // test/chore/ci commits whose author never adopted the prefix
+          // convention.
+          commitKind: parseCommitKind(c.message, [
+            ...addedPaths,
+            ...removedPaths,
+            ...modifiedPaths,
+          ]),
+          // S1.1 — keep the trimmed headline (≤200 chars). Body is dropped
+          // at the route boundary so we never enqueue source-content text.
+          commitHeadline: truncateCommitHeadline(c.message),
+          addedPaths,
+          removedPaths,
+          modifiedPaths,
+        };
+      });
 
       const jobPayload: ProcessPushEventPayload = {
         orgId: repo.orgId,

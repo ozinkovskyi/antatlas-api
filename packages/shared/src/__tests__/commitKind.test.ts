@@ -55,6 +55,70 @@ describe("parseCommitKind", () => {
     expect(parseCommitKind("hotfix: urgent")).toBeNull();
     expect(parseCommitKind("merge: branch")).toBeNull();
   });
+
+  // P2.2 (2026-05-14) — filesChanged heuristic rescues unparseable
+  // headlines whose intent is unambiguous from the file paths alone.
+  // Spec target: rescue ~30% of "other" commits in real-world data
+  // (most non-conventional messages from teams that don't enforce
+  // the convention happen to touch single-category files).
+  describe("filesChanged heuristic fallback (P2.2)", () => {
+    it("returns 'docs' when ALL changed files are Markdown", () => {
+      expect(parseCommitKind("Update README", ["README.md"])).toBe("docs");
+      expect(parseCommitKind("WIP", ["docs/intro.md", "docs/api.mdx"])).toBe("docs");
+    });
+
+    it("returns 'test' when ALL changed files are tests", () => {
+      expect(parseCommitKind("more coverage", ["src/foo.test.ts"])).toBe("test");
+      expect(parseCommitKind("xx", ["__tests__/bar.ts", "tests/baz.spec.js"])).toBe("test");
+      expect(parseCommitKind("y", ["pkg/internal/auth_test.go"])).toBe("test");
+    });
+
+    it("returns 'chore' when ALL changed files are dep manifests / lockfiles", () => {
+      expect(parseCommitKind("bump", ["package.json", "pnpm-lock.yaml"])).toBe("chore");
+      expect(parseCommitKind("update deps", ["Cargo.toml", "Cargo.lock"])).toBe("chore");
+      expect(parseCommitKind("py reqs", ["requirements.txt"])).toBe("chore");
+      expect(parseCommitKind("docker", ["Dockerfile", ".dockerignore"])).toBe("chore");
+    });
+
+    it("returns 'ci' when ALL changed files are CI configs", () => {
+      expect(parseCommitKind("rebuild matrix", [".github/workflows/test.yml"])).toBe("ci");
+      expect(parseCommitKind("xx", [".github/workflows/a.yml", ".circleci/config.yml"])).toBe("ci");
+      expect(parseCommitKind("y", [".github/actions/setup/action.yml"])).toBe("ci");
+    });
+
+    it("returns null when filesChanged is MIXED (no single dominant category)", () => {
+      // src + test → ambiguous (could be feat with tests, refactor with tests, …)
+      expect(parseCommitKind("xx", ["src/foo.ts", "src/foo.test.ts"])).toBeNull();
+      // docs + code → ambiguous
+      expect(parseCommitKind("xx", ["README.md", "src/index.ts"])).toBeNull();
+      // chore + ci → both low-impact but different kinds
+      expect(parseCommitKind("xx", ["package.json", ".github/workflows/test.yml"])).toBeNull();
+    });
+
+    it("returns null when filesChanged is empty (no signal to act on)", () => {
+      expect(parseCommitKind("WIP", [])).toBeNull();
+      expect(parseCommitKind("WIP")).toBeNull(); // default arg
+    });
+
+    it("prefers the message regex over the heuristic when both would match", () => {
+      // The message is conventional-shaped — that's authoritative.
+      // The all-markdown filesChanged is not consulted.
+      expect(parseCommitKind("feat: huge thing", ["README.md"])).toBe("feat");
+    });
+
+    it("does NOT misfire when the message says 'docs' colloquially but isn't conventional", () => {
+      // 'docs update' (no colon) isn't conventional. Falls through to
+      // filesChanged. With ALL .md → 'docs'. Net result: still correct.
+      expect(parseCommitKind("docs update", ["README.md"])).toBe("docs");
+    });
+
+    it("ci wins over docs when files match both patterns (most-specific-first ordering)", () => {
+      // Workflow YAML files don't match isDocsPath (no .md), so this
+      // is mostly a tautology — but pins the ordering documented in
+      // the source.
+      expect(parseCommitKind("xx", [".github/workflows/release.yml"])).toBe("ci");
+    });
+  });
 });
 
 describe("commitKindMultiplier", () => {
