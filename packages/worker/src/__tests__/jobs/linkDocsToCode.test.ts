@@ -602,6 +602,45 @@ describe("linkDocsToCode job — syncStage gate (B5.4)", () => {
 
     expect(prisma.confluenceConnection.update).not.toHaveBeenCalled();
   });
+
+  // P1 incremental linking (2026-05-14): when ingest dispatches a targeted
+  // link with `advanceSyncStage: true`, the targeted link IS the org-wide
+  // refresh's middle stage. It must (a) advance syncStage to "computing"
+  // and (b) forward the flag to compute so the chain finalizes.
+  it("targeted success WITH advanceSyncStage=true advances syncStage AND forwards the flag", async () => {
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      pageRow({ id: "page-1", title: "my-service", content: "x", docSourceId: "ds-1" }),
+    ]);
+
+    await process(makeJob({ orgId: "org-1", pageIds: ["page-1"], advanceSyncStage: true }));
+
+    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { orgId: "org-1" },
+        data: { syncStage: "computing" },
+      }),
+    );
+    expect(queueAdd).toHaveBeenCalledWith("compute-freshness", {
+      orgId: "org-1",
+      pageIds: ["page-1"],
+      advanceSyncStage: true,
+    });
+  });
+
+  it("targeted error WITH advanceSyncStage=true writes syncStage='done' (refresh failure surfaces in UI)", async () => {
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("DB blip"));
+
+    await expect(
+      process(makeJob({ orgId: "org-1", pageIds: ["page-1"], advanceSyncStage: true })),
+    ).rejects.toThrow("DB blip");
+
+    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { orgId: "org-1" },
+        data: expect.objectContaining({ syncStage: "done", syncError: "DB blip" }),
+      }),
+    );
+  });
 });
 
 describe("linkDocsToCode job — B5.10 orphan DocCodeRef reaping", () => {

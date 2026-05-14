@@ -1850,3 +1850,163 @@ describe("ingestConfluence — parallel listPages (P2 2026-05-14)", () => {
     expect(listPages).toHaveBeenCalledTimes(12);
   });
 });
+
+// P1 incremental linking (2026-05-14) — ingest must scope the downstream
+// LINK_DOCS_TO_CODE job to ONLY the pages whose contentHash changed (or
+// are brand new), passing `advanceSyncStage: true` so the chain still
+// finalizes syncStage. An empty changed-set short-circuits to "done"
+// without enqueueing link or compute.
+describe("ingestConfluence — incremental linking dispatch (P1 2026-05-14)", () => {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let bullmq: any;
+  let prisma: ReturnType<typeof makePrisma>;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    prisma = makePrisma();
+    bullmq = await import("bullmq");
+
+    (getValidToken as ReturnType<typeof vi.fn>).mockResolvedValue({
+      token: "tok",
+      cloudId: "cloud-1",
+      siteUrl: "https://acme.atlassian.net",
+    });
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "sp-1", key: "ENG", name: "Engineering", type: "global" },
+    ]);
+    (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
+    (prisma.confluenceSpace.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "db-space-1",
+      orgId: "org-1",
+      confluenceSpaceId: "sp-1",
+      key: "ENG",
+      name: "Engineering",
+    });
+    (prisma.confluenceSpace.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "db-space-1", confluenceSpaceId: "sp-1" },
+    ]);
+    (prisma.confluencePage.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.confluenceSpace.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.docSource.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "ds-1" });
+    (prisma.confluencePage.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
+  });
+
+  // Helper: capture the LINK_DOCS_TO_CODE enqueue payload across Queue
+  // instances. The bullmq mock creates a fresh { add, close } per Queue
+  // construction; we walk results to find the one whose first add() call
+  // was the link dispatch.
+  function getLastLinkEnqueue(): { name: string; payload: Record<string, unknown> } | null {
+    const results = (bullmq.Queue as ReturnType<typeof vi.fn>).mock.results;
+    for (const r of results) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const addSpy = r.value.add as ReturnType<typeof vi.fn>;
+      for (const call of addSpy.mock.calls) {
+        if (call[0] === "link-docs-to-code") {
+          return { name: call[0] as string, payload: call[1] as Record<string, unknown> };
+        }
+      }
+    }
+    return null;
+  }
+
+  it("enqueues link with pageIds + advanceSyncStage when content hashes change", async () => {
+    // 2 pages: p-1 is new (no existing hash); p-2 has the same hash as
+    // before (unchanged). Only p-1 should be in pageIds.
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "p-1", title: "New Page", status: "current", version: { number: 1, createdAt: "2026-04-20T00:00:00Z" }, _links: { webui: "/x/p-1" } },
+      { id: "p-2", title: "Unchanged", status: "current", version: { number: 2, createdAt: "2026-04-20T00:00:00Z" }, _links: { webui: "/x/p-2" } },
+    ]);
+    // Existing meta says p-2 has hash 'h2' and matching version.
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockImplementation(
+      async (args: { select?: Record<string, true>; where?: { spaceId?: string | { in?: string[] } } }) => {
+        // Per-space existing-meta probe (spaceId is a string in this shape).
+        if (
+          args.select?.confluencePageId &&
+          args.select?.contentHash &&
+          typeof args.where?.spaceId === "string"
+        ) {
+          return [{ confluencePageId: "p-2", contentHash: "h2", lastUpdatedAt: new Date("2026-04-20T00:00:00Z") }];
+        }
+        return [];
+      },
+    );
+    (getPageContent as ReturnType<typeof vi.fn>).mockImplementation(async (_c: string, pageId: string) => {
+      // p-1 returns new content; p-2 returns content that hashes to 'h2'
+      // — but content fetch won't be called for p-2 because its version
+      // hasn't changed. Either way, the digest short-circuits to null.
+      if (pageId === "p-1") return "<p>new page body</p>";
+      return "<p>unchanged body</p>";
+    });
+    (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mockImplementation(async (args: {
+      where: { spaceId_confluencePageId: { confluencePageId: string } };
+    }) => ({
+      id: `db-${args.where.spaceId_confluencePageId.confluencePageId}`,
+      docSourceId: null,
+      contentHash: "h-x",
+    }));
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const link = getLastLinkEnqueue();
+    expect(link).not.toBeNull();
+    expect(link!.payload.orgId).toBe("org-1");
+    expect(link!.payload.advanceSyncStage).toBe(true);
+    // p-1 is new → in changedPageIds. p-2 is unchanged → NOT in changedPageIds.
+    const pageIds = link!.payload.pageIds as string[];
+    expect(pageIds).toContain("db-p-1");
+    expect(pageIds).not.toContain("db-p-2");
+  });
+
+  it("short-circuits to syncStage=done when NO pages changed (no link/compute enqueued)", async () => {
+    // Single page, unchanged. ingest must NOT enqueue link.
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "p-1", title: "Unchanged", status: "current", version: { number: 1, createdAt: "2026-04-20T00:00:00Z" }, _links: { webui: "/x/p-1" } },
+    ]);
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockImplementation(
+      async (args: { select?: Record<string, true>; where?: { spaceId?: string | { in?: string[] } } }) => {
+        if (
+          args.select?.confluencePageId &&
+          args.select?.contentHash &&
+          typeof args.where?.spaceId === "string"
+        ) {
+          return [{ confluencePageId: "p-1", contentHash: "h1", lastUpdatedAt: new Date("2026-04-20T00:00:00Z") }];
+        }
+        return [];
+      },
+    );
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // No link job was enqueued.
+    expect(getLastLinkEnqueue()).toBeNull();
+    // syncStage flipped to done in one of the update calls.
+    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
+    const finalCall = updateCalls.find((c) => c[0]?.data?.syncStage === "done");
+    expect(finalCall).toBeDefined();
+    expect(finalCall![0].data.syncFinishedAt).toBeInstanceOf(Date);
+  });
+
+  it("treats brand-new pages as changed even when content fetch fails", async () => {
+    // p-1 is new. Content fetch throws. The page is still upserted
+    // (with no hash) and MUST appear in changedPageIds — the linker
+    // should at least try to link it on the metadata we have (title
+    // signals work without body).
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "p-1", title: "New", status: "current", version: { number: 1, createdAt: "2026-04-20T00:00:00Z" }, _links: { webui: "/x/p-1" } },
+    ]);
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (getPageContent as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("Confluence 503"));
+    (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "db-p-1",
+      docSourceId: null,
+      contentHash: null,
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const link = getLastLinkEnqueue();
+    expect(link).not.toBeNull();
+    expect((link!.payload.pageIds as string[]).sort()).toEqual(["db-p-1"]);
+  });
+});

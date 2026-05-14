@@ -30,7 +30,11 @@ export async function process(job: Job<LinkDocsToCodePayload>) {
     // recompute) must not stamp syncStage on the connection. Without this
     // gate, a side-channel error would prematurely close out an in-flight
     // org-wide sync from the dashboard's perspective.
-    if (!job.data.pageIds) {
+    // `advanceSyncStage` is true when an org-wide refresh uses an
+    // incremental pageIds filter (P1 incremental linking) — the chain is
+    // still a refresh, so a failure must surface in syncStage. Pre-P1
+    // semantics: `!pageIds` was the proxy for "org-wide refresh".
+    if (!job.data.pageIds || job.data.advanceSyncStage) {
       await prisma.confluenceConnection.update({
         where: { orgId: job.data.orgId },
         data: { syncStage: "done", syncFinishedAt: new Date(), syncError: message },
@@ -41,8 +45,8 @@ export async function process(job: Job<LinkDocsToCodePayload>) {
 }
 
 async function runLink(job: Job<LinkDocsToCodePayload>) {
-  const { orgId, pageIds } = job.data;
-  logger.info({ orgId }, "Starting doc-code linking");
+  const { orgId, pageIds, advanceSyncStage } = job.data;
+  logger.info({ orgId, targeted: !!pageIds, advanceSyncStage }, "Starting doc-code linking");
 
   // P2.10 — read org settings up front to gate the LLM fall-through.
   // noLLMMode keeps deterministic linking unchanged; only the LLM
@@ -206,10 +210,16 @@ ${repoSummary.map((r) => `- ${r.name}: ${r.topLevelDirs.join(", ")}`).join("\n")
     await Promise.all(pages.slice(i, i + LINK_CONCURRENCY).map(processPage));
   }
 
-  // B5.4: only the org-wide link advances the sync chain. A targeted relink
-  // (pageIds present) is a side channel — flipping syncStage to "computing"
-  // would prematurely move an already-in-flight org sync forward.
-  if (!pageIds) {
+  // B5.4: only an org-wide link advances the sync chain. A targeted
+  // relink (pageIds present) is normally a side channel — flipping
+  // syncStage to "computing" would prematurely move an already-in-flight
+  // org sync forward.
+  //
+  // EXCEPTION (P1 incremental linking, 2026-05-14): when
+  // `advanceSyncStage` is true, the targeted relink IS the org-wide
+  // refresh's middle stage — ingest passed only the pages whose
+  // contentHash actually changed, but the chain must still advance.
+  if (!pageIds || advanceSyncStage) {
     // B5.10: reap orphan DocCodeRef rows whose file vanished from the tree
     // (ingestRepos pruning nulls fileId via ON DELETE SET NULL). Only path-
     // shaped refs are affected — service_name/codeowners/llm_inferred refer
@@ -245,7 +255,12 @@ ${repoSummary.map((r) => `- ${r.name}: ${r.topLevelDirs.join(", ")}`).join("\n")
   // Forward pageIds so a side-channel link drives a side-channel compute and
   // both stay targeted end-to-end (otherwise computeFreshness would run org-
   // wide and B5.1's gate would no longer apply, re-opening the same hole).
-  await freshnessQueue.add(JOBS.COMPUTE_FRESHNESS, pageIds ? { orgId, pageIds } : { orgId });
+  // Also forward advanceSyncStage so compute knows whether to finalize the
+  // refresh's syncStage on a targeted compute.
+  const computePayload: { orgId: string; pageIds?: string[]; advanceSyncStage?: boolean } = pageIds
+    ? { orgId, pageIds, ...(advanceSyncStage ? { advanceSyncStage: true } : {}) }
+    : { orgId };
+  await freshnessQueue.add(JOBS.COMPUTE_FRESHNESS, computePayload);
   await freshnessQueue.close();
 
   logger.info({ orgId, targeted: !!pageIds }, "Doc-code linking complete");

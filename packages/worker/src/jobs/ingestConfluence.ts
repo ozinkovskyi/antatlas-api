@@ -89,6 +89,13 @@ export async function process(job: Job<IngestConfluencePayload>) {
 
 async function runIngest(job: Job<IngestConfluencePayload>, partialErrors: PartialError[]) {
   const { orgId } = job.data;
+  // P1 incremental linking (2026-05-14): collect the local DB ids of pages
+  // whose `contentHash` changed during this ingest (or are brand new). The
+  // downstream `LINK_DOCS_TO_CODE` job will be scoped to these pages only,
+  // so a 1000-page org doesn't re-run deterministic + LLM linking for
+  // every page on every refresh. An empty set short-circuits the chain
+  // to `syncStage="done"` without enqueueing link/compute at all.
+  const changedDbPageIds: string[] = [];
   const { token, cloudId, siteUrl } = await getValidToken(orgId);
   const spaces = await listSpaces(cloudId, token);
   logger.info({ orgId, spaceCount: spaces.length }, "Fetched Confluence spaces");
@@ -224,6 +231,14 @@ async function runIngest(job: Job<IngestConfluencePayload>, partialErrors: Parti
           const fingerprintInput = digest
             ? (digest.fingerprint as unknown as Prisma.InputJsonValue)
             : undefined;
+          // A page is "changed" (worth re-linking) when it's brand-new
+          // OR its content hash changed this run. `digest !== null` after
+          // the existing-hash short-circuit at line 210-212 means a real
+          // content change. Track BEFORE the upsert so a same-iteration
+          // error path doesn't leave a partial entry — but only push
+          // after the upsert succeeds so we don't reference a DB id that
+          // doesn't exist.
+          const pageIsChanged = isNew || digest !== null;
           const dbPage = await prisma.confluencePage.upsert({
             where: { spaceId_confluencePageId: { spaceId: dbSpace.id, confluencePageId: page.id } },
             create: {
@@ -279,6 +294,9 @@ async function runIngest(job: Job<IngestConfluencePayload>, partialErrors: Parti
               data: { docSourceId: docSource.id },
             });
           }
+          if (pageIsChanged) {
+            changedDbPageIds.push(dbPage.id);
+          }
         }),
       );
     }
@@ -290,6 +308,28 @@ async function runIngest(job: Job<IngestConfluencePayload>, partialErrors: Parti
   // after a delete+re-add cycle, leaving DocCodeMatch.repoId set null).
   // Idempotent — no-op when the chain is already intact.
   await backfillGeneratedDocLinks({ orgId });
+
+  // P1 incremental linking (2026-05-14): if NOTHING changed in this
+  // ingest, short-circuit the chain. The link + compute stages would
+  // both no-op (the linker would skip all pages, the compute would
+  // produce identical scores) — but the chain takes seconds + token
+  // budget regardless. Going straight to "done" is correct AND cheap.
+  if (changedDbPageIds.length === 0) {
+    await prisma.confluenceConnection.update({
+      where: { orgId },
+      data: {
+        lastSyncedAt: new Date(),
+        syncStage: "done",
+        syncFinishedAt: new Date(),
+        syncError: null,
+        syncErrorSummary: partialErrors.length
+          ? (partialErrors as unknown as Prisma.InputJsonValue)
+          : Prisma.JsonNull,
+      },
+    });
+    logger.info({ orgId }, "Confluence ingestion complete — no content changes, short-circuited to done");
+    return;
+  }
 
   await prisma.confluenceConnection.update({
     where: { orgId },
@@ -307,16 +347,28 @@ async function runIngest(job: Job<IngestConfluencePayload>, partialErrors: Parti
     },
   });
 
-  // Dispatch link-docs-to-code job
+  // Dispatch link-docs-to-code job scoped to the changed pages only.
+  // `advanceSyncStage: true` tells link + compute that this targeted
+  // chain IS the org-wide refresh's middle/final stages — they must
+  // still advance syncStage. Without that flag, the pre-2026-05-14
+  // semantic "pageIds present → side channel → don't touch syncStage"
+  // would leave the UI's refresh spinner stuck on "linking" forever.
   const { Queue } = await import("bullmq");
   const { config } = await import("../config.js");
   const llmQueue = new Queue("llm-analysis", {
     connection: { host: config.REDIS_HOST, port: config.REDIS_PORT },
   });
-  await llmQueue.add(JOBS.LINK_DOCS_TO_CODE, { orgId });
+  await llmQueue.add(JOBS.LINK_DOCS_TO_CODE, {
+    orgId,
+    pageIds: changedDbPageIds,
+    advanceSyncStage: true,
+  });
   await llmQueue.close();
 
-  logger.info({ orgId }, "Confluence ingestion complete");
+  logger.info(
+    { orgId, changedPageCount: changedDbPageIds.length },
+    "Confluence ingestion complete — dispatched incremental link",
+  );
 }
 
 /**

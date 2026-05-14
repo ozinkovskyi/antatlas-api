@@ -844,6 +844,45 @@ describe("B5.1 — targeted compute does not touch ConfluenceConnection.syncStag
       }),
     );
   });
+
+  // P1 incremental linking (2026-05-14): a targeted compute that comes
+  // from ingest carries `advanceSyncStage: true`. It IS the refresh
+  // chain's final stage and must finalize syncStage even though pageIds
+  // are filtered.
+  it("targeted compute WITH advanceSyncStage=true writes syncStage='done' (incremental refresh finalizes)", async () => {
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: "page-7", lastUpdatedAt: new Date("2024-06-01"), codeDate: new Date("2024-05-30") }),
+    ]);
+    setMatchStatus(prisma, "auto_linked");
+
+    await process(makeJob({ orgId: "org-1", pageIds: ["page-7"], advanceSyncStage: true }));
+
+    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { orgId: "org-1" },
+        data: expect.objectContaining({ syncStage: "done" }),
+      }),
+    );
+  });
+
+  it("targeted compute WITH advanceSyncStage=true that throws still surfaces error in syncStage", async () => {
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockRejectedValue(
+      new Error("simulated DB failure"),
+    );
+
+    await expect(
+      process(makeJob({ orgId: "org-1", pageIds: ["page-7"], advanceSyncStage: true })),
+    ).rejects.toThrow("simulated DB failure");
+
+    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          syncStage: "done",
+          syncError: "simulated DB failure",
+        }),
+      }),
+    );
+  });
 });
 
 // B5.6: a reviewer can reject/defer a match BETWEEN persistDocFreshness (which

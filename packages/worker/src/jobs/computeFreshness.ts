@@ -38,7 +38,11 @@ export async function process(job: Job<ComputeFreshnessPayload>) {
     const message = err instanceof Error ? err.message : String(err);
     // B5.1: mirror the success-path gate — a targeted compute (pageIds present)
     // must not stamp syncStage on the connection, regardless of outcome.
-    if (!job.data.pageIds) {
+    //
+    // P1 incremental linking (2026-05-14): when `advanceSyncStage` is set,
+    // the targeted compute IS the refresh chain's final stage. A failure
+    // must still surface in syncStage so the UI clears the spinner.
+    if (!job.data.pageIds || job.data.advanceSyncStage) {
       await prisma.confluenceConnection.update({
         where: { orgId: job.data.orgId },
         data: { syncStage: "done", syncFinishedAt: new Date(), syncError: message },
@@ -49,8 +53,8 @@ export async function process(job: Job<ComputeFreshnessPayload>) {
 }
 
 async function runCompute(job: Job<ComputeFreshnessPayload>) {
-  const { orgId, pageIds } = job.data;
-  logger.info({ orgId }, "Starting freshness computation");
+  const { orgId, pageIds, advanceSyncStage } = job.data;
+  logger.info({ orgId, targeted: !!pageIds, advanceSyncStage }, "Starting freshness computation");
 
   // P2.4 / P2.5 / P2.6 — resolve per-org config once per job. Defaults
   // apply when the org hasn't customized anything; explicit overrides
@@ -481,12 +485,17 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
   }
 
   // B5.1: only the org-wide compute is the final stage of the sync chain
-  // (ingestConfluence → linkDocsToCode → computeFreshness). A targeted compute
-  // (pageIds provided — e.g. dispatched after a single match edit) is a side
-  // channel; if the org is mid-sync, writing syncStage="done" here would
-  // prematurely close out the in-flight ingestion/linking job from the
-  // dashboard's perspective.
-  if (!pageIds) {
+  // (ingestConfluence → linkDocsToCode → computeFreshness). A targeted
+  // compute (pageIds provided — e.g. dispatched after a single match
+  // edit) is a side channel; if the org is mid-sync, writing
+  // syncStage="done" here would prematurely close out the in-flight
+  // ingestion/linking job from the dashboard's perspective.
+  //
+  // P1 incremental linking (2026-05-14): when `advanceSyncStage` is true,
+  // this targeted compute IS the chain's final stage — ingest dispatched
+  // the refresh with an incremental pageIds filter, and we still need to
+  // clear the spinner.
+  if (!pageIds || advanceSyncStage) {
     await prisma.confluenceConnection.update({
       where: { orgId },
       data: { syncStage: "done", syncFinishedAt: new Date(), syncError: null },

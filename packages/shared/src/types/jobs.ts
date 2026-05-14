@@ -23,6 +23,11 @@ export interface ExtractDependenciesPayload {
 export interface ComputeFreshnessPayload {
   orgId: string;
   pageIds?: string[]; // if undefined, compute for all pages in org
+  // Twin of LinkDocsToCodePayload.advanceSyncStage — when true, even an
+  // incremental compute (pageIds filtered) writes syncStage="done" on
+  // success so the dashboard's refresh spinner clears. Forwarded by
+  // linkDocsToCode when it receives advanceSyncStage from ingest.
+  advanceSyncStage?: boolean;
 }
 
 // F3 (B2) — drafter trigger payload. Just the proposal id; the drafter
@@ -145,6 +150,14 @@ export interface ExtractDocInRepoDiffPayload {
 export interface LinkDocsToCodePayload {
   orgId: string;
   pageIds?: string[];
+  // When true, this link is part of an org-wide refresh (typically
+  // dispatched by ingestConfluence after Phase 3 with an incremental
+  // pageIds filter). Even though pageIds is set, the syncStage must
+  // still advance to "computing"/"done" so the dashboard's "Refreshing…"
+  // spinner clears. Defaults false — preserves the existing side-channel
+  // semantic where pageIds alone meant "do not touch syncStage" (used by
+  // webhook page-edit and processConfluencePageEvent flows).
+  advanceSyncStage?: boolean;
 }
 
 // P2.2 — webhook event from Confluence telling us a page changed. Trimmed
