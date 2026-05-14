@@ -99,22 +99,38 @@ async function runIngest(job: Job<IngestConfluencePayload>, partialErrors: Parti
   // what to delete locally. Skipping list errors per-space (same as before)
   // — we then exclude that space from reconciliation so a transient API
   // hiccup never deletes its local rows.
+  //
+  // Parallelization: each `listPages` call is independent (read-only, per-
+  // space, no shared state). We process spaces in chunks of
+  // `LIST_PAGES_CONCURRENCY` (capped to stay well within Atlassian's
+  // documented ~600 req/min Confluence Cloud limit). Per-space try/catch
+  // is preserved — a single space failure stays scoped to that space.
+  // Phase 3 (upserts + content fetch) intentionally remains sequential
+  // across spaces because its inner page loop already does Promise.all
+  // with concurrency=5 — going broader would multiply in-flight content
+  // fetches and risk rate-limit storms.
   const pagesBySpaceId = new Map<string, ConfluencePageMeta[]>();
   const listFailedSpaceIds = new Set<string>();
-  for (const space of spaces) {
-    try {
-      const pages = await listPages(cloudId, space.id, token);
-      pagesBySpaceId.set(space.id, pages);
-    } catch (err) {
-      logger.error({ err, spaceKey: space.key }, "Failed to list pages, skipping space");
-      listFailedSpaceIds.add(space.id);
-      partialErrors.push({
-        kind: "space_list_pages",
-        spaceId: space.id,
-        spaceKey: space.key,
-        message: err instanceof Error ? err.message : String(err),
-      });
-    }
+  const LIST_PAGES_CONCURRENCY = 5;
+  for (let i = 0; i < spaces.length; i += LIST_PAGES_CONCURRENCY) {
+    const chunk = spaces.slice(i, i + LIST_PAGES_CONCURRENCY);
+    await Promise.all(
+      chunk.map(async (space) => {
+        try {
+          const pages = await listPages(cloudId, space.id, token);
+          pagesBySpaceId.set(space.id, pages);
+        } catch (err) {
+          logger.error({ err, spaceKey: space.key }, "Failed to list pages, skipping space");
+          listFailedSpaceIds.add(space.id);
+          partialErrors.push({
+            kind: "space_list_pages",
+            spaceId: space.id,
+            spaceKey: space.key,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }),
+    );
   }
 
   // Phase 2: reconcile deletions + moves before any upserts. Critical for

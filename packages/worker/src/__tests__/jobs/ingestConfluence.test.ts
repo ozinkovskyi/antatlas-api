@@ -1655,3 +1655,198 @@ describe("ingestConfluence — backfillGeneratedDocLinks (heal generated-doc cha
     });
   });
 });
+
+// P2 (2026-05-14) — parallel listPages across spaces.
+//
+// Phase 1 of the ingest pulls listPages per space and was sequential
+// pre-fix, taking ~30s of wall-clock on a 50-space org just for the
+// per-space round-trips. Now chunked at concurrency=5. These tests pin
+// the contract: all spaces still get listPages called, per-space errors
+// stay isolated, and the chunk boundary doesn't drop any space.
+describe("ingestConfluence — parallel listPages (P2 2026-05-14)", () => {
+  let prisma: ReturnType<typeof makePrisma>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma = makePrisma();
+    (getValidToken as ReturnType<typeof vi.fn>).mockResolvedValue({
+      token: "tok",
+      cloudId: "cloud-1",
+      siteUrl: "https://acme.atlassian.net",
+    });
+    // Make the rest of the pipeline a no-op so we focus on Phase 1.
+    (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
+    (prisma.confluenceSpace.upsert as ReturnType<typeof vi.fn>).mockImplementation(async (args: {
+      create: { confluenceSpaceId: string; key: string; name: string };
+    }) => ({
+      id: `db-${args.create.confluenceSpaceId}`,
+      orgId: "org-1",
+      confluenceSpaceId: args.create.confluenceSpaceId,
+      key: args.create.key,
+      name: args.create.name,
+    }));
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.confluenceSpace.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (prisma.confluencePage.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.confluenceSpace.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
+    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+  });
+
+  function makeSpaces(n: number): Array<{ id: string; key: string; name: string; type: string }> {
+    return Array.from({ length: n }, (_, i) => ({
+      id: `sp-${i + 1}`,
+      key: `K${i + 1}`,
+      name: `Space ${i + 1}`,
+      type: "global",
+    }));
+  }
+
+  it("calls listPages for every space when there are fewer spaces than the concurrency cap", async () => {
+    const spaces = makeSpaces(3);
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue(spaces);
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(listPages).toHaveBeenCalledTimes(3);
+    const calledSpaceIds = (listPages as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[1]);
+    expect(calledSpaceIds.sort()).toEqual(["sp-1", "sp-2", "sp-3"]);
+  });
+
+  it("calls listPages for every space when there are more spaces than the concurrency cap (multi-chunk)", async () => {
+    const spaces = makeSpaces(12); // 12 > LIST_PAGES_CONCURRENCY=5 → 3 chunks
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue(spaces);
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(listPages).toHaveBeenCalledTimes(12);
+    const calledSpaceIds = (listPages as ReturnType<typeof vi.fn>).mock.calls
+      .map((c) => c[1] as string)
+      .sort();
+    expect(calledSpaceIds).toEqual(spaces.map((s) => s.id).sort());
+  });
+
+  it("isolates per-space failures: one space throws, others succeed", async () => {
+    const spaces = makeSpaces(4);
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue(spaces);
+    (listPages as ReturnType<typeof vi.fn>).mockImplementation(async (_c: string, spaceId: string) => {
+      if (spaceId === "sp-2") throw new Error("Confluence 503 on listPages");
+      return [];
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // All 4 spaces were attempted (failed one didn't block others).
+    expect(listPages).toHaveBeenCalledTimes(4);
+    // Connection update logged the partial-error summary including sp-2.
+    // The ingest performs multiple updates during a run; the first one
+    // CLEARS syncErrorSummary via Prisma.JsonNull (a Prisma sentinel
+    // object, not an array). The later "linking" stage update carries
+    // the accumulated partialErrors as a real array. Filter for the
+    // array call specifically.
+    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
+    const summaryCall = updateCalls.find((c) =>
+      Array.isArray((c[0] as { data?: { syncErrorSummary?: unknown } })?.data?.syncErrorSummary),
+    );
+    expect(summaryCall).toBeDefined();
+    const summary = (summaryCall![0] as { data: { syncErrorSummary: Array<{
+      kind: string;
+      spaceId: string;
+      message: string;
+    }> } }).data.syncErrorSummary;
+    expect(summary.some((e) => e.kind === "space_list_pages" && e.spaceId === "sp-2")).toBe(true);
+    // Only the failing space — successful spaces are NOT in the partial-error list.
+    const failedSpaceIds = summary
+      .filter((e) => e.kind === "space_list_pages")
+      .map((e) => e.spaceId);
+    expect(failedSpaceIds).toEqual(["sp-2"]);
+  });
+
+  it("does NOT mass-delete pages for spaces whose listPages failed (transient error isolation)", async () => {
+    const spaces = makeSpaces(3);
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue(spaces);
+    (listPages as ReturnType<typeof vi.fn>).mockImplementation(async (_c: string, spaceId: string) => {
+      if (spaceId === "sp-1") throw new Error("Confluence 503");
+      return [];
+    });
+    // Local has a page in sp-1 — must NOT be deleted because listPages failed.
+    (prisma.confluenceSpace.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "db-sp-1", confluenceSpaceId: "sp-1" },
+      { id: "db-sp-2", confluenceSpaceId: "sp-2" },
+      { id: "db-sp-3", confluenceSpaceId: "sp-3" },
+    ]);
+    // Honor the `where.spaceId.in` filter the production code applies.
+    // The reconciler queries pages BY space — db-sp-1 (the failed one)
+    // is excluded from the in-clause, so its local page never appears.
+    // A naive mock that returned the row unconditionally would force
+    // the test to assert against fictional production behaviour.
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockImplementation(
+      async (args: { where?: { spaceId?: { in?: string[] } }; select?: Record<string, true> }) => {
+        if (args.select?.spaceId && args.select?.confluencePageId) {
+          const allPages = [
+            { id: "db-page-1", spaceId: "db-sp-1", confluencePageId: "p-1", status: "current" },
+          ];
+          const allowed = args.where?.spaceId?.in;
+          if (!allowed) return allPages;
+          return allPages.filter((p) => allowed.includes(p.spaceId));
+        }
+        return [];
+      },
+    );
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // Pre-fix behaviour was sequential and per-space-try/catch; we keep that
+    // safety property across the parallelized chunk. listFailedSpaceIds is
+    // populated from the catch branch even when other promises in the same
+    // chunk resolve successfully.
+    expect(prisma.confluencePage.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("runs listPages calls within a chunk concurrently (not serially)", async () => {
+    // 5 spaces (== one full chunk). If they were serial, each listPages
+    // would have to wait for the previous to finish. Track the in-flight
+    // count to confirm parallelism.
+    const spaces = makeSpaces(5);
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue(spaces);
+    let inFlight = 0;
+    let maxInFlight = 0;
+    (listPages as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      // Yield to the event loop so other parallel awaits register before this one resolves.
+      await new Promise((r) => setImmediate(r));
+      inFlight -= 1;
+      return [];
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // Serial execution would have max-in-flight = 1. Parallel = up to 5.
+    // We assert at least 2 to allow CI scheduling jitter, but the real
+    // value should be 5 under deterministic Node test schedulers.
+    expect(maxInFlight).toBeGreaterThanOrEqual(2);
+    expect(maxInFlight).toBeLessThanOrEqual(5);
+  });
+
+  it("respects the concurrency cap across chunk boundaries (>5 spaces)", async () => {
+    // 12 spaces → expected max-in-flight = 5 (the cap), never more.
+    const spaces = makeSpaces(12);
+    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue(spaces);
+    let inFlight = 0;
+    let maxInFlight = 0;
+    (listPages as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setImmediate(r));
+      inFlight -= 1;
+      return [];
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(maxInFlight).toBeLessThanOrEqual(5);
+    expect(listPages).toHaveBeenCalledTimes(12);
+  });
+});
