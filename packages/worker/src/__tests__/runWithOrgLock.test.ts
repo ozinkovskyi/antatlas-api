@@ -114,6 +114,66 @@ describe("runWithOrgLock — B5.8 lock-busy retry", () => {
     expect(result).toBeUndefined();
     expect(queue.add).not.toHaveBeenCalled();
   });
+
+  // P0 visibility (2026-05-14): when the dispatcher passes an `onDropped`
+  // callback, it MUST be invoked on the silent-drop branch so a sync-state
+  // column can be flipped to a user-visible "dropped" state. Without this,
+  // the UI keeps showing "Refreshing…" for 30 min until reapStuckSyncs.
+  it("invokes onDropped with a reason when retries are exhausted", async () => {
+    withOrgLockMock.mockResolvedValueOnce({ acquired: false });
+    const job = fakeJob({ data: { orgId: "org-1", _lockBusyRetries: MAX_LOCK_BUSY_RETRIES } });
+    const queue = fakeQueue();
+    const onDropped = vi.fn().mockResolvedValue(undefined);
+    const result = await runWithOrgLock(
+      { scope: "doc-pipeline", job, queueByName: { "confluence-ingestion": queue }, onDropped },
+      vi.fn(),
+    );
+    expect(result).toBeUndefined();
+    expect(onDropped).toHaveBeenCalledOnce();
+    expect(onDropped.mock.calls[0]![0]).toContain("Lock busy after");
+    expect(onDropped.mock.calls[0]![0]).toContain("scope=doc-pipeline");
+  });
+
+  it("invokes onDropped with a queue-mapping reason when queue is unknown", async () => {
+    withOrgLockMock.mockResolvedValueOnce({ acquired: false });
+    const job = fakeJob({ queueName: "unmapped-queue" });
+    const queue = fakeQueue();
+    const onDropped = vi.fn().mockResolvedValue(undefined);
+    await runWithOrgLock(
+      { scope: "doc-pipeline", job, queueByName: { "confluence-ingestion": queue }, onDropped },
+      vi.fn(),
+    );
+    expect(onDropped).toHaveBeenCalledOnce();
+    expect(onDropped.mock.calls[0]![0]).toContain("Queue not mapped");
+  });
+
+  it("does NOT invoke onDropped on the re-enqueue path (only on final drop)", async () => {
+    withOrgLockMock.mockResolvedValueOnce({ acquired: false });
+    const job = fakeJob({ data: { orgId: "org-1", _lockBusyRetries: 3 } });
+    const queue = fakeQueue();
+    const onDropped = vi.fn();
+    await runWithOrgLock(
+      { scope: "doc-pipeline", job, queueByName: { "confluence-ingestion": queue }, onDropped },
+      vi.fn(),
+    );
+    expect(queue.add).toHaveBeenCalledOnce();
+    expect(onDropped).not.toHaveBeenCalled();
+  });
+
+  it("does NOT escalate a failing onDropped to a worker crash", async () => {
+    withOrgLockMock.mockResolvedValueOnce({ acquired: false });
+    const job = fakeJob({ data: { orgId: "org-1", _lockBusyRetries: MAX_LOCK_BUSY_RETRIES } });
+    const queue = fakeQueue();
+    const onDropped = vi.fn().mockRejectedValue(new Error("DB down"));
+    const result = await runWithOrgLock(
+      { scope: "doc-pipeline", job, queueByName: { "confluence-ingestion": queue }, onDropped },
+      vi.fn(),
+    );
+    expect(result).toBeUndefined();
+    expect(onDropped).toHaveBeenCalledOnce();
+    // No exception propagated — the drop is recorded in logs but the
+    // worker keeps running.
+  });
 });
 
 // Contract pin for the 2026-05-14 P0 fix: the drafter ran under

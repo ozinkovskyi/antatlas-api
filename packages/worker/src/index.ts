@@ -37,6 +37,11 @@ import { process as processDocGeneration } from "./jobs/generateDocs.js";
 
 const logger = pino({ name: "worker" });
 
+// Persistent worker-lifetime Prisma client. Used for the lock-drop
+// visibility callback below; startup reapers still construct their own
+// short-lived client because they disconnect after use.
+const prisma = new PrismaClient();
+
 // Lookup so re-enqueue can find the right Queue for the current job.
 const queueByName: Record<string, Queue> = {
   [QUEUES.GITHUB_INGESTION]: githubQueue,
@@ -47,12 +52,38 @@ const queueByName: Record<string, Queue> = {
   [QUEUES.DOC_GENERATION]: docGenerationQueue,
 };
 
+// Scopes that write through to the Confluence connection's sync state.
+// Only these scopes get the silent-drop visibility callback — others
+// (github-ingest, architecture, doc-generation) have no `confluence_connections`
+// row to update and will need their own visibility surfaces later.
+const CONFLUENCE_VISIBILITY_SCOPES = new Set<string>([
+  DOC_PIPELINE_SCOPE,
+  PROPOSAL_PIPELINE_SCOPE,
+]);
+
 function runWithOrgLock<T>(
   scope: string,
   job: Job<{ orgId?: string; _lockBusyRetries?: number }>,
   handler: () => Promise<T>,
 ): Promise<T | undefined> {
-  return runWithOrgLockBase({ scope, job, queueByName }, handler);
+  const onDropped = CONFLUENCE_VISIBILITY_SCOPES.has(scope) && job.data?.orgId
+    ? async (reason: string) => {
+        // `updateMany` so a deleted-mid-flight connection no-ops instead
+        // of throwing P2025. The visibility write is best-effort — the
+        // outer try/catch in runWithOrgLock swallows any error.
+        await prisma.confluenceConnection.updateMany({
+          where: { orgId: job.data.orgId! },
+          data: {
+            syncStage: "dropped",
+            syncDroppedAt: new Date(),
+            syncDroppedReason: reason,
+            syncFinishedAt: new Date(),
+            syncError: null,
+          },
+        });
+      }
+    : undefined;
+  return runWithOrgLockBase({ scope, job, queueByName, onDropped }, handler);
 }
 
 // B5.9 / P3.B.4: reap any sync left in-flight by a previous worker that was

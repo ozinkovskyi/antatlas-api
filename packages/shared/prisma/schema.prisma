@@ -308,6 +308,12 @@ model ConfluenceConnection {
   // fields are orthogonal: a sync can succeed with warnings, or fail with
   // both a top-level error and accumulated partial warnings.
   syncErrorSummary Json?
+  // Lock-busy drops are written here when runWithOrgLock exhausts retries
+  // and silently drops a Confluence-scope job. Without this, the UI keeps
+  // spinning "Refreshing…" until the 30-min stuck-sync reaper. The fields
+  // are cleared whenever a new refresh successfully advances to "done".
+  syncDroppedAt     DateTime?
+  syncDroppedReason String?
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 

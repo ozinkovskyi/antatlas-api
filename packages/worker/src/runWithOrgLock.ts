@@ -35,6 +35,14 @@ export interface RunWithOrgLockOptions {
   scope: string;
   job: Job<{ orgId?: string; _lockBusyRetries?: number }>;
   queueByName: Record<string, Queue>;
+  // Called when the retry-busy budget is exhausted and the job is about
+  // to be silently dropped. The dispatcher uses this to write the drop
+  // reason into a user-visible state column (e.g.
+  // `ConfluenceConnection.syncDroppedAt`) so the UI doesn't lie about an
+  // "in-progress" refresh that has actually failed. Errors inside the
+  // callback are caught locally so a failing visibility write cannot
+  // escalate into a worker crash.
+  onDropped?: (reason: string) => Promise<void>;
 }
 
 // Per-org single-flight: serialize the (ingest → link → compute → architecture → docgen) chain
@@ -59,6 +67,19 @@ export async function runWithOrgLock<T>(
       { orgId, scope, jobId: job.id, jobName: job.name, retries },
       "Lock busy retry exhausted or queue unmapped — dropping",
     );
+    if (options.onDropped) {
+      const reason = !queue
+        ? `Queue not mapped for ${job.queueName}`
+        : `Lock busy after ${retries} retries (scope=${scope})`;
+      try {
+        await options.onDropped(reason);
+      } catch (err) {
+        logger.error(
+          { err, orgId, scope, jobId: job.id },
+          "onDropped callback failed — drop still recorded in logs",
+        );
+      }
+    }
     return undefined;
   }
   await queue.add(

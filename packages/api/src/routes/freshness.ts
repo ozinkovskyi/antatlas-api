@@ -739,6 +739,11 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
           syncStartedAt: new Date(),
           syncFinishedAt: null,
           syncError: null,
+          // Clear the previous drop visibility — a successful retry should
+          // make the banner disappear; if THIS run also drops, the worker's
+          // onDropped callback will set them again.
+          syncDroppedAt: null,
+          syncDroppedReason: null,
         },
       });
 

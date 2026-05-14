@@ -181,6 +181,8 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
           syncFinishedAt: true,
           syncError: true,
           syncErrorSummary: true,
+          syncDroppedAt: true,
+          syncDroppedReason: true,
         },
       });
 
@@ -195,6 +197,8 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
               syncFinishedAt: connection.syncFinishedAt,
               syncError: connection.syncError,
               syncErrorSummary: connection.syncErrorSummary,
+              syncDroppedAt: connection.syncDroppedAt,
+              syncDroppedReason: connection.syncDroppedReason,
             }
           : {}),
       });

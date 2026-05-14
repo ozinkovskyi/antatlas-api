@@ -153,6 +153,50 @@ describe("GET /api/v1/confluence/status", () => {
     await app.close();
   });
 
+  // P0 (2026-05-14): silent-drop visibility — when the worker writes
+  // syncDroppedAt + syncDroppedReason after exhausting lock-busy retries,
+  // the status endpoint must surface both so the frontend banner can render.
+  it("surfaces syncDroppedAt + syncDroppedReason when a refresh was dropped", async () => {
+    setupOrg();
+    const droppedAt = new Date("2026-05-14T10:08:33.633Z");
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({
+      ...MOCK_CONNECTION,
+      syncStage: "dropped",
+      syncDroppedAt: droppedAt,
+      syncDroppedReason: "Lock busy after 13 retries (scope=doc-pipeline)",
+    });
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/confluence/status" });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.syncStage).toBe("dropped");
+    expect(body.syncDroppedAt).toBe(droppedAt.toISOString());
+    expect(body.syncDroppedReason).toBe(
+      "Lock busy after 13 retries (scope=doc-pipeline)",
+    );
+    await app.close();
+  });
+
+  it("returns null syncDroppedAt + syncDroppedReason on a clean connection", async () => {
+    setupOrg();
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({
+      ...MOCK_CONNECTION,
+      syncDroppedAt: null,
+      syncDroppedReason: null,
+    });
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/confluence/status" });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.syncDroppedAt).toBeNull();
+    expect(body.syncDroppedReason).toBeNull();
+    await app.close();
+  });
+
   // Sprint item 4 — multi-org: when Clerk reports an active org id, the
   // status endpoint must resolve THAT org, not the first one owned by the
   // Clerk user. Regression suite for the silent wrong-org payload that
