@@ -12,6 +12,9 @@ import {
   MAX_LOCK_BUSY_RETRIES,
   DOC_PIPELINE_SCOPE,
   PROPOSAL_PIPELINE_SCOPE,
+  LOCK_BUSY_BASE_DELAY_MS,
+  LOCK_BUSY_MAX_DELAY_MS,
+  nextLockBusyDelayMs,
 } from "../runWithOrgLock.js";
 
 function fakeJob(overrides: Partial<Job<{ orgId?: string; _lockBusyRetries?: number }>> = {}): Job<{ orgId?: string; _lockBusyRetries?: number }> {
@@ -58,7 +61,7 @@ describe("runWithOrgLock — B5.8 lock-busy retry", () => {
     expect(queue.add).not.toHaveBeenCalled();
   });
 
-  it("re-enqueues with 5s delay when the lock is busy (instead of silently dropping)", async () => {
+  it("re-enqueues with an exponential+jitter delay when the lock is busy (instead of silently dropping)", async () => {
     withOrgLockMock.mockResolvedValueOnce({ acquired: false });
     const handler = vi.fn();
     const job = fakeJob();
@@ -69,11 +72,14 @@ describe("runWithOrgLock — B5.8 lock-busy retry", () => {
     );
     expect(result).toBeUndefined();
     expect(handler).not.toHaveBeenCalled();
-    expect(queue.add).toHaveBeenCalledWith(
-      "ingest-confluence",
-      { orgId: "org-1", _lockBusyRetries: 1 },
-      { delay: 5000 },
-    );
+    // Retry 1: full-jitter window is [0, 5_000). Don't pin the exact value
+    // (it's randomized); pin the bounds + the payload increment.
+    expect(queue.add).toHaveBeenCalledOnce();
+    const [name, payload, opts] = (queue.add as ReturnType<typeof vi.fn>).mock.calls[0]!;
+    expect(name).toBe("ingest-confluence");
+    expect(payload).toEqual({ orgId: "org-1", _lockBusyRetries: 1 });
+    expect(opts.delay).toBeGreaterThanOrEqual(0);
+    expect(opts.delay).toBeLessThan(5_000);
   });
 
   it("increments the retry counter on each re-enqueue", async () => {
@@ -84,11 +90,12 @@ describe("runWithOrgLock — B5.8 lock-busy retry", () => {
       { scope: "doc-pipeline", job, queueByName: { "confluence-ingestion": queue } },
       vi.fn(),
     );
-    expect(queue.add).toHaveBeenCalledWith(
-      "ingest-confluence",
-      expect.objectContaining({ _lockBusyRetries: 5 }),
-      { delay: 5000 },
-    );
+    // Retry 5: exp = 5_000 × 2^4 = 80_000, capped at 60_000.
+    expect(queue.add).toHaveBeenCalledOnce();
+    const [, payload, opts] = (queue.add as ReturnType<typeof vi.fn>).mock.calls[0]!;
+    expect(payload).toEqual(expect.objectContaining({ _lockBusyRetries: 5 }));
+    expect(opts.delay).toBeGreaterThanOrEqual(0);
+    expect(opts.delay).toBeLessThan(60_000);
   });
 
   it("drops the job (no re-enqueue) once retries exceed MAX_LOCK_BUSY_RETRIES", async () => {
@@ -173,6 +180,80 @@ describe("runWithOrgLock — B5.8 lock-busy retry", () => {
     expect(onDropped).toHaveBeenCalledOnce();
     // No exception propagated — the drop is recorded in logs but the
     // worker keeps running.
+  });
+});
+
+// Exponential backoff + jitter for lock-busy re-enqueues (2026-05-14 P2).
+//
+// Pre-fix: fixed 5s × 12 retries (~60s budget) created synchronized retry
+// storms on webhook batches and exhausted budget while drafter held the
+// proposal scope (3-8 min). New formula: full-jitter exponential capped
+// at 60s, 8 retries → worst-case ~5min. The tests below pin the shape +
+// invariants so a future refactor can't silently widen drops back open.
+describe("nextLockBusyDelayMs (exponential + jitter)", () => {
+  // Inject a deterministic random for upper-bound assertions.
+  const ONE = () => 0.999999;
+  const ZERO = () => 0;
+
+  it("exports the documented constants", () => {
+    expect(LOCK_BUSY_BASE_DELAY_MS).toBe(5_000);
+    expect(LOCK_BUSY_MAX_DELAY_MS).toBe(60_000);
+    expect(MAX_LOCK_BUSY_RETRIES).toBe(8);
+  });
+
+  it("upper bound is base × 2^(retries-1), capped at 60_000", () => {
+    // randFn=0.999999 → floor(0.999999 × upper) ≈ upper-1, so the bound is testable.
+    expect(nextLockBusyDelayMs(1, ONE)).toBe(4_999);   // upper = 5_000
+    expect(nextLockBusyDelayMs(2, ONE)).toBe(9_999);   // upper = 10_000
+    expect(nextLockBusyDelayMs(3, ONE)).toBe(19_999);  // upper = 20_000
+    expect(nextLockBusyDelayMs(4, ONE)).toBe(39_999);  // upper = 40_000
+    expect(nextLockBusyDelayMs(5, ONE)).toBe(59_999);  // upper = min(60_000, 80_000)
+    expect(nextLockBusyDelayMs(6, ONE)).toBe(59_999);  // capped
+    expect(nextLockBusyDelayMs(MAX_LOCK_BUSY_RETRIES, ONE)).toBe(59_999); // capped
+  });
+
+  it("lower bound is always 0 (full jitter, not partial)", () => {
+    for (const r of [1, 2, 3, 5, 8, 20]) {
+      expect(nextLockBusyDelayMs(r, ZERO)).toBe(0);
+    }
+  });
+
+  it("worst-case total wait across all retries is ~5 minutes", () => {
+    // Sum of upper bounds — the absolute ceiling, not a typical run.
+    let total = 0;
+    for (let r = 1; r <= MAX_LOCK_BUSY_RETRIES; r++) {
+      total += nextLockBusyDelayMs(r, ONE);
+    }
+    // 4_999 + 9_999 + 19_999 + 39_999 + 59_999 × 4 = 314_992 ms ≈ 5min 15s
+    expect(total).toBeGreaterThanOrEqual(300_000);  // ≥ 5 min
+    expect(total).toBeLessThan(360_000);            // < 6 min
+  });
+
+  it("never returns a value at or above the per-retry upper bound", () => {
+    // Quick property check: 1000 calls per retry level stay strictly below upper.
+    for (const retries of [1, 2, 5, MAX_LOCK_BUSY_RETRIES]) {
+      const upper = Math.min(LOCK_BUSY_MAX_DELAY_MS, LOCK_BUSY_BASE_DELAY_MS * 2 ** (retries - 1));
+      for (let i = 0; i < 1000; i++) {
+        const v = nextLockBusyDelayMs(retries);
+        expect(v).toBeGreaterThanOrEqual(0);
+        expect(v).toBeLessThan(upper);
+      }
+    }
+  });
+
+  it("spreads jitter across the full window (variance check, not just bounds)", () => {
+    // For retry=3 (upper=20_000), 1000 calls should cover >50% of the range.
+    // Pure-rejection failure mode (all values clustered) would surface here.
+    const samples: number[] = [];
+    for (let i = 0; i < 1000; i++) samples.push(nextLockBusyDelayMs(3));
+    const min = Math.min(...samples);
+    const max = Math.max(...samples);
+    expect(max - min).toBeGreaterThan(10_000);  // >50% of [0, 20_000) range
+  });
+
+  it("returns 0 for retries < 1 (defensive — caller should never pass this)", () => {
+    expect(nextLockBusyDelayMs(0)).toBe(0);
+    expect(nextLockBusyDelayMs(-1)).toBe(0);
   });
 });
 

@@ -28,8 +28,56 @@ export const DOC_PIPELINE_SCOPE = "doc-pipeline";
 //     Keeping them in the SAME scope preserves that guarantee.
 export const PROPOSAL_PIPELINE_SCOPE = "proposal-pipeline";
 
-export const LOCK_BUSY_DELAY_MS = 5_000;
-export const MAX_LOCK_BUSY_RETRIES = 12; // ~60s total backoff before giving up
+// Exponential backoff with full jitter for re-enqueueing lock-busy jobs.
+//
+// Pre-2026-05-14: fixed 5s × 12 retries (~60s total). Two failure modes:
+//  1. Synchronized retry storm — webhook batches re-enqueue in lockstep,
+//     hammering Redis on every 5s tick.
+//  2. 60s wall-clock budget is short — a drafter holding the proposal
+//     scope for 3-8 min exhausts retries before it finishes; the silent-
+//     drop path fires even though waiting longer would have succeeded.
+//
+// Post-fix: exponential with 60s cap + full jitter (Marc Brooker's
+// recommendation). Worst-case total wait is ~5 minutes 15 seconds across
+// 8 retries — long enough to outlast a typical drafter run, with jitter
+// that prevents synchronized re-enqueueing. The visibility primitive
+// (refresh-silent-drop-visibility, shipped 2026-05-14) means the longer
+// wait is no longer user-hostile — the UI shows a banner if we drop.
+//
+// Schedule (jitter-FREE upper bounds; actual delays are uniform [0, cap)):
+//   retry 1 → 5_000ms  | retry 5 → 60_000ms (cap)
+//   retry 2 → 10_000ms | retry 6 → 60_000ms
+//   retry 3 → 20_000ms | retry 7 → 60_000ms
+//   retry 4 → 40_000ms | retry 8 → 60_000ms
+
+export const LOCK_BUSY_BASE_DELAY_MS = 5_000;
+export const LOCK_BUSY_MAX_DELAY_MS = 60_000;
+export const MAX_LOCK_BUSY_RETRIES = 8; // ~5min total worst-case with cap+jitter
+
+/**
+ * Compute the next re-enqueue delay for a lock-busy retry.
+ *
+ * Returns an integer in `[0, upperBound)` where
+ * `upperBound = min(LOCK_BUSY_MAX_DELAY_MS, LOCK_BUSY_BASE_DELAY_MS * 2^(retries-1))`.
+ *
+ * Full jitter (uniform across the whole window) rather than partial
+ * jitter or fixed-fraction so synchronized arrivals decorrelate faster.
+ * `randFn` is injected for deterministic testing.
+ */
+export function nextLockBusyDelayMs(
+  retries: number,
+  randFn: () => number = Math.random,
+): number {
+  if (retries < 1) return 0;
+  const exp = LOCK_BUSY_BASE_DELAY_MS * Math.pow(2, retries - 1);
+  const upper = Math.min(LOCK_BUSY_MAX_DELAY_MS, exp);
+  return Math.floor(randFn() * upper);
+}
+
+/** @deprecated Use `nextLockBusyDelayMs(retries)` — kept for tests that
+ *  asserted the literal pre-2026-05-14 delay value. New code must NOT
+ *  depend on a fixed delay; the retry schedule is exponential + jitter. */
+export const LOCK_BUSY_DELAY_MS = LOCK_BUSY_BASE_DELAY_MS;
 
 export interface RunWithOrgLockOptions {
   scope: string;
@@ -82,14 +130,15 @@ export async function runWithOrgLock<T>(
     }
     return undefined;
   }
+  const delay = nextLockBusyDelayMs(retries);
   await queue.add(
     job.name,
     { ...job.data, _lockBusyRetries: retries },
-    { delay: LOCK_BUSY_DELAY_MS },
+    { delay },
   );
   logger.warn(
-    { orgId, scope, jobId: job.id, jobName: job.name, retries },
-    "Lock busy — re-enqueued with 5s delay",
+    { orgId, scope, jobId: job.id, jobName: job.name, retries, delay },
+    "Lock busy — re-enqueued with exponential+jitter delay",
   );
   return undefined;
 }
