@@ -298,11 +298,21 @@ export async function updatePage(
 // F1 — read the current version number so we can PUT version+1. Returns
 // the version number on success, or { ok: false, status } so callers can
 // distinguish 404 (page deleted) from 401 (auth lost).
+//
+// A1 — also surfaces the Confluence page state (`pageStatus`) so the worker
+// can detect target-state-blocked situations (target already in `draft` /
+// `archived` / `trashed`) before attempting the version+1 PUT. The
+// state is on the wire on every v2 page fetch; we just parse more of it.
+// Distinct field name (`pageStatus`, not `status`) avoids confusion with
+// the HTTP status used on the failure variant.
 export async function getCurrentPageVersion(
   cloudId: string,
   pageId: string,
   token: string,
-): Promise<{ ok: true; version: number; title: string } | { ok: false; status: number }> {
+): Promise<
+  | { ok: true; version: number; title: string; pageStatus: "current" | "archived" | "trashed" }
+  | { ok: false; status: number }
+> {
   const url = `${baseUrl(cloudId)}/wiki/api/v2/pages/${pageId}?body-format=storage`;
   const resp = await fetch(url, {
     headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
@@ -310,8 +320,87 @@ export async function getCurrentPageVersion(
   if (!resp.ok) {
     return { ok: false, status: resp.status };
   }
-  const data = (await resp.json()) as { title: string; version: { number: number } };
-  return { ok: true, version: data.version.number, title: data.title };
+  const data = (await resp.json()) as {
+    title: string;
+    version: { number: number };
+    status?: string;
+  };
+  // The page's lifecycle state (`current` / `archived` / `trashed`). Note:
+  // v2's error message "DRAFT pages do not support multiple versions" is
+  // misleading — that's about an existing DRAFT REVISION sitting on top
+  // of the published page, not the page's lifecycle. We probe for an
+  // existing draft revision via `getExistingDraftRevision` below.
+  // Default to "current" for unknown values so the existing 4xx
+  // classifier remains the backstop.
+  const raw = data.status;
+  const pageStatus: "current" | "draft" | "archived" | "trashed" =
+    raw === "archived" || raw === "trashed" ? raw : "current";
+  return { ok: true, version: data.version.number, title: data.title, pageStatus };
+}
+
+// B1 — proactive `targetMeta` for the proposal detail UI. Composes the
+// existing version + draft-revision probes so callers (API detail
+// route) hit Confluence once per detail-panel open. Returns enough
+// state for the frontend chip to pre-gate the Approve button before
+// any wasted click.
+//
+// `lastEditedAt` is null in v1 — the v2 page-fetch DOES return
+// `version.createdAt` (effectively the last-edited time) but threading
+// it through is a follow-up. The chip's primary signal is
+// `pageStatus` + `hasExistingDraft`, both of which are wired here.
+export async function getPageMetadata(
+  cloudId: string,
+  pageId: string,
+  token: string,
+): Promise<
+  | {
+      ok: true;
+      pageStatus: "current" | "archived" | "trashed";
+      version: number;
+      lastEditedAt: string | null;
+      hasExistingDraft: boolean;
+    }
+  | { ok: false; status: number }
+> {
+  const [versionResult, draftProbe] = await Promise.all([
+    getCurrentPageVersion(cloudId, pageId, token),
+    getExistingDraftRevision(cloudId, pageId, token),
+  ]);
+  if (!versionResult.ok) {
+    return { ok: false, status: versionResult.status };
+  }
+  return {
+    ok: true,
+    pageStatus: versionResult.pageStatus,
+    version: versionResult.version,
+    lastEditedAt: null,
+    hasExistingDraft: draftProbe.exists,
+  };
+}
+
+// A2.b — probe for an existing draft revision on a published page. v2's
+// PUT /pages/{id} with `status: draft` creates a DRAFT revision in a
+// version stream parallel to the published version. If a draft already
+// exists, our write would either fail with 400 ("multiple versions") or
+// would version-conflict; either way, overwriting WIP is the wrong
+// product behaviour. Reviewers must resolve in Confluence first.
+//
+// Implementation: `GET /pages/{id}?status=draft` returns 200 with the
+// draft if one exists, 404 otherwise. No body parsing needed for the
+// existence probe; we just need the status code.
+export async function getExistingDraftRevision(
+  cloudId: string,
+  pageId: string,
+  token: string,
+): Promise<{ exists: boolean }> {
+  const url = `${baseUrl(cloudId)}/wiki/api/v2/pages/${pageId}?status=draft`;
+  const resp = await fetch(url, {
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+  });
+  // 200 → a draft exists. 404 → no draft. Any other code → conservative:
+  // assume no draft so the caller falls through to the existing 4xx
+  // classifier (don't add a new false-positive block surface).
+  return { exists: resp.status === 200 };
 }
 
 function extractCursor(nextUrl: string): string | null {

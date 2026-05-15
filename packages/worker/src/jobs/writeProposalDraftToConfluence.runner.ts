@@ -13,6 +13,7 @@ import type { WriteProposalDraftToConfluencePayload } from "@antatlas/shared";
 import {
   getValidToken,
   getCurrentPageVersion,
+  getExistingDraftRevision,
   updatePage,
 } from "@antatlas/shared";
 
@@ -27,6 +28,7 @@ const logger = pino({ name: "writeProposalDraftToConfluence" });
 const productionConfluence: ConfluenceWriter = {
   getValidToken,
   getCurrentPageVersion,
+  getExistingDraftRevision,
   updatePage,
 };
 

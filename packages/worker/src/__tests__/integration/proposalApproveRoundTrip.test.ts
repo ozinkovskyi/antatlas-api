@@ -18,6 +18,7 @@ vi.mock("@antatlas/shared", async (importOriginal) => {
     // constants) flows through to the real module.
     getValidToken: vi.fn(),
     getCurrentPageVersion: vi.fn(),
+    getExistingDraftRevision: vi.fn(async () => ({ exists: false })),
     updatePage: vi.fn(),
   };
 });
@@ -26,6 +27,7 @@ import { PrismaClient } from "@prisma/client";
 import {
   getValidToken,
   getCurrentPageVersion,
+  getExistingDraftRevision,
   updatePage,
 } from "@antatlas/shared";
 import { writeProposalDraftToConfluence } from "../../jobs/writeProposalDraftToConfluence.js";
@@ -134,6 +136,7 @@ describe.skipIf(SKIP)("Approve → write-back round-trip (F3)", () => {
       ok: true,
       version: 3,
       title: "API Reference",
+      pageStatus: "current",
     });
     vi.mocked(updatePage).mockResolvedValue({
       ok: true,
@@ -150,7 +153,7 @@ describe.skipIf(SKIP)("Approve → write-back round-trip (F3)", () => {
     const outcome = await writeProposalDraftToConfluence(
       {
         prisma,
-        confluence: { getValidToken, getCurrentPageVersion, updatePage },
+        confluence: { getValidToken, getCurrentPageVersion, getExistingDraftRevision, updatePage },
         now: () => new Date(),
         logger,
       },
@@ -209,6 +212,7 @@ describe.skipIf(SKIP)("Approve → write-back round-trip (F3)", () => {
       ok: true,
       version: 4,
       title: "API Reference",
+      pageStatus: "current",
     });
     vi.mocked(updatePage)
       .mockResolvedValueOnce({ ok: false, status: 409, body: null, errorBody: "conflict" })
@@ -227,7 +231,7 @@ describe.skipIf(SKIP)("Approve → write-back round-trip (F3)", () => {
     const outcome = await writeProposalDraftToConfluence(
       {
         prisma,
-        confluence: { getValidToken, getCurrentPageVersion, updatePage },
+        confluence: { getValidToken, getCurrentPageVersion, getExistingDraftRevision, updatePage },
         now: () => new Date(),
         logger,
       },
@@ -267,7 +271,7 @@ describe.skipIf(SKIP)("Approve → write-back round-trip (F3)", () => {
     const outcome = await writeProposalDraftToConfluence(
       {
         prisma,
-        confluence: { getValidToken, getCurrentPageVersion, updatePage },
+        confluence: { getValidToken, getCurrentPageVersion, getExistingDraftRevision, updatePage },
         now: () => new Date(),
         logger,
       },

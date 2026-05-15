@@ -5,6 +5,7 @@ import {
   NotFoundError,
   getValidToken,
   getPageContent,
+  getPageMetadata,
   withEphemeralFetch,
   isFreshnessEligible,
   JOBS,
@@ -35,6 +36,12 @@ const dismissSchema = z.object({
 const PROVIDER_UNSUPPORTED = "provider-unsupported-for-current-body-fetch";
 const CONFLUENCE_NOT_CONNECTED = "confluence-not-connected";
 const CURRENT_BODY_FETCH_FAILED = "current-body-fetch-failed";
+// B1 — `targetMeta` fetch sentinels. Same provider/connection rules as
+// the body-fetch above; an additional sentinel for the fetch itself
+// failing (network / Confluence 5xx). null targetMeta + a sentinel
+// lets the frontend chip degrade gracefully ("Live state unavailable")
+// without the worker losing its A2.b reactive backstop.
+const TARGET_META_FETCH_FAILED = "target-meta-fetch-failed";
 
 export async function proposalsRoutes(fastify: FastifyInstance) {
   fastify.register(async (app) => {
@@ -91,9 +98,23 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
 
         let currentBody: string | null = null;
         let currentBodyError: string | null = null;
+        // B1 — `targetMeta` for the live Confluence-state chip on the
+        // detail panel. Only fetched for OPEN proposals (the state
+        // where Approve matters); skipped otherwise to avoid wasted
+        // calls + audit rows on applied/dismissed/superseded rows.
+        type TargetMeta = {
+          pageStatus: "current" | "archived" | "trashed";
+          version: number;
+          lastEditedAt: string | null;
+          hasExistingDraft: boolean;
+        };
+        let targetMeta: TargetMeta | null = null;
+        let targetMetaError: string | null = null;
+        const shouldFetchTargetMeta = proposal.status === "open";
 
         if (proposal.docSource.provider !== "confluence") {
           currentBodyError = PROVIDER_UNSUPPORTED;
+          if (shouldFetchTargetMeta) targetMetaError = PROVIDER_UNSUPPORTED;
         } else {
           const connection = await prisma.confluenceConnection.findUnique({
             where: { orgId: request.org.id },
@@ -101,31 +122,103 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
           });
           if (!connection) {
             currentBodyError = CONFLUENCE_NOT_CONNECTED;
+            if (shouldFetchTargetMeta) targetMetaError = CONFLUENCE_NOT_CONNECTED;
           } else {
-            try {
-              currentBody = await withEphemeralFetch(
-                {
-                  orgId: request.org.id,
-                  jobId: "api-proposal-detail",
-                  jobName: "api-proposal-detail",
-                  provider: "confluence",
-                  resource: proposal.docSource.externalId,
-                },
-                async () => {
-                  const { token, cloudId } = await getValidToken(request.org.id);
-                  return getPageContent(cloudId, proposal.docSource.externalId, token);
-                },
-                (content) => content,
-              );
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err);
-              fastify.log.warn(
-                { orgId: request.org.id, proposalId: proposal.id, err: msg },
-                "GET /proposals/:id — currentBody fetch failed",
-              );
-              currentBody = null;
-              currentBodyError = CURRENT_BODY_FETCH_FAILED;
-            }
+            // Both fetches go through `withEphemeralFetch` so each call
+            // gets its own audit row. They're independent — Promise.all
+            // parallelizes them so the detail-panel latency is bounded
+            // by max(body, meta), not their sum.
+            const bodyTask = (async () => {
+              try {
+                return await withEphemeralFetch(
+                  {
+                    orgId: request.org.id,
+                    jobId: "api-proposal-detail",
+                    jobName: "api-proposal-detail",
+                    provider: "confluence",
+                    resource: proposal.docSource.externalId,
+                  },
+                  async () => {
+                    const { token, cloudId } = await getValidToken(request.org.id);
+                    return getPageContent(cloudId, proposal.docSource.externalId, token);
+                  },
+                  (content) => content,
+                );
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                fastify.log.warn(
+                  { orgId: request.org.id, proposalId: proposal.id, err: msg },
+                  "GET /proposals/:id — currentBody fetch failed",
+                );
+                currentBodyError = CURRENT_BODY_FETCH_FAILED;
+                return null;
+              }
+            })();
+            const metaTask: Promise<TargetMeta | null> = shouldFetchTargetMeta
+              ? (async () => {
+                  try {
+                    // `withEphemeralFetch` requires the fetcher to
+                    // return a FetchableContent (string|Buffer|null).
+                    // `getPageMetadata` returns a structured object —
+                    // stringify it in the fetcher (the audit row's
+                    // `bytes` then reflects the JSON payload size).
+                    const json = await withEphemeralFetch(
+                      {
+                        orgId: request.org.id,
+                        jobId: "api-proposal-detail-target-meta",
+                        jobName: "api-proposal-detail-target-meta",
+                        provider: "confluence",
+                        resource: proposal.docSource.externalId,
+                      },
+                      async () => {
+                        const { token, cloudId } = await getValidToken(request.org.id);
+                        const meta = await getPageMetadata(
+                          cloudId,
+                          proposal.docSource.externalId,
+                          token,
+                        );
+                        return JSON.stringify(meta);
+                      },
+                      (content) => content,
+                    );
+                    const parsed = JSON.parse(json) as
+                      | {
+                          ok: true;
+                          pageStatus: "current" | "archived" | "trashed";
+                          version: number;
+                          lastEditedAt: string | null;
+                          hasExistingDraft: boolean;
+                        }
+                      | { ok: false; status: number };
+                    if (!parsed.ok) {
+                      // Non-2xx from the page-fetch leg (404 etc).
+                      // Treat as "Live state unavailable" — the
+                      // worker's A2.b backstop will surface the precise
+                      // reason on Approve.
+                      targetMetaError = TARGET_META_FETCH_FAILED;
+                      return null;
+                    }
+                    return {
+                      pageStatus: parsed.pageStatus,
+                      version: parsed.version,
+                      lastEditedAt: parsed.lastEditedAt,
+                      hasExistingDraft: parsed.hasExistingDraft,
+                    };
+                  } catch (err) {
+                    const msg = err instanceof Error ? err.message : String(err);
+                    fastify.log.warn(
+                      { orgId: request.org.id, proposalId: proposal.id, err: msg },
+                      "GET /proposals/:id — targetMeta fetch failed",
+                    );
+                    targetMetaError = TARGET_META_FETCH_FAILED;
+                    return null;
+                  }
+                })()
+              : Promise.resolve(null);
+
+            const [bodyResult, metaResult] = await Promise.all([bodyTask, metaTask]);
+            currentBody = bodyResult;
+            targetMeta = metaResult;
           }
         }
 
@@ -134,6 +227,8 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
           draftBody: proposal.draftBody,
           currentBody,
           currentBodyError,
+          targetMeta,
+          targetMetaError,
         });
       },
     );

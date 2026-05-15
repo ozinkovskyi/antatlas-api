@@ -57,7 +57,14 @@ class FakeConfluence implements ConfluenceWriter {
   }));
 
   getCurrentPageVersion = vi.fn(async (_cloudId: string, _pageId: string, _token: string) => {
-    return { ok: true as const, version: 5, title: "API Reference" };
+    return { ok: true as const, version: 5, title: "API Reference", pageStatus: "current" as const };
+  });
+
+  // A2.b — default: no existing draft revision. Individual tests
+  // override via mockResolvedValueOnce({ exists: true }) when they want
+  // to exercise the draft-blocked branch.
+  getExistingDraftRevision = vi.fn(async (_cloudId: string, _pageId: string, _token: string) => {
+    return { exists: false };
   });
 
   updatePage = vi.fn(async (
@@ -217,18 +224,23 @@ describe("writeProposalDraftToConfluence — happy path (F1)", () => {
     expect(options.throwOnError).toBe(false);
   });
 
-  it("uses the version+1 PUT pattern (version 5 → PUT version=5 + handler adds 1 internally)", async () => {
+  // A2.b — superseded by the new "passes versionNumber=0" test above.
+  // The published page's version (7 here) MUST NOT be passed to
+  // updatePage anymore because draft revisions live in a parallel
+  // version stream and must start at 1. Worker passes 0 always; the
+  // +1 inside updatePage produces version=1 on the wire.
+  it("ignores the published page's version number — always passes 0 to updatePage", async () => {
     const prisma = new FakePrisma();
     const cf = new FakeConfluence();
-    cf.getCurrentPageVersion.mockResolvedValueOnce({ ok: true, version: 7, title: "T" });
+    cf.getCurrentPageVersion.mockResolvedValueOnce({ ok: true, version: 7, title: "T", pageStatus: "current" });
     prisma.proposalsById.set("prop-1", makeProposal());
 
     await writeProposalDraftToConfluence(makeCtx(prisma, cf), "prop-1");
 
     expect(cf.updatePage).toHaveBeenCalled();
-    // updatePage signature is (cloudId, pageId, title, body, versionNumber, token, opts).
     const args = cf.updatePage.mock.calls[0]!;
-    expect(args[4]).toBe(7);
+    // updatePage signature is (cloudId, pageId, title, body, versionNumber, token, opts).
+    expect(args[4]).toBe(0);
   });
 });
 
@@ -354,11 +366,150 @@ describe("writeProposalDraftToConfluence — error branches (F1)", () => {
       WriteProposalDraftRetryable,
     );
     expect(prisma.audits).toHaveLength(1);
-    expect(prisma.audits[0]?.errorMessage).toBe("server-error:500");
+    expect(prisma.audits[0]?.errorMessage).toMatch(/^server-error:500( \| body: boom)?$/);
     // Critically: status is NOT moved off `applying`. The reaper (B4) will
     // clean up if BullMQ exhausts retries; we don't want to drop to `open`
     // and let the UI prompt Retry while a BullMQ retry is queued.
     expect(prisma.updates).toHaveLength(0);
+  });
+
+  // T2 — 4xx client-error: malformed draft body (unbalanced XHTML / unknown
+  // macro / sentinel residue). Retrying with the same body fails identically,
+  // so we flip the row back to `open` and persist the rejected response
+  // body to `applyErrorDetail` so the reviewer can triage WHAT Confluence
+  // objected to. No throw — BullMQ should not retry.
+  it("400 → open + applyError='validation-failed:400' + applyErrorDetail = response body", async () => {
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    const errorBody = '{"errors":[{"title":"Invalid storage format"}]}';
+    cf.updatePage.mockResolvedValueOnce({ ok: false, status: 400, body: null, errorBody });
+    prisma.proposalsById.set("prop-1", makeProposal());
+
+    const out = await writeProposalDraftToConfluence(makeCtx(prisma, cf), "prop-1");
+
+    expect(out.kind).toBe("open");
+    if (out.kind === "open") expect(out.reason).toBe("validation-failed:400");
+    expect(prisma.updates[0]?.data).toMatchObject({
+      status: "open",
+      applyingAt: null,
+      applyError: "validation-failed:400",
+      applyErrorDetail: errorBody,
+    });
+    expect(prisma.audits).toHaveLength(1);
+    expect(prisma.audits[0]?.errorMessage).toMatch(/^validation-failed:400 \| body: /);
+  });
+
+  // A2.b — existing draft revision sitting on top of a published page.
+  // The lifecycle gate doesn't catch this (pageStatus is still "current");
+  // we need a separate probe. Without it, the PUT hits 400 "DRAFT pages
+  // do not support multiple versions".
+  it("existing draft revision (pageStatus='current' + draft probe = exists) → open + applyError='target-state-blocked:draft' + no PUT", async () => {
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    // Default page-version mock returns pageStatus='current'; override
+    // only the draft probe so we exercise the new gate.
+    cf.getExistingDraftRevision.mockResolvedValueOnce({ exists: true });
+    prisma.proposalsById.set("prop-1", makeProposal({ docSource: { id: "ds", externalId: "page-1343490", provider: "confluence", title: "T" } }));
+
+    const out = await writeProposalDraftToConfluence(makeCtx(prisma, cf), "prop-1");
+
+    expect(out.kind).toBe("open");
+    if (out.kind === "open") expect(out.reason).toBe("target-state-blocked:draft");
+    // Critical: no PUT attempted. Writing a second draft revision
+    // would either fail or destroy the user's in-progress work.
+    expect(cf.updatePage).not.toHaveBeenCalled();
+    expect(prisma.updates[0]?.data).toMatchObject({
+      status: "open",
+      applyingAt: null,
+      applyError: "target-state-blocked:draft",
+    });
+    expect(prisma.updates[0]?.data.applyErrorDetail).toMatch(/^https:\/\/.*pageId=page-1343490$/);
+  });
+
+  // A2.b — pin the version=1 contract. The worker must pass 0 to
+  // updatePage so the existing `+1` arithmetic produces version=1 on
+  // the wire. Draft revisions live in a version stream parallel to
+  // the published version; v2 requires the first draft be version 1
+  // regardless of the published page's version.
+  it("happy path: passes versionNumber=0 to updatePage (so +1 → version=1 reaches wire)", async () => {
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    // Mock the published page at version 7 — used to be the value the
+    // worker incremented from. With A2.b it must be IGNORED for the
+    // PUT's version field; the worker passes 0 unconditionally.
+    cf.getCurrentPageVersion.mockResolvedValueOnce({
+      ok: true,
+      version: 7,
+      title: "API Reference",
+      pageStatus: "current",
+    });
+    prisma.proposalsById.set("prop-1", makeProposal());
+
+    await writeProposalDraftToConfluence(makeCtx(prisma, cf), "prop-1");
+
+    expect(cf.updatePage).toHaveBeenCalledTimes(1);
+    // updatePage signature: (cloudId, pageId, title, bodyHtml, versionNumber, token, opts)
+    const args = cf.updatePage.mock.calls[0]!;
+    expect(args[4]).toBe(0);
+  });
+
+  // A2/A3 — target-state-blocked: detect Confluence-side state BEFORE the
+  // PUT. Three subvariants share the same shape; loop through them so a
+  // future state (e.g. "current-stub") would be a one-line addition.
+  for (const blockingState of ["draft", "archived", "trashed"] as const) {
+    it(`getCurrentPageVersion pageStatus='${blockingState}' → open + applyError='target-state-blocked:${blockingState}' + deep-link in detail, no PUT attempted`, async () => {
+      const prisma = new FakePrisma();
+      const cf = new FakeConfluence();
+      cf.getCurrentPageVersion.mockResolvedValueOnce({
+        ok: true,
+        version: 1,
+        title: "T",
+        pageStatus: blockingState,
+      });
+      prisma.proposalsById.set("prop-1", makeProposal({ docSource: { id: "ds", externalId: "page-1343490", provider: "confluence", title: "T" } }));
+
+      const out = await writeProposalDraftToConfluence(makeCtx(prisma, cf), "prop-1");
+
+      expect(out.kind).toBe("open");
+      if (out.kind === "open") expect(out.reason).toBe(`target-state-blocked:${blockingState}`);
+      // The PUT must NOT have been attempted — we abort BEFORE mutating
+      // Confluence state, otherwise an `archived` page might silently
+      // resurface and a `draft` page would have its in-progress edit
+      // destroyed.
+      expect(cf.updatePage).not.toHaveBeenCalled();
+      expect(prisma.updates[0]?.data).toMatchObject({
+        status: "open",
+        applyingAt: null,
+        applyError: `target-state-blocked:${blockingState}`,
+      });
+      // applyErrorDetail must be a URL the reviewer can click straight
+      // to the page in Confluence — the resolution path is human-in-loop.
+      expect(prisma.updates[0]?.data.applyErrorDetail).toMatch(/^https:\/\/.*\/wiki\/pages\/viewpage\.action\?pageId=page-1343490$/);
+      // Audit row written so operators tracking `confluence_write` errors
+      // in SourceFetchAudit see this class.
+      expect(prisma.audits).toHaveLength(1);
+      expect(prisma.audits[0]?.errorMessage).toBe(`target-state-blocked:${blockingState}`);
+    });
+  }
+
+  it("422 → open + applyError='validation-failed:422' + applyErrorDetail truncated to 8000 chars", async () => {
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    const longBody = "x".repeat(10_000);
+    cf.updatePage.mockResolvedValueOnce({ ok: false, status: 422, body: null, errorBody: longBody });
+    prisma.proposalsById.set("prop-1", makeProposal());
+
+    const out = await writeProposalDraftToConfluence(makeCtx(prisma, cf), "prop-1");
+
+    expect(out.kind).toBe("open");
+    if (out.kind === "open") expect(out.reason).toBe("validation-failed:422");
+    expect(prisma.updates[0]?.data).toMatchObject({
+      status: "open",
+      applyError: "validation-failed:422",
+    });
+    // Truncation invariant — defense-in-depth against pathologically large
+    // error bodies; the column is TEXT but we don't want to balloon a row.
+    expect((prisma.updates[0]?.data.applyErrorDetail as string).length).toBe(8000);
   });
 
   it("getValidToken throws → open + applyError='auth-failed'", async () => {

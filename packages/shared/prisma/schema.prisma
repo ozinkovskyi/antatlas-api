@@ -811,7 +811,13 @@ model DocUpdateProposal {
   // Apply error when Confluence write fails or stale-applying reaper fires:
   //   "target-deleted" | "version-conflict" | "auth-failed"
   //   | "rate-limited" | "stuck-applying-reaped"
+  //   | "validation-failed:{status}"  (4xx — body in applyErrorDetail)
   applyError           String?
+  // T2 — Confluence response body (truncated to 8KB) captured when the
+  // write fails with a 4xx client-error. Lets a reviewer see WHAT
+  // Confluence rejected (unbalanced XHTML, unknown macro placeholder,
+  // sentinel residue) without re-running the call manually.
+  applyErrorDetail     String?    @db.Text
 
   // L1 (Post-F3 sprint) — true when the drafter rewrote a macro-bearing
   // page because docSource.allowMacroStrip=true. The diff view renders a

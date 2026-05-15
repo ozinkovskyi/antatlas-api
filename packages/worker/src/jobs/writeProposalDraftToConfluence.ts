@@ -10,6 +10,15 @@
 //           applyError="version-conflict"
 //   401/403 → status="open" + applyError="auth-failed"
 //   429  → status="open" + applyError="rate-limited"
+//   400/422 → status="open" + applyError="validation-failed:{status}"
+//             + applyErrorDetail = response body (≤8KB). Client-error
+//             from a malformed draft — retrying won't help, the body
+//             needs to be regenerated.
+//   Confluence page state ≠ "current" → status="open" + applyError=
+//             "target-state-blocked:{draft|archived|trashed}" +
+//             applyErrorDetail = deep-link to existing page. Detected
+//             BEFORE the PUT so we never mutate Confluence state when
+//             the user has work-in-progress or the page is archived.
 //   5xx  → throw, BullMQ retries
 //
 // Trust invariants enforced here:
@@ -38,7 +47,19 @@ export interface ConfluenceWriter {
     cloudId: string,
     pageId: string,
     token: string,
-  ): Promise<{ ok: true; version: number; title: string } | { ok: false; status: number }>;
+  ): Promise<
+    | { ok: true; version: number; title: string; pageStatus: "current" | "archived" | "trashed" }
+    | { ok: false; status: number }
+  >;
+  // A2.b — probe for an existing draft revision on a published page.
+  // v2's "DRAFT pages" error fires when a draft revision sits on top of
+  // the page even though `pageStatus="current"`. Detected via
+  // `GET /pages/{id}?status=draft` (200 = exists, 404 = absent).
+  getExistingDraftRevision(
+    cloudId: string,
+    pageId: string,
+    token: string,
+  ): Promise<{ exists: boolean }>;
   updatePage(
     cloudId: string,
     pageId: string,
@@ -74,7 +95,12 @@ export type WriteProposalDraftOutcome =
   | {
       kind: "open";
       proposalId: string;
-      reason: "version-conflict" | "auth-failed" | "rate-limited";
+      reason:
+        | "version-conflict"
+        | "auth-failed"
+        | "rate-limited"
+        | `validation-failed:${number}`
+        | `target-state-blocked:${"draft" | "archived" | "trashed"}`;
     }
   | { kind: "noop-not-applying"; proposalId: string; observedStatus: string }
   | { kind: "noop-not-found"; proposalId: string }
@@ -221,6 +247,7 @@ export async function writeProposalDraftToConfluence(
       durationMs: Date.now() - start,
       result: "error",
       errorMessage: "target-deleted",
+      errorBody: writeResult.errorBody,
     });
     ctx.logger.warn({ proposalId }, "writeback.target-deleted");
     return { kind: "superseded", proposalId, reason: "target-deleted" };
@@ -239,6 +266,7 @@ export async function writeProposalDraftToConfluence(
       durationMs: Date.now() - start,
       result: "error",
       errorMessage: `auth-failed:${writeResult.status}`,
+      errorBody: writeResult.errorBody,
     });
     return { kind: "open", proposalId, reason: "auth-failed" };
   }
@@ -256,6 +284,7 @@ export async function writeProposalDraftToConfluence(
       durationMs: Date.now() - start,
       result: "error",
       errorMessage: "rate-limited",
+      errorBody: writeResult.errorBody,
     });
     return { kind: "open", proposalId, reason: "rate-limited" };
   }
@@ -273,8 +302,80 @@ export async function writeProposalDraftToConfluence(
       durationMs: Date.now() - start,
       result: "error",
       errorMessage: "version-conflict",
+      errorBody: writeResult.errorBody,
     });
     return { kind: "open", proposalId, reason: "version-conflict" };
+  }
+
+  // 400/422 — client-error: malformed draft body. Persist the response body
+  // to applyErrorDetail (≤8KB) so the reviewer can see WHAT Confluence
+  // rejected, and flip the row back to "open" so the stuck-applying reaper
+  // doesn't have to sweep it. Don't throw — retrying with the same body is
+  // guaranteed to fail.
+  if (writeResult.kind === "client-error") {
+    const detail = writeResult.errorBody?.slice(0, 8000) ?? null;
+    const applyError = `validation-failed:${writeResult.status}` as const;
+    await ctx.prisma.docUpdateProposal.update({
+      where: { id: proposalId },
+      data: {
+        status: "open",
+        applyingAt: null,
+        applyError,
+        applyErrorDetail: detail,
+      },
+    });
+    await writeAuditRow(ctx, {
+      orgId: proposal.orgId,
+      proposalId,
+      resource: proposal.docSource.externalId,
+      bytes: proposal.draftBody.length,
+      durationMs: Date.now() - start,
+      result: "error",
+      errorMessage: applyError,
+      errorBody: detail,
+    });
+    ctx.logger.warn(
+      { proposalId, status: writeResult.status, bodyPreview: detail?.slice(0, 200) ?? null },
+      "writeback.client-error",
+    );
+    return { kind: "open", proposalId, reason: applyError };
+  }
+
+  // A2 — target-state-blocked: the Confluence page isn't in `current`
+  // state (already a draft, or archived, or trashed). Detected BEFORE
+  // the PUT. Flip the row to `open` and stash a deep-link to the page
+  // in applyErrorDetail so the reviewer can resolve upstream and retry.
+  if (writeResult.kind === "target-state-blocked") {
+    const applyError = `target-state-blocked:${writeResult.confluenceStatus}` as const;
+    // Confluence v2 doesn't expose a clean "draft URL" field in the
+    // page-fetch response — use the canonical pages-view URL. Customers
+    // routinely click these; if Confluence has redirected the page,
+    // their own router resolves to the right place.
+    const detail = `${auth.siteUrl}/wiki/pages/viewpage.action?pageId=${proposal.docSource.externalId}`;
+    await ctx.prisma.docUpdateProposal.update({
+      where: { id: proposalId },
+      data: {
+        status: "open",
+        applyingAt: null,
+        applyError,
+        applyErrorDetail: detail,
+      },
+    });
+    await writeAuditRow(ctx, {
+      orgId: proposal.orgId,
+      proposalId,
+      resource: proposal.docSource.externalId,
+      bytes: proposal.draftBody.length,
+      durationMs: Date.now() - start,
+      result: "error",
+      errorMessage: applyError,
+      errorBody: null,
+    });
+    ctx.logger.warn(
+      { proposalId, confluenceStatus: writeResult.confluenceStatus, link: detail },
+      "writeback.target-state-blocked",
+    );
+    return { kind: "open", proposalId, reason: applyError };
   }
 
   // 5xx (server error) — throw so BullMQ retries. Audit the attempt first.
@@ -286,6 +387,7 @@ export async function writeProposalDraftToConfluence(
     durationMs: Date.now() - start,
     result: "error",
     errorMessage: `server-error:${writeResult.status}`,
+    errorBody: writeResult.errorBody,
   });
   throw new WriteProposalDraftRetryable(
     `Confluence write returned ${writeResult.status} — retrying via BullMQ`,
@@ -298,11 +400,16 @@ export async function writeProposalDraftToConfluence(
 
 type AttemptOutcome =
   | { kind: "ok"; response: { status: number; body: { id: string; title: string; _links: { webui: string } } | null } }
-  | { kind: "deleted"; status: number }
-  | { kind: "version-conflict"; status: number }
-  | { kind: "auth-failed"; status: number }
-  | { kind: "rate-limited"; status: number }
-  | { kind: "server-error"; status: number };
+  | { kind: "deleted"; status: number; errorBody: string | null }
+  | { kind: "version-conflict"; status: number; errorBody: string | null }
+  | { kind: "auth-failed"; status: number; errorBody: string | null }
+  | { kind: "rate-limited"; status: number; errorBody: string | null }
+  | { kind: "client-error"; status: number; errorBody: string | null }
+  | { kind: "server-error"; status: number; errorBody: string | null }
+  | {
+      kind: "target-state-blocked";
+      confluenceStatus: "draft" | "archived" | "trashed";
+    };
 
 async function attemptWrite(params: {
   confluence: ConfluenceWriter;
@@ -315,18 +422,48 @@ async function attemptWrite(params: {
   const { confluence, auth, pageId, bodyHtml, versionMessage, allowRetryOnConflict } = params;
 
   // Read current version. 404 here means the page is gone → superseded.
+  // `getCurrentPageVersion` doesn't surface a response body today; pass null.
   const versionResult = await confluence.getCurrentPageVersion(auth.cloudId, pageId, auth.token);
   if (!versionResult.ok) {
-    return classifyStatus(versionResult.status);
+    return classifyStatus(versionResult.status, null);
   }
 
-  // PUT with our +1 version.
+  // A2 — lifecycle gate (archived/trashed). v2 PUT /pages/{id} would
+  // either fail outright or resurrect a hidden page silently. Don't try.
+  if (versionResult.pageStatus !== "current") {
+    return {
+      kind: "target-state-blocked",
+      confluenceStatus: versionResult.pageStatus,
+    };
+  }
+
+  // A2.b — existing draft-revision gate. v2's "DRAFT pages do not
+  // support multiple versions" error fires when a draft revision sits
+  // on top of the published page (even when pageStatus="current").
+  // Probing `GET /pages/{id}?status=draft` returns 200 if a draft
+  // exists. Writing a second draft would either fail with that 400 or
+  // destroy the user's in-progress work — neither is acceptable.
+  const draftProbe = await confluence.getExistingDraftRevision(
+    auth.cloudId,
+    pageId,
+    auth.token,
+  );
+  if (draftProbe.exists) {
+    return { kind: "target-state-blocked", confluenceStatus: "draft" };
+  }
+
+  // PUT the draft revision. Confluence v2 treats draft revisions as a
+  // version stream parallel to the published version: a NEW draft must
+  // be version 1, NOT `published_version + 1`. `updatePage` internally
+  // adds +1 to whatever we pass, so 0 → 1 reaches the wire. Don't
+  // "fix" this back to `versionResult.version` without also changing
+  // updatePage's arithmetic (a separate refactor — see backlog).
   const writeResult = await confluence.updatePage(
     auth.cloudId,
     pageId,
     versionResult.title,
     bodyHtml,
-    versionResult.version,
+    0,
     auth.token,
     { versionMessage, throwOnError: false },
   );
@@ -340,15 +477,19 @@ async function attemptWrite(params: {
     return attemptWrite({ ...params, allowRetryOnConflict: false });
   }
 
-  return classifyStatus(writeResult.status);
+  return classifyStatus(writeResult.status, writeResult.errorBody);
 }
 
-function classifyStatus(status: number): AttemptOutcome {
-  if (status === 404) return { kind: "deleted", status };
-  if (status === 409) return { kind: "version-conflict", status };
-  if (status === 401 || status === 403) return { kind: "auth-failed", status };
-  if (status === 429) return { kind: "rate-limited", status };
-  return { kind: "server-error", status };
+function classifyStatus(status: number, errorBody: string | null): AttemptOutcome {
+  if (status === 404) return { kind: "deleted", status, errorBody };
+  if (status === 409) return { kind: "version-conflict", status, errorBody };
+  if (status === 401 || status === 403) return { kind: "auth-failed", status, errorBody };
+  if (status === 429) return { kind: "rate-limited", status, errorBody };
+  // 400/422 — client-error: malformed draft body / unknown macro / sentinel
+  // residue. Retrying with the same body will fail identically — surface to
+  // the reviewer via applyErrorDetail.
+  if (status === 400 || status === 422) return { kind: "client-error", status, errorBody };
+  return { kind: "server-error", status, errorBody };
 }
 
 async function writeAuditRow(
@@ -361,8 +502,17 @@ async function writeAuditRow(
     durationMs: number;
     result: "ok" | "empty" | "error";
     errorMessage: string | null;
+    errorBody?: string | null;
   },
 ): Promise<void> {
+  // SourceFetchAudit has no dedicated body column today — concatenate the
+  // (truncated) response body into errorMessage so it survives proposal
+  // reaping for compliance/triage. Body capped to 8KB earlier; cap again
+  // here as defense-in-depth in case a caller forgot.
+  const bodyTrunc = row.errorBody ? row.errorBody.slice(0, 8000) : null;
+  const composedErrorMessage = bodyTrunc
+    ? `${row.errorMessage ?? "error"} | body: ${bodyTrunc}`
+    : row.errorMessage;
   try {
     await ctx.prisma.sourceFetchAudit.create({
       data: {
@@ -374,7 +524,7 @@ async function writeAuditRow(
         bytes: row.bytes,
         durationMs: row.durationMs,
         result: row.result,
-        errorMessage: row.errorMessage,
+        errorMessage: composedErrorMessage,
         retainedUntil: null,
       },
     });
