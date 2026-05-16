@@ -49,8 +49,21 @@ start_service() {
   # Append to log so history is preserved; rotate manually if needed
   # shellcheck disable=SC2086
   nohup $CMD >> "$LOG_FILE" 2>&1 &
-  echo $! > "$PID_FILE"
-  echo "$SERVICE started (PID $!), logging to $LOG_FILE"
+  local pid=$!
+  echo "$pid" > "$PID_FILE"
+  # S4.2 — verify the process is still alive after 2s. Without this,
+  # a crash-on-boot (EADDRINUSE, missing build, config error)
+  # silently exits while the script reports green. That's exactly
+  # the failure mode that produced today's stale-process confusion.
+  sleep 2
+  if ! kill -0 "$pid" 2>/dev/null; then
+    echo "✗ $SERVICE failed to start (PID $pid died within 2s)" >&2
+    echo "--- last 20 lines of $LOG_FILE ---" >&2
+    tail -n 20 "$LOG_FILE" >&2
+    rm -f "$PID_FILE"
+    exit 1
+  fi
+  echo "$SERVICE started (PID $pid), logging to $LOG_FILE"
 }
 
 status_service() {
