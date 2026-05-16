@@ -220,4 +220,46 @@ new Worker(
 // Start scheduled jobs (nightly sync)
 await setupScheduler(connection);
 
+// S3.4 — publish this process's identity (pid + git sha + started-at)
+// so the API's /health/worker endpoint can surface deploy state on the
+// dashboard. Best-effort: a redis hiccup here shouldn't prevent the
+// worker from accepting jobs.
+try {
+  const { writeWorkerHealthBoot } = await import("./workerHealth.js");
+  const record = await writeWorkerHealthBoot();
+  logger.info({ ...record }, "Worker health published");
+} catch (err) {
+  logger.error({ err }, "Worker health publish failed — continuing boot");
+}
+
 logger.info("Worker started. Listening for jobs on all queues...");
+
+// S3.3 — graceful shutdown. Without this, SIGTERM (from `service.sh
+// stop`/`restart`) leaves orgLock keys in redis holding the org's
+// ingest chain for the full TTL window. The 2-min default TTL is the
+// SIGKILL floor; SIGTERM hook brings it to ~0. Idempotent: a second
+// signal is no-op because shuttingDown short-circuits.
+let shuttingDown = false;
+async function shutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  try {
+    const { releaseAllHeldLocks, heldLocksCount } = await import("./orgLock.js");
+    const heldBefore = heldLocksCount();
+    const released = await releaseAllHeldLocks();
+    logger.info({ signal, heldBefore, released }, "Worker shutdown — released org locks");
+  } catch (err) {
+    logger.error({ err, signal }, "Worker shutdown — releaseAllHeldLocks failed");
+  }
+  // S3.4 — clear the health key so the API surfaces "Worker offline".
+  // Independent try/catch: a failure to clear must not abort exit.
+  try {
+    const { clearWorkerHealth } = await import("./workerHealth.js");
+    await clearWorkerHealth();
+  } catch (err) {
+    logger.error({ err, signal }, "Worker shutdown — clearWorkerHealth failed");
+  }
+  process.exit(0);
+}
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));

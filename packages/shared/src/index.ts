@@ -12,6 +12,7 @@ export * from "./utils/classifyPath.js";
 export * from "./utils/structuralFingerprint.js";
 export * from "./utils/commitKind.js";
 export * from "./utils/stripCodeFences.js";
+export * from "./utils/processInfo.js";
 
 // Matching
 export * from "./matching/match_decision_engine.js";

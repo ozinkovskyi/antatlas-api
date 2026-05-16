@@ -8,6 +8,12 @@ const mockPrisma = vi.hoisted(() => ({
       Promise.resolve({ id: `evt-${data.commitSha}` }),
     ),
   },
+  // S1.5 — affectedPagesForCommit walks File → DocCodeRef → page id.
+  // Default: empty results (no file→doc linkage), so the new
+  // COMPUTE_FRESHNESS enqueue branch stays dormant in baseline tests.
+  // Specific tests override to exercise the new branch.
+  file: { findMany: vi.fn().mockResolvedValue([]) },
+  docCodeRef: { findMany: vi.fn().mockResolvedValue([]) },
 }));
 
 vi.mock("@prisma/client", () => ({
@@ -84,7 +90,7 @@ describe("backfillRepoChangeEvents (P1.2d)", () => {
 
     const result = await backfillRepoChangeEvents("ghs_token", REPO);
 
-    expect(result).toEqual({ inserted: 2, alreadyPresent: 0, classifyEnqueued: 2, walked: 2 });
+    expect(result).toEqual({ inserted: 2, alreadyPresent: 0, classifyEnqueued: 2, walked: 2, freshnessEnqueued: 0 });
 
     const created = mockPrisma.repoChangeEvent.create.mock.calls.map((c) => c[0].data);
     expect(created).toHaveLength(2);
@@ -237,7 +243,7 @@ describe("backfillRepoChangeEvents (P1.2d)", () => {
 
     const result = await backfillRepoChangeEvents("ghs_token", REPO);
 
-    expect(result).toEqual({ inserted: 0, alreadyPresent: 0, classifyEnqueued: 0, walked: 0 });
+    expect(result).toEqual({ inserted: 0, alreadyPresent: 0, classifyEnqueued: 0, walked: 0, freshnessEnqueued: 0 });
     expect(mockGetCommitDetail).not.toHaveBeenCalled();
     expect(mockPrisma.repoChangeEvent.create).not.toHaveBeenCalled();
   });
@@ -393,5 +399,73 @@ describe("backfillRepoChangeEvents (P1.2d)", () => {
       { sha: "c2", headline: null, kind: null },
       { sha: "c3", headline: "x".repeat(200), kind: null },
     ]);
+  });
+
+  // S1.5 — Refresh-button + nightly-cron ingest path triggers targeted
+  // COMPUTE_FRESHNESS for the union of pages whose linked code just
+  // changed. Without this, the dashboard's freshness state never
+  // moved off "stale" on a code-only change in dev (webhooks can't
+  // reach localhost).
+  describe("S1.5 — targeted freshness recompute", () => {
+    it("enqueues ONE COMPUTE_FRESHNESS for the union of pages across all newly-inserted commits", async () => {
+      mockListCommits.mockResolvedValue([
+        commit("c1", "2026-04-29T00:00:00Z"),
+        commit("c2", "2026-04-30T00:00:00Z"),
+      ]);
+      mockGetCommitDetail
+        .mockResolvedValueOnce(detail("c1", [{ filename: "src/router.go", status: "modified" }]))
+        .mockResolvedValueOnce(detail("c2", [{ filename: "src/handler.go", status: "added" }]));
+      // Two files in DB matching the changed paths.
+      mockPrisma.file.findMany.mockResolvedValueOnce([{ id: "f1" }, { id: "f2" }]);
+      // Both files reference the same page (deduplicated) + a second page.
+      mockPrisma.docCodeRef.findMany.mockResolvedValueOnce([
+        { pageId: "page-A" },
+        { pageId: "page-A" },
+        { pageId: "page-B" },
+      ]);
+
+      const result = await backfillRepoChangeEvents("ghs_token", REPO);
+
+      expect(result.freshnessEnqueued).toBe(2);
+      // EXACTLY one compute-freshness enqueue (per S1.3's dedup invariant).
+      const freshnessCalls = mockQueueAdd.mock.calls.filter((c) => c[0] === "compute-freshness");
+      expect(freshnessCalls).toHaveLength(1);
+      expect(freshnessCalls[0]![1]).toEqual({
+        orgId: "org-1",
+        pageIds: expect.arrayContaining(["page-A", "page-B"]),
+      });
+    });
+
+    it("does NOT enqueue COMPUTE_FRESHNESS when no changed paths link to docs", async () => {
+      // Default mocks: file.findMany / docCodeRef.findMany return [].
+      mockListCommits.mockResolvedValue([commit("c1", "2026-04-29T00:00:00Z")]);
+      mockGetCommitDetail.mockResolvedValue(
+        detail("c1", [{ filename: "unrelated/file.md", status: "modified" }]),
+      );
+
+      const result = await backfillRepoChangeEvents("ghs_token", REPO);
+
+      expect(result.freshnessEnqueued).toBe(0);
+      expect(mockQueueAdd.mock.calls.find((c) => c[0] === "compute-freshness")).toBeUndefined();
+    });
+
+    it("excludes `removed` paths from the affected-pages lookup (a removed file can't reference a doc)", async () => {
+      mockListCommits.mockResolvedValue([commit("c1", "2026-04-29T00:00:00Z")]);
+      mockGetCommitDetail.mockResolvedValue(
+        detail("c1", [
+          { filename: "src/new.go", status: "added" },
+          { filename: "src/old.go", status: "removed" },
+          { filename: "src/changed.go", status: "modified" },
+        ]),
+      );
+      mockPrisma.file.findMany.mockResolvedValueOnce([]);
+
+      await backfillRepoChangeEvents("ghs_token", REPO);
+
+      // The query that resolves File rows uses `path: { in: [...] }`.
+      const fileCall = mockPrisma.file.findMany.mock.calls[0]![0];
+      expect(fileCall.where.path.in).toEqual(expect.arrayContaining(["src/new.go", "src/changed.go"]));
+      expect(fileCall.where.path.in).not.toContain("src/old.go");
+    });
   });
 });

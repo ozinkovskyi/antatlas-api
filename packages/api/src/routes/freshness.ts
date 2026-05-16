@@ -776,11 +776,36 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         select: { installationId: true },
       });
       if (githubConn) {
-        await githubQueue.add(JOBS.INGEST_REPOS, {
-          orgId: request.org.id,
-          installationId: Number(githubConn.installationId),
+        // S3.2 — already_running dedup for GitHub. Rapid Refresh clicks
+        // each enqueueing a fresh INGEST_REPOS pollute the queue with
+        // jobs that all serialize on the same org-lock + exhaust the
+        // 9-retry cap. Mirror the Confluence dedup pattern: check for
+        // an active org-scoped syncJob first; if found, skip the
+        // enqueue. Response shape unchanged (still 202).
+        const activeGithubSync = await prisma.syncJob.findFirst({
+          where: { orgId: request.org.id, scope: "org", status: "active" },
+          select: { id: true },
         });
+        if (!activeGithubSync) {
+          await githubQueue.add(JOBS.INGEST_REPOS, {
+            orgId: request.org.id,
+            installationId: Number(githubConn.installationId),
+          });
+        }
       }
+
+      // S3.1 — catch-up freshness recompute. Without this, any commit
+      // that was inserted by a prior worker generation (e.g. before a
+      // restart, or before S1.5 shipped) never triggers freshness —
+      // and the dashboard silently displays stale state. Always-enqueue
+      // closes that hole. Delayed 60s so ingest chains land first;
+      // runWithOrgLock(DOC_PIPELINE_SCOPE) collapses concurrent runs.
+      // No `pageIds` → org-wide recompute over current DB state.
+      await freshnessQueue.add(
+        JOBS.COMPUTE_FRESHNESS,
+        { orgId: request.org.id },
+        { delay: 60_000 },
+      );
 
       return reply.code(202).send({ status: "refresh_started" });
     });

@@ -31,7 +31,13 @@ vi.mock("ioredis", () => ({
 
 (globalThis as unknown as { __orgLockStore: Map<string, string> }).__orgLockStore = redisStore;
 
-import { withOrgLock } from "../orgLock.js";
+import {
+  withOrgLock,
+  acquireOrgLock,
+  releaseOrgLock,
+  releaseAllHeldLocks,
+  heldLocksCount,
+} from "../orgLock.js";
 
 describe("orgLock", () => {
   beforeEach(() => {
@@ -124,5 +130,59 @@ describe("orgLock", () => {
 
     releaseA();
     await a;
+  });
+
+  // S3.3 — process-level lock registry + releaseAllHeldLocks. Powers
+  // the worker's SIGTERM handler so a graceful shutdown releases every
+  // org-lock this process is currently holding, preventing the
+  // "phantom-lock 10-min window after restart" failure mode where
+  // queued jobs all hit the lock-busy retry cap.
+  describe("held-locks registry + releaseAllHeldLocks (S3.3)", () => {
+    beforeEach(async () => {
+      // Bleach the in-module registry by releasing whatever lingered
+      // from a prior test. Idempotent — empty registry is a no-op.
+      await releaseAllHeldLocks();
+    });
+
+    it("acquireOrgLock records the lock in the registry; releaseOrgLock clears it", async () => {
+      expect(heldLocksCount()).toBe(0);
+      const token = await acquireOrgLock("org-1", "ingest");
+      expect(token).toBeTruthy();
+      expect(heldLocksCount()).toBe(1);
+      await releaseOrgLock("org-1", "ingest", token!);
+      expect(heldLocksCount()).toBe(0);
+    });
+
+    it("registry does NOT grow when acquireOrgLock fails (lock already held)", async () => {
+      const tokenA = await acquireOrgLock("org-1", "ingest");
+      expect(heldLocksCount()).toBe(1);
+      // Second acquire on the same key fails (NX), should not bump count.
+      const tokenB = await acquireOrgLock("org-1", "ingest");
+      expect(tokenB).toBeNull();
+      expect(heldLocksCount()).toBe(1);
+      await releaseOrgLock("org-1", "ingest", tokenA!);
+    });
+
+    it("releaseAllHeldLocks releases every held lock + returns the count", async () => {
+      await acquireOrgLock("org-1", "ingest");
+      await acquireOrgLock("org-1", "compute");
+      await acquireOrgLock("org-2", "ingest");
+      expect(heldLocksCount()).toBe(3);
+
+      const released = await releaseAllHeldLocks();
+
+      expect(released).toBe(3);
+      expect(heldLocksCount()).toBe(0);
+      // All keys gone from the redis-mock store — next acquireOrgLock
+      // on any of them should succeed.
+      const reacquire = await acquireOrgLock("org-1", "ingest");
+      expect(reacquire).toBeTruthy();
+    });
+
+    it("releaseAllHeldLocks is a no-op (returns 0) when no locks are held", async () => {
+      expect(heldLocksCount()).toBe(0);
+      const released = await releaseAllHeldLocks();
+      expect(released).toBe(0);
+    });
   });
 });

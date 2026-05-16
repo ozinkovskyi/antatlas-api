@@ -1,4 +1,4 @@
-import { vi, describe, it, expect } from "vitest";
+import { vi, describe, it, expect, beforeEach } from "vitest";
 
 vi.mock("@prisma/client", () => {
   const m = {
@@ -39,6 +39,79 @@ describe("GET /health", () => {
     const body = JSON.parse(res.body);
     expect(body.status).toBe("ok");
     expect(body.timestamp).toBeDefined();
+    await app.close();
+  });
+});
+
+// S3.4 — Worker version chip surface. /api/v1/health/worker reads the
+// redis key the worker writes on boot and returns it alongside the
+// API's own identity. The frontend uses this to render a chip that
+// goes amber on `worker.gitSha !== api.gitSha` (deploy skew).
+describe("GET /api/v1/health/worker", () => {
+  beforeEach(() => {
+    redisMock.set.mockReset();
+    redisMock.get.mockReset();
+    redisMock.del.mockReset();
+  });
+
+  it("returns api identity + worker record when worker is online", async () => {
+    redisMock.get.mockResolvedValueOnce(
+      JSON.stringify({ pid: 12345, gitSha: "abc1234", startedAt: "2026-05-16T10:00:00.000Z" }),
+    );
+
+    const app = await buildTestServer();
+    const res = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.worker).toEqual({
+      pid: 12345,
+      gitSha: "abc1234",
+      startedAt: "2026-05-16T10:00:00.000Z",
+    });
+    expect(body.api).toMatchObject({
+      pid: expect.any(Number),
+      gitSha: expect.any(String),
+      startedAt: expect.any(String),
+    });
+    expect(redisMock.get).toHaveBeenCalledWith("antatlas:worker:health");
+    await app.close();
+  });
+
+  it("returns worker:null when the key is missing (worker offline)", async () => {
+    redisMock.get.mockResolvedValueOnce(null);
+
+    const app = await buildTestServer();
+    const res = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.worker).toBeNull();
+    expect(body.api.pid).toBe(process.pid);
+    await app.close();
+  });
+
+  it("returns worker:null when the key contains malformed JSON (defense in depth)", async () => {
+    redisMock.get.mockResolvedValueOnce("not-json");
+
+    const app = await buildTestServer();
+    const res = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.worker).toBeNull();
+    await app.close();
+  });
+
+  it("returns worker:null on redis read failure (must not 500 a UI poll)", async () => {
+    redisMock.get.mockRejectedValueOnce(new Error("ECONNREFUSED"));
+
+    const app = await buildTestServer();
+    const res = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.worker).toBeNull();
     await app.close();
   });
 });

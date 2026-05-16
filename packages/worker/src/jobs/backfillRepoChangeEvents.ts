@@ -9,7 +9,8 @@ import {
   truncateCommitHeadline,
 } from "@antatlas/shared";
 import { listCommits, getCommitDetail } from "../integrations/github.client.js";
-import { webhookQueue } from "../queues.js";
+import { webhookQueue, freshnessQueue } from "../queues.js";
+import { affectedPagesForCommit } from "./affectedPagesForCommit.js";
 
 const prisma = new PrismaClient();
 const logger = pino({ name: "backfillRepoChangeEvents" });
@@ -62,6 +63,8 @@ export interface BackfillResult {
   alreadyPresent: number;
   classifyEnqueued: number;
   walked: number;
+  /** S1.5 — pages for which a targeted COMPUTE_FRESHNESS was enqueued. */
+  freshnessEnqueued: number;
 }
 
 export interface BackfillOptions {
@@ -78,7 +81,7 @@ export async function backfillRepoChangeEvents(
   const [owner] = repo.fullName.split("/");
   if (!owner) {
     logger.warn({ repoId: repo.id, fullName: repo.fullName }, "Cannot parse owner");
-    return { inserted: 0, alreadyPresent: 0, classifyEnqueued: 0, walked: 0 };
+    return { inserted: 0, alreadyPresent: 0, classifyEnqueued: 0, walked: 0, freshnessEnqueued: 0 };
   }
 
   // Find the most recent existing event for this repo. New commits since
@@ -112,6 +115,13 @@ export async function backfillRepoChangeEvents(
   let inserted = 0;
   let alreadyPresent = 0;
   let classifyEnqueued = 0;
+  // S1.5 — accumulate touched paths across ALL newly-inserted commits so
+  // we can fire ONE targeted COMPUTE_FRESHNESS at the end of the walk,
+  // covering the union of pages whose linked code just changed. Mirrors
+  // the push-webhook chain (processPushEvent.ts) but for the
+  // Refresh-button / nightly-cron ingest path. `removed` paths
+  // intentionally excluded — a removed file can't reference a doc.
+  const touchedPaths = new Set<string>();
 
   // Throttle progress callbacks: only fire when the fraction has advanced
   // by at least PROGRESS_STEP (or on first/last commit). 50 commits * 5%
@@ -202,6 +212,9 @@ export async function backfillRepoChangeEvents(
         const kind = statusToChangeKind(f.status);
         if (!kind) continue;
         paths.push({ path: f.filename, changeKind: kind });
+        // S1.5 — feed the cross-commit touched-paths set, excluding
+        // `removed` (those can't possibly reference a doc anymore).
+        if (kind !== "removed") touchedPaths.add(f.filename);
       }
 
       if (paths.length > 0) {
@@ -221,6 +234,33 @@ export async function backfillRepoChangeEvents(
     }
   }
 
+  // S1.5 — after the commit-walk loop, enqueue ONE targeted
+  // COMPUTE_FRESHNESS for the union of pages whose linked code just
+  // changed. Without this, the Refresh-button / nightly-cron ingest
+  // path silently skipped freshness recompute (only the webhook path
+  // triggered it, via processPushEvent — but webhooks can't reach
+  // localhost in dev, so the dashboard's freshness state never moved
+  // off "stale" without a manual nudge).
+  let freshnessEnqueued = 0;
+  if (touchedPaths.size > 0) {
+    const affectedPageIds = await affectedPagesForCommit({
+      prisma,
+      repoId: repo.id,
+      changedPaths: [...touchedPaths],
+    });
+    if (affectedPageIds.length > 0) {
+      await freshnessQueue.add(JOBS.COMPUTE_FRESHNESS, {
+        orgId: repo.orgId,
+        pageIds: affectedPageIds,
+      });
+      freshnessEnqueued = affectedPageIds.length;
+      logger.info(
+        { orgId: repo.orgId, repoId: repo.id, pageIds: affectedPageIds, count: affectedPageIds.length },
+        "Enqueued targeted freshness recompute for ingest-affected pages",
+      );
+    }
+  }
+
   logger.info(
     {
       repoId: repo.id,
@@ -229,9 +269,10 @@ export async function backfillRepoChangeEvents(
       inserted,
       alreadyPresent,
       classifyEnqueued,
+      freshnessEnqueued,
     },
     "Backfill complete",
   );
 
-  return { inserted, alreadyPresent, classifyEnqueued, walked: commits.length };
+  return { inserted, alreadyPresent, classifyEnqueued, walked: commits.length, freshnessEnqueued };
 }

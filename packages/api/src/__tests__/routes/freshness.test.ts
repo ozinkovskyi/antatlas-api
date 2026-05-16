@@ -25,6 +25,11 @@ const mockPrisma = vi.hoisted(() => ({
   slackConnection: { upsert: vi.fn(), findFirst: vi.fn() },
   champion: { create: vi.fn(), delete: vi.fn(), findMany: vi.fn() },
   gitHubConnection: { findFirst: vi.fn(), findUnique: vi.fn(), upsert: vi.fn() },
+  // S3.2 — already_running dedup checks for an active org-scoped syncJob
+  // before enqueueing a new INGEST_REPOS. Default mock returns null
+  // (no active sync) so the new dedup branch stays dormant in baseline
+  // tests; the S3.2 case overrides this to return an active job.
+  syncJob: { findFirst: vi.fn().mockResolvedValue(null) },
   confluenceConnection: { findFirst: vi.fn(), findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
   // P1.4d — evidence-resolution reads on the freshness detail endpoint.
   repoChangeEvent: { findMany: vi.fn().mockResolvedValue([]) },
@@ -955,6 +960,54 @@ describe("POST /api/v1/freshness/refresh", () => {
     expect(res.statusCode).toBe(202);
     expect(queueMocks.confluenceQueueAdd).toHaveBeenCalledTimes(1);
     expect(queueMocks.githubQueueAdd).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  // S3.1 — every Refresh enqueues a delayed catch-up COMPUTE_FRESHNESS
+  // so deploy-skew + missed-event scenarios don't leave the dashboard
+  // permanently stale. The 60s delay lets the ingest chains land first.
+  it("enqueues a delayed org-wide COMPUTE_FRESHNESS on every Refresh (catch-up)", async () => {
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({ id: "cc-1" });
+    mockPrisma.confluenceConnection.updateMany.mockResolvedValue({ count: 1 });
+    mockPrisma.gitHubConnection.findUnique.mockResolvedValue(null);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({ method: "POST", url: "/api/v1/freshness/refresh" });
+
+    expect(queueMocks.freshnessQueueAdd).toHaveBeenCalledTimes(1);
+    const [jobName, payload, opts] = queueMocks.freshnessQueueAdd.mock.calls[0]!;
+    expect(jobName).toBe("compute-freshness");
+    expect(payload).toEqual({ orgId: "org-1" });
+    // Delay must be at least 30s — loose lower bound to allow a future
+    // tweak from 60s to e.g. 45s without breaking the test.
+    expect(opts.delay).toBeGreaterThanOrEqual(30_000);
+    await app.close();
+  });
+
+  // S3.2 — when an active org-scoped syncJob already exists, the route
+  // skips the INGEST_REPOS enqueue (no queue pollution from rapid
+  // clicks). Confluence enqueue + catch-up freshness still fire so the
+  // user-visible behavior is honest.
+  it("skips INGEST_REPOS enqueue when an org-scoped sync is already active (dedup)", async () => {
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({ id: "cc-1" });
+    mockPrisma.confluenceConnection.updateMany.mockResolvedValue({ count: 1 });
+    mockPrisma.gitHubConnection.findUnique.mockResolvedValue({ installationId: BigInt(123456) });
+    mockPrisma.syncJob.findFirst.mockResolvedValue({ id: "existing-active-job" });
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "POST", url: "/api/v1/freshness/refresh" });
+
+    expect(res.statusCode).toBe(202);
+    expect(queueMocks.githubQueueAdd).not.toHaveBeenCalled();
+    expect(queueMocks.confluenceQueueAdd).toHaveBeenCalledTimes(1);
+    // The catch-up freshness still fires even when github dedupes —
+    // user-facing intent ("recompute everything") doesn't change.
+    expect(queueMocks.freshnessQueueAdd).toHaveBeenCalledTimes(1);
+    // Verify the dedup query is scoped to the right org + active status.
+    expect(mockPrisma.syncJob.findFirst).toHaveBeenCalledWith({
+      where: { orgId: "org-1", scope: "org", status: "active" },
+      select: { id: true },
+    });
     await app.close();
   });
 });
