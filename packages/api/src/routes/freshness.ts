@@ -9,7 +9,7 @@ import {
   STUCK_SYNC_AFTER_MS,
 } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
-import { confluenceQueue, githubQueue, freshnessQueue } from "../services/queue.service.js";
+import { confluenceQueue, githubQueue, freshnessQueue, validateIngestReposPayload } from "../services/queue.service.js";
 
 const prisma = new PrismaClient();
 
@@ -787,10 +787,24 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
           select: { id: true },
         });
         if (!activeGithubSync) {
-          await githubQueue.add(JOBS.INGEST_REPOS, {
+          // Create the syncJob row + pass its id to the worker so
+          // /api/v1/github/last-sync's `activeJob.progress` ticks
+          // up as repos are walked. Without this, the FreshnessPage
+          // stepper sits at "GitHub 0%" for the full ingest even
+          // though the worker is actively making progress. Pattern
+          // mirrored from the Settings-page "Re-sync GitHub" path
+          // (github.ts:254-268), which is the only other writer
+          // for this row today.
+          const syncJob = await prisma.syncJob.create({
+            data: { orgId: request.org.id, scope: "org" },
+          });
+          const enqueuePayload = {
             orgId: request.org.id,
             installationId: Number(githubConn.installationId),
-          });
+            syncJobId: syncJob.id,
+          };
+          validateIngestReposPayload(enqueuePayload);
+          await githubQueue.add(JOBS.INGEST_REPOS, enqueuePayload);
         }
       }
 

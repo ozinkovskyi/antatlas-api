@@ -29,7 +29,14 @@ const mockPrisma = vi.hoisted(() => ({
   // before enqueueing a new INGEST_REPOS. Default mock returns null
   // (no active sync) so the new dedup branch stays dormant in baseline
   // tests; the S3.2 case overrides this to return an active job.
-  syncJob: { findFirst: vi.fn().mockResolvedValue(null) },
+  syncJob: {
+    findFirst: vi.fn().mockResolvedValue(null),
+    // The route now creates a syncJob row before enqueueing
+    // INGEST_REPOS so the worker can update progress and the
+    // FreshnessPage stepper actually moves. Default returns a
+    // stable id; per-test cases can override.
+    create: vi.fn().mockResolvedValue({ id: "new-sync-job-id" }),
+  },
   confluenceConnection: { findFirst: vi.fn(), findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
   // P1.4d — evidence-resolution reads on the freshness detail endpoint.
   repoChangeEvent: { findMany: vi.fn().mockResolvedValue([]) },
@@ -61,6 +68,9 @@ vi.mock("../../services/queue.service.js", () => ({
   llmQueue: { add: vi.fn(), close: vi.fn() },
   webhookQueue: { add: vi.fn(), close: vi.fn() },
   freshnessQueue: { add: queueMocks.freshnessQueueAdd, close: vi.fn() },
+  // No-op in tests — corruption guard is exercised by its own
+  // unit tests at services/queue.service.test.ts.
+  validateIngestReposPayload: vi.fn(),
 }));
 
 const redisMock = vi.hoisted(() => ({ set: vi.fn(), get: vi.fn(), del: vi.fn(), quit: vi.fn() }));
@@ -939,10 +949,36 @@ describe("POST /api/v1/freshness/refresh", () => {
     expect(queueMocks.confluenceQueueAdd).toHaveBeenCalledTimes(1);
     expect(queueMocks.confluenceQueueAdd.mock.calls[0]?.[1]).toEqual({ orgId: "org-1" });
     expect(queueMocks.githubQueueAdd).toHaveBeenCalledTimes(1);
+    // The payload now includes syncJobId — the route creates a
+    // syncJob row before enqueueing so the worker can write
+    // progress updates. Without this the FreshnessPage stepper
+    // sits at "GitHub 0%" for the full ingest.
     expect(queueMocks.githubQueueAdd.mock.calls[0]?.[1]).toEqual({
       orgId: "org-1",
       installationId: 123456,
+      syncJobId: "new-sync-job-id",
     });
+    expect(mockPrisma.syncJob.create).toHaveBeenCalledWith({
+      data: { orgId: "org-1", scope: "org" },
+    });
+    await app.close();
+  });
+
+  it("does NOT create a syncJob row when the dedup short-circuits the GitHub enqueue", async () => {
+    // Guard against the regression: if we create the row even
+    // when we're skipping the enqueue, the row sits orphaned in
+    // `active` until the reaper runs — exactly the failure mode
+    // that produced "GitHub 0%" for 30 min today.
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({ id: "cc-1" });
+    mockPrisma.confluenceConnection.updateMany.mockResolvedValue({ count: 1 });
+    mockPrisma.gitHubConnection.findUnique.mockResolvedValue({ installationId: BigInt(123456) });
+    mockPrisma.syncJob.findFirst.mockResolvedValue({ id: "existing-active-job" });
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({ method: "POST", url: "/api/v1/freshness/refresh" });
+
+    expect(queueMocks.githubQueueAdd).not.toHaveBeenCalled();
+    expect(mockPrisma.syncJob.create).not.toHaveBeenCalled();
     await app.close();
   });
 
