@@ -9,7 +9,7 @@ import {
   STUCK_SYNC_AFTER_MS,
 } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
-import { confluenceQueue } from "../services/queue.service.js";
+import { confluenceQueue, githubQueue, freshnessQueue } from "../services/queue.service.js";
 
 const prisma = new PrismaClient();
 
@@ -766,8 +766,72 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
       }
 
       await confluenceQueue.add(JOBS.INGEST_CONFLUENCE, { orgId: request.org.id });
+
+      // S1.1 — Refresh = full refresh. Also enqueue GitHub ingest so a
+      // user click pulls new commits, not just Confluence pages. Skip
+      // silently if the org never connected GitHub; the Confluence
+      // refresh still proceeds and the response shape stays unchanged.
+      const githubConn = await prisma.gitHubConnection.findUnique({
+        where: { orgId: request.org.id },
+        select: { installationId: true },
+      });
+      if (githubConn) {
+        await githubQueue.add(JOBS.INGEST_REPOS, {
+          orgId: request.org.id,
+          installationId: Number(githubConn.installationId),
+        });
+      }
+
       return reply.code(202).send({ status: "refresh_started" });
     });
+
+    // M1 — POST /api/v1/freshness/pages/:id/mark-updated
+    //
+    // Explicit user-attestation that a doc is up-to-date, WITHOUT requiring
+    // an actual Confluence-side edit. Bumps `lastUpdatedAt = now()` on the
+    // ConfluencePage row and enqueues a targeted COMPUTE_FRESHNESS so the
+    // dashboard reflects "Fresh" immediately. Designed for the workflow:
+    //
+    //   user clicks "Update doc" → opens Confluence editor → publishes →
+    //   clicks "Mark as updated" → freshness flips to Fresh.
+    //
+    // Caveat: the NEXT Confluence ingest will overwrite `lastUpdatedAt`
+    // with the page's actual revision timestamp (Confluence is the
+    // source of truth). If the user only attested without a real edit,
+    // the page falls back to its prior "stale" state on next sync.
+    // That's intentional — attestation can't suppress real freshness
+    // signals from the underlying source.
+    app.post<{ Params: { id: string } }>(
+      "/api/v1/freshness/pages/:id/mark-updated",
+      async (request, reply) => {
+        // Validate the page belongs to this org via the spaces join.
+        const page = await prisma.confluencePage.findFirst({
+          where: { id: request.params.id, space: { orgId: request.org.id } },
+          select: { id: true },
+        });
+        if (!page) {
+          return reply.code(404).send({ error: "Page not found" });
+        }
+
+        const now = new Date();
+        await prisma.confluencePage.update({
+          where: { id: page.id },
+          data: { lastUpdatedAt: now },
+        });
+
+        // Targeted freshness recompute — pageIds[] keeps the chain
+        // narrow so we don't trigger an org-wide rescore for one click.
+        await freshnessQueue.add(JOBS.COMPUTE_FRESHNESS, {
+          orgId: request.org.id,
+          pageIds: [page.id],
+        });
+
+        return reply.code(202).send({
+          status: "marked_updated",
+          lastUpdatedAt: now.toISOString(),
+        });
+      },
+    );
 
     // POST /api/v1/freshness/refresh/cancel — cooperative cancellation.
     // The worker reads syncCancelRequestedAt at safe boundaries (between

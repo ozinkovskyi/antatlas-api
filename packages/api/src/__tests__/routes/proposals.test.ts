@@ -408,7 +408,12 @@ describe("GET /api/v1/proposals/:id (C1 detail)", () => {
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     await app.inject({ method: "GET", url: "/api/v1/proposals/proposal-1" });
 
-    expect(sharedMocks.withEphemeralFetch).toHaveBeenCalledTimes(1);
+    // B1 — the detail route fires TWO `withEphemeralFetch` calls in
+    // parallel for open proposals: one for `currentBody`, one for
+    // `targetMeta` (the live target-state probe). Both contribute
+    // audit rows. Assert on the FIRST call's ctx (the body fetch),
+    // which uses the original `api-proposal-detail` sentinel.
+    expect(sharedMocks.withEphemeralFetch).toHaveBeenCalledTimes(2);
     const [ctx] = sharedMocks.withEphemeralFetch.mock.calls[0]!;
     expect(ctx).toEqual({
       orgId: "org-1",
@@ -417,6 +422,10 @@ describe("GET /api/v1/proposals/:id (C1 detail)", () => {
       provider: "confluence",
       resource: "page-1",
     });
+    // B1 — the second call (targetMeta) uses a distinct sentinel so
+    // operators tracking SourceFetchAudit can tell the two fetches apart.
+    const [metaCtx] = sharedMocks.withEphemeralFetch.mock.calls[1]!;
+    expect(metaCtx.jobName).toBe("api-proposal-detail-target-meta");
     await app.close();
   });
 

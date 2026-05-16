@@ -11,6 +11,14 @@ vi.mock("@prisma/client", () => {
     // so downstream legacy-fallback consumers see the new commit metadata.
     file: {
       updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+      // S1.3 — push event now resolves affected pages via affectedPagesForCommit.
+      // Default: no matching File rows (empty array) so the freshness
+      // recompute is skipped in baseline tests. Specific tests override.
+      findMany: vi.fn().mockResolvedValue([]),
+    },
+    // S1.3 — affectedPagesForCommit traverses File → DocCodeRef → page.
+    docCodeRef: {
+      findMany: vi.fn().mockResolvedValue([]),
     },
   };
   return { PrismaClient: vi.fn(() => mockPrisma) };
@@ -33,7 +41,11 @@ import type { ProcessPushEventPayload } from "@antatlas/shared";
 function getMockPrisma() {
   return new (PrismaClient as unknown as new () => {
     repoChangeEvent: { upsert: ReturnType<typeof vi.fn> };
-    file: { updateMany: ReturnType<typeof vi.fn> };
+    file: {
+      updateMany: ReturnType<typeof vi.fn>;
+      findMany: ReturnType<typeof vi.fn>;
+    };
+    docCodeRef: { findMany: ReturnType<typeof vi.fn> };
   })();
 }
 
@@ -89,7 +101,7 @@ describe("processPushEvent (P1.2b)", () => {
 
     const result = await processPushEvent(job);
 
-    expect(result).toEqual({ processed: 2, skipped: 0, classifyEnqueued: 2 });
+    expect(result).toEqual({ processed: 2, skipped: 0, classifyEnqueued: 2, freshnessEnqueued: 0 });
     expect(prisma.repoChangeEvent.upsert).toHaveBeenCalledTimes(2);
 
     const firstCall = prisma.repoChangeEvent.upsert.mock.calls[0]![0];
@@ -208,7 +220,7 @@ describe("processPushEvent (P1.2b)", () => {
     });
 
     const result = await processPushEvent(job);
-    expect(result).toEqual({ processed: 1, skipped: 1, classifyEnqueued: 0 });
+    expect(result).toEqual({ processed: 1, skipped: 1, classifyEnqueued: 0, freshnessEnqueued: 0 });
     expect(prisma.repoChangeEvent.upsert).toHaveBeenCalledTimes(1);
     expect(prisma.repoChangeEvent.upsert.mock.calls[0]![0].create.commitSha).toBe("c2");
   });
@@ -219,7 +231,7 @@ describe("processPushEvent (P1.2b)", () => {
 
     const result = await processPushEvent(job);
 
-    expect(result).toEqual({ processed: 0, skipped: 0, classifyEnqueued: 0 });
+    expect(result).toEqual({ processed: 0, skipped: 0, classifyEnqueued: 0, freshnessEnqueued: 0 });
     expect(prisma.repoChangeEvent.upsert).not.toHaveBeenCalled();
   });
 
@@ -250,7 +262,7 @@ describe("processPushEvent (P1.2b)", () => {
     });
 
     const result = await processPushEvent(job);
-    expect(result).toEqual({ processed: 2, skipped: 0, classifyEnqueued: 1 });
+    expect(result).toEqual({ processed: 2, skipped: 0, classifyEnqueued: 1, freshnessEnqueued: 0 });
 
     // Only one classifyChange enqueue (commit c2 had no paths, skipped)
     const classifyCalls = mockQueueAdd.mock.calls.filter((c) => c[0] === "classify-change");
@@ -489,5 +501,111 @@ describe("processPushEvent (P1.2b)", () => {
 
     const call = prisma.file.updateMany.mock.calls[0]![0];
     expect(call.data.lastCommitAuthor).toBeNull();
+  });
+
+  // S1.3 — push events trigger targeted COMPUTE_FRESHNESS for the
+  // pages whose linked code just changed. Without this, a stale page
+  // could sit at "Fresh" indefinitely after a breaking commit lands
+  // (PR-merge-only freshness recompute, see processWebhook.ts).
+  it("enqueues COMPUTE_FRESHNESS targeted at affected pages when changed paths link to docs", async () => {
+    const prisma = getMockPrisma();
+    // Two files in the DB that match the changed paths.
+    prisma.file.findMany.mockResolvedValueOnce([{ id: "file-1" }, { id: "file-2" }]);
+    // Both linked to the same Confluence page → deduped to 1 page id.
+    prisma.docCodeRef.findMany.mockResolvedValueOnce([
+      { pageId: "page-A" },
+      { pageId: "page-A" },
+      { pageId: "page-B" },
+    ]);
+
+    const job = makeJob({
+      ...BASE,
+      commits: [
+        {
+          sha: "c1",
+          parentSha: "before123",
+          authorLogin: "alice",
+          authoredAt: "2026-05-01T12:00:00Z",
+          commitKind: null,
+          commitHeadline: null,
+          addedPaths: ["src/handler.go"],
+          removedPaths: [],
+          modifiedPaths: ["src/router.go"],
+        },
+      ],
+    });
+
+    const result = await processPushEvent(job);
+
+    expect(result.freshnessEnqueued).toBe(2);
+    // The freshness queue is the SECOND queue.add call (the FIRST is
+    // CLASSIFY_CHANGE for the commit). Find the freshness one by
+    // payload shape.
+    const freshnessCall = mockQueueAdd.mock.calls.find(
+      (c) => c[0] === "compute-freshness",
+    );
+    expect(freshnessCall).toBeDefined();
+    expect(freshnessCall![1]).toEqual({
+      orgId: "org-1",
+      pageIds: expect.arrayContaining(["page-A", "page-B"]),
+    });
+  });
+
+  it("does NOT enqueue COMPUTE_FRESHNESS when no changed paths link to docs", async () => {
+    // Default mock returns empty arrays for file.findMany / docCodeRef.findMany.
+    const job = makeJob({
+      ...BASE,
+      commits: [
+        {
+          sha: "c1",
+          parentSha: "before123",
+          authorLogin: "alice",
+          authoredAt: "2026-05-01T12:00:00Z",
+          commitKind: null,
+          commitHeadline: null,
+          addedPaths: ["unrelated/file.md"],
+          removedPaths: [],
+          modifiedPaths: [],
+        },
+      ],
+    });
+
+    const result = await processPushEvent(job);
+
+    expect(result.freshnessEnqueued).toBe(0);
+    const freshnessCall = mockQueueAdd.mock.calls.find(
+      (c) => c[0] === "compute-freshness",
+    );
+    expect(freshnessCall).toBeUndefined();
+  });
+
+  it("excludes removedPaths from the affected-pages lookup (a removed file can't reference a doc)", async () => {
+    const prisma = getMockPrisma();
+    prisma.file.findMany.mockResolvedValue([]);
+
+    const job = makeJob({
+      ...BASE,
+      commits: [
+        {
+          sha: "c1",
+          parentSha: "before123",
+          authorLogin: "alice",
+          authoredAt: "2026-05-01T12:00:00Z",
+          commitKind: null,
+          commitHeadline: null,
+          addedPaths: ["src/new.ts"],
+          removedPaths: ["src/old.ts"],
+          modifiedPaths: ["src/changed.ts"],
+        },
+      ],
+    });
+
+    await processPushEvent(job);
+
+    // The query that resolves File rows uses `path: { in: [...] }`.
+    // Assert the in-list excludes `src/old.ts`.
+    const fileCall = prisma.file.findMany.mock.calls[0]![0];
+    expect(fileCall.where.path.in).toEqual(expect.arrayContaining(["src/new.ts", "src/changed.ts"]));
+    expect(fileCall.where.path.in).not.toContain("src/old.ts");
   });
 });

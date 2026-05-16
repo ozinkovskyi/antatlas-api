@@ -8,7 +8,8 @@ import {
   type ProcessPushEventPayload,
   type PushCommit,
 } from "@antatlas/shared";
-import { webhookQueue } from "../queues.js";
+import { webhookQueue, freshnessQueue } from "../queues.js";
+import { affectedPagesForCommit } from "./affectedPagesForCommit.js";
 
 const prisma = new PrismaClient();
 const logger = pino({ name: "processPushEvent" });
@@ -139,10 +140,40 @@ export async function processPushEvent(job: Job<ProcessPushEventPayload>) {
     }
   }
 
+  // S1.3 — push events now trigger targeted freshness recompute on the
+  // pages whose linked code just changed. Before this, only PR merges
+  // re-evaluated freshness (processWebhook.ts:107-114), so a direct
+  // push to main could leave a doc sitting at "Fresh" indefinitely
+  // despite a breaking commit having landed. Aggregate the touched
+  // paths across all commits in this push, then enqueue ONE
+  // COMPUTE_FRESHNESS job for the union of affected pages.
+  const touchedPaths = new Set<string>();
+  for (const commit of commits) {
+    for (const p of commit.addedPaths) touchedPaths.add(p);
+    for (const p of commit.modifiedPaths) touchedPaths.add(p);
+    // `removedPaths` intentionally excluded — a removed file can't
+    // reference a doc (the docCodeRef would already be stale, and the
+    // ingest reconcile pass deletes the File row eventually).
+  }
+  const affectedPageIds = await affectedPagesForCommit({
+    prisma,
+    repoId,
+    changedPaths: [...touchedPaths],
+  });
+  let freshnessEnqueued = 0;
+  if (affectedPageIds.length > 0) {
+    await freshnessQueue.add(JOBS.COMPUTE_FRESHNESS, { orgId, pageIds: affectedPageIds });
+    freshnessEnqueued = affectedPageIds.length;
+    logger.info(
+      { orgId, repoId, pageIds: affectedPageIds, count: affectedPageIds.length },
+      "Enqueued targeted freshness recompute for push-affected pages",
+    );
+  }
+
   logger.info(
-    { orgId, repoId, ref, processed, skipped, classifyEnqueued, total: commits.length },
+    { orgId, repoId, ref, processed, skipped, classifyEnqueued, freshnessEnqueued, total: commits.length },
     "Push event processed",
   );
 
-  return { processed, skipped, classifyEnqueued };
+  return { processed, skipped, classifyEnqueued, freshnessEnqueued };
 }

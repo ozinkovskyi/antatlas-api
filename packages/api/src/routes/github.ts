@@ -144,6 +144,44 @@ export async function githubRoutes(fastify: FastifyInstance) {
       const connection = await prisma.gitHubConnection.findUnique({ where: { orgId: org.id } });
       return reply.send({ connected: !!connection, accountLogin: connection?.accountLogin ?? null });
     });
+
+    // S1.2 — last-sync surface for the Freshness page's dual-timestamp
+    // tooltip + GitHub stepper. Composes signals from existing tables
+    // (no new schema needed):
+    //   • lastSyncedAt = MAX(repository.lastSyncedAt) across the org
+    //   • activeJob   = any org-scoped syncJob currently `active`,
+    //                   exposing progress (0-100) + startedAt
+    // The frontend polls this at 3s while activeJob != null, 30s otherwise.
+    app.get("/api/v1/github/last-sync", async (request, reply) => {
+      const org = await resolveOrg(request);
+      if (!org) return reply.send({ connected: false });
+      const connection = await prisma.gitHubConnection.findUnique({
+        where: { orgId: org.id },
+        select: { id: true },
+      });
+      if (!connection) return reply.send({ connected: false });
+
+      const [latestRepo, activeJob] = await Promise.all([
+        prisma.repository.findFirst({
+          where: { orgId: org.id, lastSyncedAt: { not: null } },
+          orderBy: { lastSyncedAt: "desc" },
+          select: { lastSyncedAt: true },
+        }),
+        prisma.syncJob.findFirst({
+          where: { orgId: org.id, scope: "org", status: SYNC_STATUS.ACTIVE },
+          orderBy: { startedAt: "desc" },
+          select: { progress: true, startedAt: true },
+        }),
+      ]);
+
+      return reply.send({
+        connected: true,
+        lastSyncedAt: latestRepo?.lastSyncedAt ?? null,
+        activeJob: activeJob
+          ? { progress: activeJob.progress, startedAt: activeJob.startedAt }
+          : null,
+      });
+    });
   });
 
   // Sprint item 4 — the three endpoints below all 404 when there is no org,

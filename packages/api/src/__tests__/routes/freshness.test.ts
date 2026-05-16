@@ -10,7 +10,7 @@ const mockPrisma = vi.hoisted(() => ({
   docCodeMatch: { findMany: vi.fn() },
   docCodeRef: { findMany: vi.fn() },
   docGeneration: { findMany: vi.fn() },
-  confluencePage: { findMany: vi.fn() },
+  confluencePage: { findMany: vi.fn(), findFirst: vi.fn(), update: vi.fn() },
   confluenceSpace: { findMany: vi.fn().mockResolvedValue([]) },
   coverageGapDismissal: {
     findMany: vi.fn().mockResolvedValue([]),
@@ -24,7 +24,7 @@ const mockPrisma = vi.hoisted(() => ({
   trailEvent: { findMany: vi.fn(), findFirst: vi.fn() },
   slackConnection: { upsert: vi.fn(), findFirst: vi.fn() },
   champion: { create: vi.fn(), delete: vi.fn(), findMany: vi.fn() },
-  gitHubConnection: { findFirst: vi.fn(), upsert: vi.fn() },
+  gitHubConnection: { findFirst: vi.fn(), findUnique: vi.fn(), upsert: vi.fn() },
   confluenceConnection: { findFirst: vi.fn(), findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
   // P1.4d — evidence-resolution reads on the freshness detail endpoint.
   repoChangeEvent: { findMany: vi.fn().mockResolvedValue([]) },
@@ -39,6 +39,23 @@ vi.mock("@prisma/client", () => ({
 
 vi.mock("bullmq", () => ({
   Queue: vi.fn(() => ({ add: vi.fn(), close: vi.fn() })),
+}));
+
+// S1.1 — mock the queue-service singletons so we can assert which jobs
+// the route enqueues. The vi.mock above for bullmq spawns a fresh
+// mock per `new Queue(...)`, which isn't introspectable from the test;
+// mocking the service layer lets us pin one `add` mock per queue.
+const queueMocks = vi.hoisted(() => ({
+  confluenceQueueAdd: vi.fn(),
+  githubQueueAdd: vi.fn(),
+  freshnessQueueAdd: vi.fn(),
+}));
+vi.mock("../../services/queue.service.js", () => ({
+  confluenceQueue: { add: queueMocks.confluenceQueueAdd, close: vi.fn() },
+  githubQueue: { add: queueMocks.githubQueueAdd, close: vi.fn() },
+  llmQueue: { add: vi.fn(), close: vi.fn() },
+  webhookQueue: { add: vi.fn(), close: vi.fn() },
+  freshnessQueue: { add: queueMocks.freshnessQueueAdd, close: vi.fn() },
 }));
 
 const redisMock = vi.hoisted(() => ({ set: vi.fn(), get: vi.fn(), del: vi.fn(), quit: vi.fn() }));
@@ -899,6 +916,121 @@ describe("POST /api/v1/freshness/refresh", () => {
     expect(call.data.syncPageProcessed).toBeNull();
     expect(call.data.syncDroppedAt).toBeNull();
     expect(call.data.syncDroppedReason).toBeNull();
+    await app.close();
+  });
+
+  // S1.1 — Refresh = FULL refresh. The button label promises both
+  // sides; the route must enqueue Confluence + GitHub ingest. Without
+  // this, a click on Refresh only pulls Confluence and the dashboard
+  // silently keeps showing stale commit-side data.
+  it("enqueues BOTH INGEST_CONFLUENCE and INGEST_REPOS when a GitHub connection exists", async () => {
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({ id: "cc-1" });
+    mockPrisma.confluenceConnection.updateMany.mockResolvedValue({ count: 1 });
+    mockPrisma.gitHubConnection.findUnique.mockResolvedValue({ installationId: BigInt(123456) });
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({ method: "POST", url: "/api/v1/freshness/refresh" });
+
+    expect(queueMocks.confluenceQueueAdd).toHaveBeenCalledTimes(1);
+    expect(queueMocks.confluenceQueueAdd.mock.calls[0]?.[1]).toEqual({ orgId: "org-1" });
+    expect(queueMocks.githubQueueAdd).toHaveBeenCalledTimes(1);
+    expect(queueMocks.githubQueueAdd.mock.calls[0]?.[1]).toEqual({
+      orgId: "org-1",
+      installationId: 123456,
+    });
+    await app.close();
+  });
+
+  // S1.1 — Backward-compatible: orgs that haven't connected GitHub yet
+  // get a Confluence-only refresh + a 202. The route must NOT throw on
+  // null gitHubConnection.
+  it("enqueues only INGEST_CONFLUENCE when no GitHub connection exists (backward-compatible)", async () => {
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({ id: "cc-1" });
+    mockPrisma.confluenceConnection.updateMany.mockResolvedValue({ count: 1 });
+    mockPrisma.gitHubConnection.findUnique.mockResolvedValue(null);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "POST", url: "/api/v1/freshness/refresh" });
+
+    expect(res.statusCode).toBe(202);
+    expect(queueMocks.confluenceQueueAdd).toHaveBeenCalledTimes(1);
+    expect(queueMocks.githubQueueAdd).not.toHaveBeenCalled();
+    await app.close();
+  });
+});
+
+// M1 — explicit "Mark as updated" attestation. Bumps lastUpdatedAt +
+// enqueues targeted COMPUTE_FRESHNESS. Designed for the workflow:
+// user publishes a Confluence edit, then clicks this to make AntAtlas
+// re-evaluate without waiting for a webhook (which isn't auto-wired).
+describe("POST /api/v1/freshness/pages/:id/mark-updated", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setupAuth();
+  });
+
+  it("404 when the page doesn't exist or belongs to another org", async () => {
+    mockPrisma.confluencePage.findFirst.mockResolvedValue(null);
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/freshness/pages/page-xyz/mark-updated",
+    });
+    expect(res.statusCode).toBe(404);
+    expect(mockPrisma.confluencePage.update).not.toHaveBeenCalled();
+    expect(queueMocks.freshnessQueueAdd).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("bumps lastUpdatedAt to now() + enqueues COMPUTE_FRESHNESS targeted at the page", async () => {
+    mockPrisma.confluencePage.findFirst.mockResolvedValue({ id: "page-1" });
+    mockPrisma.confluencePage.update.mockResolvedValue({ id: "page-1" });
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/freshness/pages/page-1/mark-updated",
+    });
+
+    expect(res.statusCode).toBe(202);
+    const body = JSON.parse(res.body);
+    expect(body.status).toBe("marked_updated");
+    expect(typeof body.lastUpdatedAt).toBe("string");
+
+    // DB-side: update fires with `lastUpdatedAt` set to a Date close to now.
+    expect(mockPrisma.confluencePage.update).toHaveBeenCalledTimes(1);
+    const updateCall = mockPrisma.confluencePage.update.mock.calls[0]?.[0];
+    expect(updateCall.where).toEqual({ id: "page-1" });
+    expect(updateCall.data.lastUpdatedAt).toBeInstanceOf(Date);
+    const elapsedMs = Date.now() - (updateCall.data.lastUpdatedAt as Date).getTime();
+    expect(elapsedMs).toBeGreaterThanOrEqual(0);
+    expect(elapsedMs).toBeLessThan(2000);
+
+    // Targeted freshness recompute — pageIds[] avoids org-wide rescore.
+    expect(queueMocks.freshnessQueueAdd).toHaveBeenCalledTimes(1);
+    expect(queueMocks.freshnessQueueAdd.mock.calls[0]?.[1]).toEqual({
+      orgId: "org-1",
+      pageIds: ["page-1"],
+    });
+
+    await app.close();
+  });
+
+  // Trust: cross-org isolation is enforced via the spaces join in the
+  // findFirst predicate. Asserting the where clause pins this so a
+  // future regression that drops the join surfaces here.
+  it("scopes page lookup to request.org.id via the spaces join", async () => {
+    mockPrisma.confluencePage.findFirst.mockResolvedValue(null);
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/freshness/pages/page-1/mark-updated",
+    });
+    const call = mockPrisma.confluencePage.findFirst.mock.calls[0]?.[0];
+    expect(call.where).toEqual({
+      id: "page-1",
+      space: { orgId: "org-1" },
+    });
     await app.close();
   });
 });
