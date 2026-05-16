@@ -59,8 +59,41 @@ export function gitShaShort(): string {
  */
 export const WORKER_HEALTH_KEY = "antatlas:worker:health";
 
-export interface WorkerHealthRecord {
+/**
+ * API process identity. Captured once at module-load — the API
+ * doesn't heartbeat (its identity surfaces via "is the HTTP
+ * endpoint responding"). Used only for deploy-skew detection
+ * (compare `gitSha` to the worker's).
+ */
+export interface ApiHealthRecord {
   pid: number;
   gitSha: string;
   startedAt: string;
+}
+
+/**
+ * The redis health record the worker publishes every
+ * HEARTBEAT_INTERVAL_MS (~30s) with a TTL of ~90s (3× cycle).
+ *
+ * `bootedAt` is fixed at process start — same as the prior
+ * "startedAt" but renamed for honesty about what it means.
+ * `lastHeartbeatAt` is the field the UI should derive liveness
+ * from: a value older than ~90s implies the key has expired and
+ * the API will surface `worker: null`. The key auto-expiring is
+ * the trust mechanism — a SIGKILL'd worker can't lie about being
+ * alive longer than the TTL window.
+ *
+ * `lastJobCompletedAt` / `waitingCount` aggregate across the
+ * doc-pipeline queues (confluence-ingest, freshness, llm-analysis).
+ * Together they let an operator distinguish "alive + idle" from
+ * "alive + backed up" from "alive but no recent completion ⇒
+ * probably wedged".
+ */
+export interface WorkerHealthRecord {
+  pid: number;
+  gitSha: string;
+  bootedAt: string;
+  lastHeartbeatAt: string;
+  lastJobCompletedAt: string | null;
+  waitingCount: number;
 }

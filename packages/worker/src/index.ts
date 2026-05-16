@@ -225,9 +225,9 @@ await setupScheduler(connection);
 // dashboard. Best-effort: a redis hiccup here shouldn't prevent the
 // worker from accepting jobs.
 try {
-  const { writeWorkerHealthBoot } = await import("./workerHealth.js");
-  const record = await writeWorkerHealthBoot();
-  logger.info({ ...record }, "Worker health published");
+  const { startWorkerHealthHeartbeat } = await import("./workerHealth.js");
+  const record = await startWorkerHealthHeartbeat();
+  logger.info({ ...record }, "Worker health published — heartbeat started");
 } catch (err) {
   logger.error({ err }, "Worker health publish failed — continuing boot");
 }
@@ -254,10 +254,10 @@ async function shutdown(signal: string): Promise<void> {
   // S3.4 — clear the health key so the API surfaces "Worker offline".
   // Independent try/catch: a failure to clear must not abort exit.
   try {
-    const { clearWorkerHealth } = await import("./workerHealth.js");
-    await clearWorkerHealth();
+    const { stopWorkerHealthHeartbeat } = await import("./workerHealth.js");
+    await stopWorkerHealthHeartbeat();
   } catch (err) {
-    logger.error({ err, signal }, "Worker shutdown — clearWorkerHealth failed");
+    logger.error({ err, signal }, "Worker shutdown — stopWorkerHealthHeartbeat failed");
   }
   process.exit(0);
 }
