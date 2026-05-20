@@ -28,6 +28,20 @@ const envSchema = z.object({
     .transform((v) => v === "true")
     .default("false"),
   OPS_SLACK_WEBHOOK_URL: z.string().url().optional(),
+
+  // Local-dev safety net for missing GitHub webhook delivery to localhost.
+  // When true, the worker registers a recurring scheduler entry that re-
+  // enqueues INGEST_REPOS for every connected repo every
+  // LOCAL_POLLING_INTERVAL_SECONDS. Idempotent against webhooks (repo_change_events
+  // is uniquely keyed on commitSha). Off in deployed-dev and prod.
+  ENABLE_LOCAL_POLLING_FALLBACK: z
+    .union([z.literal("true"), z.literal("false"), z.literal("")])
+    .transform((v) => v === "true")
+    .default("false"),
+  LOCAL_POLLING_INTERVAL_SECONDS: z
+    .string()
+    .default("60")
+    .transform((v) => Math.max(15, parseInt(v, 10) || 60)),
 });
 
 const result = envSchema.safeParse(process.env);

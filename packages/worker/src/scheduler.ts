@@ -1,6 +1,7 @@
 import { Queue } from "bullmq";
 import type IORedis from "ioredis";
 import { QUEUES, JOBS } from "@antatlas/shared";
+import { config } from "./config.js";
 
 // S4.1 — sweep orphan scheduler-iteration job keys before upsert.
 //
@@ -48,8 +49,10 @@ export async function setupScheduler(connection: { host: string; port: number })
   // that `removeJobScheduler` leaves behind.
   await syncQueue.removeJobScheduler("nightly-sync").catch(() => {});
   await syncQueue.removeJobScheduler("nightly-retention-reap").catch(() => {});
+  await syncQueue.removeJobScheduler("local-polling-fallback").catch(() => {});
   await clearOrphanIterations(syncQueue, "nightly-sync");
   await clearOrphanIterations(syncQueue, "nightly-retention-reap");
+  await clearOrphanIterations(syncQueue, "local-polling-fallback");
 
   // Run full sync every night at 2 AM UTC
   await syncQueue.upsertJobScheduler(
@@ -73,5 +76,25 @@ export async function setupScheduler(connection: { host: string; port: number })
     },
   );
 
-  console.log("Schedulers registered: nightly-sync (0 2 * * *), nightly-retention-reap (0 3 * * *)");
+  const registered = ["nightly-sync (0 2 * * *)", "nightly-retention-reap (0 3 * * *)"];
+
+  // Local-dev safety net for missing webhook delivery to localhost. Off by
+  // default in deployed-dev and prod. Uses repeat.every (ms) rather than a
+  // cron pattern so sub-minute intervals work consistently across BullMQ
+  // versions; cron patterns can't express seconds in older parsers.
+  if (config.ENABLE_LOCAL_POLLING_FALLBACK) {
+    const everyMs = config.LOCAL_POLLING_INTERVAL_SECONDS * 1000;
+    await syncQueue.upsertJobScheduler(
+      "local-polling-fallback",
+      { every: everyMs },
+      {
+        name: JOBS.POLL_ALL_REPOS_FOR_CHANGES,
+        data: {},
+        opts: { removeOnComplete: 100, removeOnFail: 50 },
+      },
+    );
+    registered.push(`local-polling-fallback (every ${config.LOCAL_POLLING_INTERVAL_SECONDS}s)`);
+  }
+
+  console.log(`Schedulers registered: ${registered.join(", ")}`);
 }

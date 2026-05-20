@@ -46,6 +46,11 @@ export const JOBS = {
   // the LLM_ANALYSIS queue because the org-lock scope is the same as
   // the drafter, but the job itself does NOT call Claude.
   WRITE_PROPOSAL_DRAFT_TO_CONFLUENCE: "write-proposal-draft-to-confluence",
+  // Local-dev safety net: recurring tick that re-enqueues INGEST_REPOS for
+  // every connected repo, compensating for missing webhook delivery to
+  // localhost. Gated by ENABLE_LOCAL_POLLING_FALLBACK; idempotent against
+  // webhook delivery via the repo_change_events unique constraint.
+  POLL_ALL_REPOS_FOR_CHANGES: "poll-all-repos-for-changes",
 } as const;
 
 // Sync job statuses

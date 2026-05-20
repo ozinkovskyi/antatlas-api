@@ -31,6 +31,7 @@ import { classifyChange } from "./jobs/classifyChange.js";
 import { extractSpecDiff } from "./jobs/extractSpecDiff.js";
 import { extractDocInRepoDiff } from "./jobs/extractDocInRepoDiff.js";
 import { processReapRetention } from "./jobs/reapRetentionJob.js";
+import { pollAllReposForChanges } from "./jobs/pollAllReposForChanges.js";
 import { process as processArchitectureBuild } from "./jobs/buildArchitecture.js";
 import { process as processSlackAlert } from "./jobs/sendSlackAlert.js";
 import { process as processDocGeneration } from "./jobs/generateDocs.js";
@@ -139,6 +140,11 @@ new Worker(
       // P2.7 — retention reaper: cross-org, no per-org lock (sweeps all
       // orgs internally). Runs nightly at 03:00 UTC via the scheduler.
       return processReapRetention(job);
+    }
+    if (job.name === JOBS.POLL_ALL_REPOS_FOR_CHANGES) {
+      // Local-dev webhook fallback. Cross-org coordinator — no per-org lock.
+      // Each enqueued INGEST_REPOS will take its own org-ingest lock.
+      return pollAllReposForChanges(job);
     }
   },
   { connection, concurrency: 1 },
