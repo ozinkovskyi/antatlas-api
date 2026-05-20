@@ -796,6 +796,63 @@ describe("GET /api/v1/matches (review queue)", () => {
     await app.close();
   });
 
+  // ─── Repo-diagnostics deeplink: repoId filter ─────────────────────
+  //
+  // The repo-diagnostics page deeplinks to /dashboard/review?repoId=:id
+  // when a repo has needs_review matches blocking proposals. The route
+  // narrows the queue to matches whose target repository is this one.
+
+  it("?repoId=… narrows the where clause to matches with that repoId", async () => {
+    mockPrisma.docCodeMatch.count.mockResolvedValue(0);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValue([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({
+      method: "GET",
+      url: "/api/v1/matches?status=needs_review&repoId=00000000-0000-0000-0000-0000000000aa",
+    });
+
+    expect(mockPrisma.docCodeMatch.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          status: "needs_review",
+          repoId: "00000000-0000-0000-0000-0000000000aa",
+        }),
+      }),
+    );
+    await app.close();
+  });
+
+  it("repoId composes with q (both filters apply)", async () => {
+    mockPrisma.docCodeMatch.count.mockResolvedValue(0);
+    mockPrisma.docCodeMatch.findMany.mockResolvedValue([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({
+      method: "GET",
+      url: "/api/v1/matches?status=open&repoId=00000000-0000-0000-0000-0000000000aa&q=payments",
+    });
+
+    const findArg = mockPrisma.docCodeMatch.findMany.mock.calls[0]![0] as {
+      where: { repoId?: string; OR?: unknown[] };
+    };
+    expect(findArg.where.repoId).toBe("00000000-0000-0000-0000-0000000000aa");
+    expect(findArg.where.OR).toBeDefined();
+    expect(findArg.where.OR!.length).toBeGreaterThan(0);
+    await app.close();
+  });
+
+  it("rejects a non-uuid repoId at Zod validation", async () => {
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/matches?repoId=not-a-uuid",
+    });
+    expect(res.statusCode).toBe(400);
+    expect(mockPrisma.docCodeMatch.findMany).not.toHaveBeenCalled();
+    await app.close();
+  });
+
   it("paginates with skip/take and reports hasMore correctly", async () => {
     mockPrisma.docCodeMatch.count.mockResolvedValue(125);
     mockPrisma.docCodeMatch.findMany.mockResolvedValue(Array.from({ length: 50 }, (_, i) => ({

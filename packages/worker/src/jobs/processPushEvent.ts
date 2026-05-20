@@ -73,6 +73,7 @@ export async function processPushEvent(job: Job<ProcessPushEventPayload>) {
         ref,
         parentSha: commit.parentSha,
         authorLogin: commit.authorLogin,
+        authorName: commit.authorName,
         authoredAt,
         source: "push",
         prNumber: null,

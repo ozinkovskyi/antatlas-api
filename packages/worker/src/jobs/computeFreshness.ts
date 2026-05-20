@@ -1,5 +1,5 @@
 import type { Job } from "bullmq";
-import { PrismaClient, type MatchStatus } from "@prisma/client";
+import { PrismaClient, FreshnessSkipReason, type MatchStatus } from "@prisma/client";
 import pino from "pino";
 import {
   BREAKING_SPEC_CHANGES,
@@ -104,6 +104,28 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
 
   const downgrades: Array<{ orgId: string; pageId: string; previousScore: string; newScore: string }> = [];
   const FRESHNESS_CONCURRENCY = 3;
+
+  // Structured per-page skip event so the diagnostics endpoint can answer
+  // "why is this repo silent?" without a SQL query. One row per skipped
+  // page — fire-and-forget; a failed audit write must not fail the job.
+  async function recordSkip(
+    reason: FreshnessSkipReason,
+    ctx: { pageId?: string | null; docSourceId?: string | null; repoId?: string | null },
+  ) {
+    try {
+      await prisma.freshnessSkipEvent.create({
+        data: {
+          orgId,
+          reason,
+          pageId: ctx.pageId ?? null,
+          docSourceId: ctx.docSourceId ?? null,
+          repoId: ctx.repoId ?? null,
+        },
+      });
+    } catch (err) {
+      logger.warn({ err, reason, orgId }, "Failed to record freshness skip event");
+    }
+  }
 
   async function processPage(page: (typeof pages)[0]): Promise<void> {
     const linkedFiles = page.docCodeRefs
@@ -318,6 +340,10 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
           },
         });
       }
+      await recordSkip(
+        page.docSourceId ? FreshnessSkipReason.NO_TRUSTED_MATCH : FreshnessSkipReason.NO_DOC_SOURCE,
+        { pageId: page.id, docSourceId: page.docSourceId, repoId: match?.repoId ?? null },
+      );
       return;
     }
 
@@ -460,6 +486,29 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
           { orgId, matchId: match.id, docSourceId: page.docSourceId, pageId: page.id },
           "Drift detected on a match that became untrusted mid-compute — proposal suppressed",
         );
+        await recordSkip(FreshnessSkipReason.MATCH_UNTRUSTED_MID_COMPUTE, {
+          pageId: page.id,
+          docSourceId: page.docSourceId,
+          repoId: match.repoId ?? null,
+        });
+      } else if (result.reason === "no_drift") {
+        await recordSkip(FreshnessSkipReason.NO_RELEVANT_EVENTS, {
+          pageId: page.id,
+          docSourceId: page.docSourceId,
+          repoId: match.repoId ?? null,
+        });
+      } else if (result.reason === "no_transition") {
+        await recordSkip(FreshnessSkipReason.NO_TRANSITION, {
+          pageId: page.id,
+          docSourceId: page.docSourceId,
+          repoId: match.repoId ?? null,
+        });
+      } else if (result.reason === "already_open") {
+        await recordSkip(FreshnessSkipReason.DEDUP_OPEN_PROPOSAL, {
+          pageId: page.id,
+          docSourceId: page.docSourceId,
+          repoId: match.repoId ?? null,
+        });
       }
       // F3 (B2) — fire the drafter when a NEW proposal was created on a
       // → stale transition. Drifting transitions skip the drafter (system

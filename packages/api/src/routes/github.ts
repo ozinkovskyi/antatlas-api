@@ -482,6 +482,10 @@ export async function githubRoutes(fastify: FastifyInstance) {
           sha: c.id,
           parentSha: i === 0 ? beforeSha : pushPayload.commits[i - 1]!.id,
           authorLogin: c.author.username ?? null,
+          // Git author name from the webhook payload. Always present in the
+          // commit's git data; populated even when GitHub can't link the email
+          // to an account so the UI doesn't have to render "unknown author".
+          authorName: c.author.name ?? null,
           authoredAt: c.timestamp,
           // P2.8 — parse commit-kind from the headline.
           // P2.2 (2026-05-14) — fall back to filesChanged heuristic when

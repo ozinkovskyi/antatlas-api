@@ -205,11 +205,15 @@ export async function getCommitDetail(
     sha: string;
     parents?: Array<{ sha: string }>;
     files?: Array<{ filename: string; status: string; previous_filename?: string }>;
+    commit?: { author?: { name?: string | null } };
+    author?: { login?: string | null } | null;
   };
   return {
     sha: data.sha,
     parents: data.parents ?? [],
     files: data.files as import("@antatlas/shared").GitHubCommitDetailFile[] | undefined,
+    commit: data.commit,
+    author: data.author,
   };
 }
 

@@ -7,6 +7,11 @@ const mockPrisma = vi.hoisted(() => ({
     create: vi.fn().mockImplementation(({ data }: { data: { commitSha: string } }) =>
       Promise.resolve({ id: `evt-${data.commitSha}` }),
     ),
+    update: vi.fn().mockResolvedValue({}),
+    // Legacy enrichment pass: default to empty result so existing tests
+    // stay no-op'd. Specific enrichment tests override per-call.
+    findMany: vi.fn().mockResolvedValue([]),
+    count: vi.fn().mockResolvedValue(0),
   },
   // S1.5 — affectedPagesForCommit walks File → DocCodeRef → page id.
   // Default: empty results (no file→doc linkage), so the new
@@ -90,7 +95,7 @@ describe("backfillRepoChangeEvents (P1.2d)", () => {
 
     const result = await backfillRepoChangeEvents("ghs_token", REPO);
 
-    expect(result).toEqual({ inserted: 2, alreadyPresent: 0, classifyEnqueued: 2, walked: 2, freshnessEnqueued: 0 });
+    expect(result).toEqual({ inserted: 2, alreadyPresent: 0, enriched: 0, classifyEnqueued: 2, walked: 2, freshnessEnqueued: 0 });
 
     const created = mockPrisma.repoChangeEvent.create.mock.calls.map((c) => c[0].data);
     expect(created).toHaveLength(2);
@@ -120,18 +125,71 @@ describe("backfillRepoChangeEvents (P1.2d)", () => {
       commit("c1", "2026-04-29T00:00:00Z"),
       commit("c2", "2026-04-30T00:00:00Z"),
     ]);
-    // c1 already exists, c2 is new
+    // c1 already exists with the same author info listCommits would yield,
+    // so the heal path is a no-op and the row counts as alreadyPresent.
+    // c2 is new.
     mockPrisma.repoChangeEvent.findUnique
-      .mockImplementationOnce(() => Promise.resolve({ id: "old-evt" }))   // c1
-      .mockImplementationOnce(() => Promise.resolve(null));                // c2
+      .mockImplementationOnce(() => Promise.resolve({ id: "old-evt", authorLogin: "alice", authorName: "Alice" })) // c1
+      .mockImplementationOnce(() => Promise.resolve(null));                                                          // c2
     mockGetCommitDetail.mockResolvedValue(detail("c2", []));
 
     const result = await backfillRepoChangeEvents("ghs_token", REPO);
 
     expect(result.inserted).toBe(1);
     expect(result.alreadyPresent).toBe(1);
+    expect(result.enriched).toBe(0);
+    expect(mockPrisma.repoChangeEvent.update).not.toHaveBeenCalled();
     expect(mockGetCommitDetail).toHaveBeenCalledTimes(1); // only for c2 — c1's detail not fetched
     expect(mockGetCommitDetail).toHaveBeenCalledWith(expect.anything(), "acme", "api-service", "c2");
+  });
+
+  it("enriches existing rows whose authorName/authorLogin predate authorName capture", async () => {
+    mockListCommits.mockResolvedValue([commit("c1", "2026-04-29T00:00:00Z", [], "alice")]);
+    // Existing row was ingested before authorName capture — both fields null.
+    mockPrisma.repoChangeEvent.findUnique.mockResolvedValueOnce({
+      id: "old-evt",
+      authorLogin: null,
+      authorName: null,
+    });
+
+    const result = await backfillRepoChangeEvents("ghs_token", REPO);
+
+    expect(result.enriched).toBe(1);
+    expect(result.alreadyPresent).toBe(0);
+    expect(result.inserted).toBe(0);
+    // No extra detail API call: listCommits already carries the author data.
+    expect(mockGetCommitDetail).not.toHaveBeenCalled();
+    expect(mockPrisma.repoChangeEvent.update).toHaveBeenCalledWith({
+      where: { id: "old-evt" },
+      data: { authorName: "Alice", authorLogin: "alice" },
+    });
+  });
+
+  it("never overwrites a non-null existing authorLogin when listCommits returns null", async () => {
+    // Simulate the realistic case: webhook captured login=ozinkovskyi, but the
+    // REST API can't resolve the email → commit.author.login is null. The heal
+    // path must keep the webhook-resolved login intact.
+    mockListCommits.mockResolvedValue([
+      {
+        sha: "c1",
+        parents: [{ sha: "c0" }],
+        commit: { author: { name: "ozinkovskyi", email: "o@example.com", date: "2026-04-29T00:00:00Z" }, message: "x" },
+        author: null,
+      },
+    ]);
+    mockPrisma.repoChangeEvent.findUnique.mockResolvedValueOnce({
+      id: "old-evt",
+      authorLogin: "ozinkovskyi", // resolved by webhook earlier
+      authorName: null,            // not captured at the time
+    });
+
+    const result = await backfillRepoChangeEvents("ghs_token", REPO);
+
+    expect(result.enriched).toBe(1);
+    expect(mockPrisma.repoChangeEvent.update).toHaveBeenCalledWith({
+      where: { id: "old-evt" },
+      data: { authorName: "ozinkovskyi", authorLogin: "ozinkovskyi" },
+    });
   });
 
   it("maps every GitHub commit-detail status onto a ChangePathKind (or skips unchanged)", async () => {
@@ -243,7 +301,7 @@ describe("backfillRepoChangeEvents (P1.2d)", () => {
 
     const result = await backfillRepoChangeEvents("ghs_token", REPO);
 
-    expect(result).toEqual({ inserted: 0, alreadyPresent: 0, classifyEnqueued: 0, walked: 0, freshnessEnqueued: 0 });
+    expect(result).toEqual({ inserted: 0, alreadyPresent: 0, enriched: 0, classifyEnqueued: 0, walked: 0, freshnessEnqueued: 0 });
     expect(mockGetCommitDetail).not.toHaveBeenCalled();
     expect(mockPrisma.repoChangeEvent.create).not.toHaveBeenCalled();
   });
@@ -341,10 +399,10 @@ describe("backfillRepoChangeEvents (P1.2d)", () => {
       commit("c1", "not-a-date"),                  // skipped (bad ts)
       commit("c2", "2026-04-30T00:00:00Z"),       // ok — but we'll mark already-present
     ]);
-    // c0 fresh, c2 already present
+    // c0 fresh, c2 already present (with matching author info so heal is no-op)
     mockPrisma.repoChangeEvent.findUnique
-      .mockImplementationOnce(() => Promise.resolve(null))           // c0
-      .mockImplementationOnce(() => Promise.resolve({ id: "old" })); // c2 (c1 skipped before this)
+      .mockImplementationOnce(() => Promise.resolve(null))                                                   // c0
+      .mockImplementationOnce(() => Promise.resolve({ id: "old", authorLogin: "alice", authorName: "Alice" })); // c2 (c1 skipped before this)
     mockGetCommitDetail.mockResolvedValue(detail("c0", []));
 
     const seen: number[] = [];
@@ -466,6 +524,87 @@ describe("backfillRepoChangeEvents (P1.2d)", () => {
       const fileCall = mockPrisma.file.findMany.mock.calls[0]![0];
       expect(fileCall.where.path.in).toEqual(expect.arrayContaining(["src/new.go", "src/changed.go"]));
       expect(fileCall.where.path.in).not.toContain("src/old.go");
+    });
+  });
+
+  describe("legacy enrichment pass", () => {
+    it("heals legacy null-author rows outside the `since` window via getCommitDetail", async () => {
+      // Empty main walk — only the enrichment pass runs.
+      mockListCommits.mockResolvedValue([]);
+      mockPrisma.repoChangeEvent.findMany.mockResolvedValueOnce([
+        { id: "legacy-1", commitSha: "old1", authorLogin: null },
+      ]);
+      mockGetCommitDetail.mockResolvedValueOnce({
+        sha: "old1",
+        parents: [],
+        commit: { author: { name: "ozinkovskyi" } },
+        author: null,
+      });
+
+      const result = await backfillRepoChangeEvents("ghs_token", REPO);
+
+      expect(result.enriched).toBe(1);
+      expect(mockPrisma.repoChangeEvent.update).toHaveBeenCalledWith({
+        where: { id: "legacy-1" },
+        data: { authorName: "ozinkovskyi", authorLogin: null },
+      });
+    });
+
+    it("never overwrites a non-null existing authorLogin", async () => {
+      mockListCommits.mockResolvedValue([]);
+      mockPrisma.repoChangeEvent.findMany.mockResolvedValueOnce([
+        { id: "legacy-keep-login", commitSha: "s1", authorLogin: "ozinkovskyi" },
+      ]);
+      mockGetCommitDetail.mockResolvedValueOnce({
+        sha: "s1",
+        parents: [],
+        commit: { author: { name: "ozinkovskyi" } },
+        // REST API can't resolve the email → null login. Webhook-resolved
+        // login on the existing row must win.
+        author: null,
+      });
+
+      await backfillRepoChangeEvents("ghs_token", REPO);
+
+      expect(mockPrisma.repoChangeEvent.update).toHaveBeenCalledWith({
+        where: { id: "legacy-keep-login" },
+        data: { authorName: "ozinkovskyi", authorLogin: "ozinkovskyi" },
+      });
+    });
+
+    it("respects the per-run cap (50) and queries count() to surface remaining work", async () => {
+      mockListCommits.mockResolvedValue([]);
+      const oversized = Array.from({ length: 50 }, (_, i) => ({
+        id: `legacy-${i}`,
+        commitSha: `sha-${i}`,
+        authorLogin: null,
+      }));
+      mockPrisma.repoChangeEvent.findMany.mockResolvedValueOnce(oversized);
+      mockPrisma.repoChangeEvent.count.mockResolvedValueOnce(75); // 25 more remain after this run
+      mockGetCommitDetail.mockResolvedValue({
+        sha: "x",
+        parents: [],
+        commit: { author: { name: "ozinkovskyi" } },
+        author: null,
+      });
+
+      const result = await backfillRepoChangeEvents("ghs_token", REPO);
+
+      expect(result.enriched).toBe(50);
+      // count() only fires when the page is full (cap reached), to bound work.
+      expect(mockPrisma.repoChangeEvent.count).toHaveBeenCalledTimes(1);
+    });
+
+    it("no-op when there are no legacy rows (does not call count or getCommitDetail)", async () => {
+      mockListCommits.mockResolvedValue([]);
+      // Default findMany already returns []; just exercise the path.
+
+      const result = await backfillRepoChangeEvents("ghs_token", REPO);
+
+      expect(result.enriched).toBe(0);
+      expect(mockPrisma.repoChangeEvent.count).not.toHaveBeenCalled();
+      expect(mockGetCommitDetail).not.toHaveBeenCalled();
+      expect(mockPrisma.repoChangeEvent.update).not.toHaveBeenCalled();
     });
   });
 });

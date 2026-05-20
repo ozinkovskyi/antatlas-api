@@ -5,16 +5,21 @@ const mockPrisma = vi.hoisted(() => ({
   repository: { findMany: vi.fn(), findFirst: vi.fn(), delete: vi.fn(), findUnique: vi.fn() },
   file: { findMany: vi.fn() },
   gitHubConnection: { findFirst: vi.fn(), upsert: vi.fn(), findUnique: vi.fn() },
+  // P2 sync-runs route
+  // (extended below in freshnessSkipEvent + syncJob)
   // required by other routes registered in testServer
   freshnessScore: { groupBy: vi.fn(), findMany: vi.fn(), count: vi.fn(), findFirst: vi.fn() },
-  confluencePage: { findMany: vi.fn() },
+  confluencePage: { findMany: vi.fn(), count: vi.fn() },
   serviceNode: { findMany: vi.fn(), findFirst: vi.fn() },
   serviceEdge: { findMany: vi.fn() },
   trailEvent: { findMany: vi.fn(), findFirst: vi.fn() },
   slackConnection: { upsert: vi.fn(), findFirst: vi.fn() },
   champion: { create: vi.fn(), delete: vi.fn(), findMany: vi.fn() },
   confluenceConnection: { findFirst: vi.fn(), findUnique: vi.fn() },
-  syncJob: { findFirst: vi.fn().mockResolvedValue(null), create: vi.fn().mockResolvedValue({ id: "sj-1" }), update: vi.fn() },
+  syncJob: { findFirst: vi.fn().mockResolvedValue(null), create: vi.fn().mockResolvedValue({ id: "sj-1" }), update: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
+  docCodeMatch: { groupBy: vi.fn() },
+  docCodeRef: { groupBy: vi.fn() },
+  freshnessSkipEvent: { groupBy: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
 }));
 
 vi.mock("@prisma/client", () => ({
@@ -172,6 +177,178 @@ describe("DELETE /api/v1/repos/:id", () => {
 
     expect(res.statusCode).toBe(404);
     expect(mockPrisma.repository.delete).not.toHaveBeenCalled();
+    await app.close();
+  });
+});
+
+describe("GET /api/v1/repos/:id/diagnostics", () => {
+  beforeEach(() => { vi.clearAllMocks(); setupOrgAuth(); });
+
+  it("returns 404 when repo not found", async () => {
+    mockPrisma.repository.findFirst.mockResolvedValue(null);
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/repos/nope/diagnostics" });
+    expect(res.statusCode).toBe(404);
+    await app.close();
+  });
+
+  it("flags 'needs_review backlog' when 0 trusted + N needs_review", async () => {
+    mockPrisma.repository.findFirst.mockResolvedValue(MOCK_REPO);
+    mockPrisma.syncJob.findFirst.mockResolvedValue({
+      id: "sj-99",
+      startedAt: new Date("2026-05-01T00:00:00Z"),
+      completedAt: new Date("2026-05-01T00:05:00Z"),
+      status: "done",
+    });
+    mockPrisma.docCodeMatch.groupBy.mockResolvedValue([
+      { status: "needs_review", _count: { _all: 3 } },
+      { status: "unmapped", _count: { _all: 1 } },
+    ]);
+    mockPrisma.docCodeRef.groupBy.mockResolvedValue([{ pageId: "p1" }, { pageId: "p2" }]);
+    mockPrisma.confluencePage.count.mockResolvedValue(0);
+    mockPrisma.freshnessSkipEvent.groupBy.mockResolvedValue([
+      { reason: "NO_TRUSTED_MATCH", _count: { _all: 5 } },
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/repos/repo-1/diagnostics" });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.matches).toEqual({
+      auto_linked: 0,
+      confirmed: 0,
+      needs_review: 3,
+      rejected: 0,
+      deferred: 0,
+      unmapped: 1,
+    });
+    expect(body.pagesLinked).toBe(2);
+    expect(body.lastSyncSkipReasons.NO_TRUSTED_MATCH).toBe(5);
+    expect(body.lastSync.id).toBe("sj-99");
+    await app.close();
+  });
+
+  it("returns the happy path when trusted matches exist (no needs_review backlog)", async () => {
+    mockPrisma.repository.findFirst.mockResolvedValue(MOCK_REPO);
+    mockPrisma.syncJob.findFirst.mockResolvedValue({
+      id: "sj-100",
+      startedAt: new Date("2026-05-15T00:00:00Z"),
+      completedAt: new Date("2026-05-15T00:01:00Z"),
+      status: "done",
+    });
+    mockPrisma.docCodeMatch.groupBy.mockResolvedValue([
+      { status: "auto_linked", _count: { _all: 4 } },
+      { status: "confirmed", _count: { _all: 2 } },
+    ]);
+    mockPrisma.docCodeRef.groupBy.mockResolvedValue([{ pageId: "p1" }, { pageId: "p2" }, { pageId: "p3" }]);
+    mockPrisma.confluencePage.count.mockResolvedValue(0);
+    mockPrisma.freshnessSkipEvent.groupBy.mockResolvedValue([
+      { reason: "NO_TRANSITION", _count: { _all: 1 } },
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/repos/repo-1/diagnostics" });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.matches.auto_linked).toBe(4);
+    expect(body.matches.confirmed).toBe(2);
+    expect(body.matches.needs_review).toBe(0);
+    expect(body.pagesLinked).toBe(3);
+    // Unfilled reasons default to 0 so the UI doesn't have to handle gaps.
+    expect(body.lastSyncSkipReasons.NO_TRUSTED_MATCH).toBe(0);
+    expect(body.lastSyncSkipReasons.NO_TRANSITION).toBe(1);
+    expect(body.lastSync.status).toBe("done");
+    await app.close();
+  });
+
+  it("scopes match aggregation to the requested repoId and orgId", async () => {
+    mockPrisma.repository.findFirst.mockResolvedValue(MOCK_REPO);
+    mockPrisma.syncJob.findFirst.mockResolvedValue(null);
+    mockPrisma.docCodeMatch.groupBy.mockResolvedValue([]);
+    mockPrisma.docCodeRef.groupBy.mockResolvedValue([]);
+    mockPrisma.confluencePage.count.mockResolvedValue(0);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({ method: "GET", url: "/api/v1/repos/repo-1/diagnostics" });
+
+    expect(mockPrisma.docCodeMatch.groupBy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { orgId: "org-1", repoId: "repo-1" },
+      }),
+    );
+    await app.close();
+  });
+
+  it("returns null lastSync + empty histogram when repo has never synced", async () => {
+    mockPrisma.repository.findFirst.mockResolvedValue({ ...MOCK_REPO, lastSyncedAt: null });
+    mockPrisma.syncJob.findFirst.mockResolvedValue(null);
+    mockPrisma.docCodeMatch.groupBy.mockResolvedValue([]);
+    mockPrisma.docCodeRef.groupBy.mockResolvedValue([]);
+    mockPrisma.confluencePage.count.mockResolvedValue(0);
+    // freshnessSkipEvent.groupBy is NOT invoked when lastSyncJob is null —
+    // do not set a return value; the route resolves Promise.resolve([]) instead.
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/repos/repo-1/diagnostics" });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.lastSync).toBeNull();
+    expect(body.lastSyncSkipReasons.NO_TRUSTED_MATCH).toBe(0);
+    expect(body.matches.auto_linked).toBe(0);
+    await app.close();
+  });
+});
+
+describe("GET /api/v1/repos/:id/sync-runs", () => {
+  beforeEach(() => { vi.clearAllMocks(); setupOrgAuth(); });
+
+  it("returns 404 when repo not found", async () => {
+    mockPrisma.repository.findFirst.mockResolvedValue(null);
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/repos/nope/sync-runs" });
+    expect(res.statusCode).toBe(404);
+    await app.close();
+  });
+
+  it("joins sync rows with skip-reason histogram", async () => {
+    mockPrisma.repository.findFirst.mockResolvedValue(MOCK_REPO);
+    mockPrisma.syncJob.findMany.mockResolvedValue([
+      {
+        id: "sj-2",
+        scope: "repo",
+        status: "done",
+        startedAt: new Date("2026-05-10T00:00:00Z"),
+        completedAt: new Date("2026-05-10T00:01:00Z"),
+      },
+      {
+        id: "sj-1",
+        scope: "repo",
+        status: "done",
+        startedAt: new Date("2026-05-09T00:00:00Z"),
+        completedAt: new Date("2026-05-09T00:01:30Z"),
+      },
+    ]);
+    // syncJobId-tagged path returns nothing; the time-window fallback
+    // attributes by occurredAt against run.startedAt boundaries.
+    mockPrisma.freshnessSkipEvent.groupBy.mockResolvedValue([]);
+    mockPrisma.freshnessSkipEvent.findMany.mockResolvedValue([
+      { reason: "NO_TRUSTED_MATCH", occurredAt: new Date("2026-05-10T00:00:30Z") },
+      { reason: "NO_TRUSTED_MATCH", occurredAt: new Date("2026-05-10T00:00:45Z") },
+      { reason: "NO_RELEVANT_EVENTS", occurredAt: new Date("2026-05-09T00:00:10Z") },
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/repos/repo-1/sync-runs" });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.runs).toHaveLength(2);
+    expect(body.runs[0].id).toBe("sj-2");
+    expect(body.runs[0].skipReasons.NO_TRUSTED_MATCH).toBe(2);
+    expect(body.runs[1].skipReasons.NO_RELEVANT_EVENTS).toBe(1);
     await app.close();
   });
 });

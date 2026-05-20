@@ -15,36 +15,37 @@ datasource db {
 // ============================================================
 
 model Organization {
-  id                    String    @id @default(uuid())
-  name                  String
-  clerkOrgId            String?   @unique
-  createdByClerkUserId  String
-  createdAt             DateTime  @default(now())
-  updatedAt             DateTime  @updatedAt
+  id                   String   @id @default(uuid())
+  name                 String
+  clerkOrgId           String?  @unique
+  createdByClerkUserId String
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
 
-  githubConnection      GitHubConnection?
-  confluenceConnection  ConfluenceConnection?
-  slackConnection       SlackConnection?
-  repositories          Repository[]
-  confluenceSpaces      ConfluenceSpace[]
-  freshnessScores       FreshnessScore[]
-  champions             Champion[]
-  trailEvents           TrailEvent[]
-  syncJobs              SyncJob[]
-  docGenerations        DocGeneration[]
-  docSources            DocSource[]
-  docCodeMatches        DocCodeMatch[]
-  matchSignals          MatchSignal[]
-  matchDecisionLogs     MatchDecisionLog[]
-  docFreshnessStates    DocFreshnessState[]
+  githubConnection             GitHubConnection?
+  confluenceConnection         ConfluenceConnection?
+  slackConnection              SlackConnection?
+  repositories                 Repository[]
+  confluenceSpaces             ConfluenceSpace[]
+  freshnessScores              FreshnessScore[]
+  champions                    Champion[]
+  trailEvents                  TrailEvent[]
+  syncJobs                     SyncJob[]
+  docGenerations               DocGeneration[]
+  docSources                   DocSource[]
+  docCodeMatches               DocCodeMatch[]
+  matchSignals                 MatchSignal[]
+  matchDecisionLogs            MatchDecisionLog[]
+  docFreshnessStates           DocFreshnessState[]
   docFreshnessStateTransitions DocFreshnessStateTransition[]
-  docUpdateProposals    DocUpdateProposal[]
-  specs                 Spec[]
-  sourceFetchAudits     SourceFetchAudit[]
-  repoChangeEvents      RepoChangeEvent[]
-  settings              OrganizationSettings?
-  retentionSweepRuns    RetentionSweepRun[]
-  coverageGapDismissals CoverageGapDismissal[]
+  docUpdateProposals           DocUpdateProposal[]
+  specs                        Spec[]
+  sourceFetchAudits            SourceFetchAudit[]
+  repoChangeEvents             RepoChangeEvent[]
+  freshnessSkipEvents          FreshnessSkipEvent[]
+  settings                     OrganizationSettings?
+  retentionSweepRuns           RetentionSweepRun[]
+  coverageGapDismissals        CoverageGapDismissal[]
 
   @@map("organizations")
 }
@@ -89,20 +90,20 @@ model RetentionSweepRun {
 }
 
 model OrganizationSettings {
-  id              String  @id @default(uuid())
-  orgId           String  @unique
+  id                          String  @id @default(uuid())
+  orgId                       String  @unique
   // P2.4 — overrides default CATEGORY_WEIGHTS. Json shape is
   // Partial<Record<FileCategory, number>>; missing keys fall back to
   // shared defaults.
-  categoryWeights Json?
+  categoryWeights             Json?
   // P2.5 — overrides RELEVANCE_THRESHOLD (default 0.4).
-  relevanceThreshold Float?
+  relevanceThreshold          Float?
   // P2.6 — overrides FRESHNESS.DRIFTING_MAX_DAYS (default 30).
-  driftingMaxDays Int?
+  driftingMaxDays             Int?
   // P2.10 — when true, all Claude/LLM call sites short-circuit to
   // deterministic-only paths. The matcher still works (deterministic
   // signals are unchanged); doc-generation refuses the request.
-  noLLMMode       Boolean @default(false)
+  noLLMMode                   Boolean @default(false)
   // F3 — consent for transmitting the FULL Confluence page body to Claude
   // (only the drafter does this). This is a NEW outbound data class,
   // distinct from `noLLMMode` which governs metadata-only LLM calls.
@@ -111,19 +112,19 @@ model OrganizationSettings {
   // connection card. Re-using `noLLMMode` for body transmission would
   // silently widen consent granted for a smaller data class — see the
   // refined system design at memory/project_impact_feature_system_design.md §2.
-  docBodyToLLM    Boolean @default(false)
+  docBodyToLLM                Boolean @default(false)
   // F3 — rolling 1-hour token cap for the drafter. When the org has used
   // ≥ this many tokens in the last hour, the drafter abstains with
   // draftError="budget-exhausted". Prevents Claude cost runaway when a
   // single org has many simultaneous stale-state transitions (e.g. after
   // an onboarding mass-import). Default 10K tokens/hour ~ enough for ~20
   // drafter runs per hour at typical doc sizes.
-  drafterTokenBudgetPerHour Int @default(10000)
+  drafterTokenBudgetPerHour   Int     @default(10000)
   // K3 (Post-F3) — per-org override for `MAX_DRAFT_BODY_BYTES`. The
   // global default is 100KB; orgs with consistently larger docs can
   // raise this up to 500KB without code changes. API enforces 10K-500K
   // at the boundary as a guardrail against operator typos.
-  drafterMaxBodyBytes       Int @default(100000)
+  drafterMaxBodyBytes         Int     @default(100000)
   // T1 (Post-F3 follow-up) — operator-only diagnostic. When true, the
   // drafter emits one extra structured log line on validator-failure
   // abstain containing a bounded 400-byte slice of Claude's raw response
@@ -137,10 +138,10 @@ model OrganizationSettings {
   // SourceFetchAudit=90, MatchDecisionLog=indefinite — represented as
   // null with a special sentinel "0 = keep forever" enforced by the
   // reaper). Reaper runs nightly and deletes rows older than the limit.
-  retainRepoChangeEventDays  Int?
-  retainTrailEventDays       Int?
-  retainSourceFetchAuditDays Int?
-  retainMatchDecisionLogDays Int?
+  retainRepoChangeEventDays   Int?
+  retainTrailEventDays        Int?
+  retainSourceFetchAuditDays  Int?
+  retainMatchDecisionLogDays  Int?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -164,37 +165,37 @@ enum DocProvider {
 }
 
 model DocSource {
-  id             String      @id @default(uuid())
-  orgId          String
-  provider       DocProvider
-  externalId     String
-  title          String
-  url            String?
-  spaceId        String?
-  spaceName      String?
-  contentHash    String?
-  lastModifiedAt DateTime?
-  lastSyncedAt   DateTime?
+  id              String      @id @default(uuid())
+  orgId           String
+  provider        DocProvider
+  externalId      String
+  title           String
+  url             String?
+  spaceId         String?
+  spaceName       String?
+  contentHash     String?
+  lastModifiedAt  DateTime?
+  lastSyncedAt    DateTime?
   // P2.9 — when true, the doc is treated as evergreen / aspirational and
   // never demoted from `fresh` by code-side change events. Breaking spec
   // signals still demote it (a removed endpoint really did break the doc).
-  evergreen      Boolean     @default(false)
+  evergreen       Boolean     @default(false)
   // L1 (Post-F3 sprint) — when true, the drafter is allowed to rewrite a
   // macro-bearing page. Default false preserves the abstain-over-strip
   // trust contract. The diff view shows a warning when the resulting
   // draft has `draftStrippedMacros=true`. Per-doc opt-in surface lives
   // alongside the evergreen toggle.
-  allowMacroStrip Boolean    @default(false)
-  createdAt      DateTime    @default(now())
-  updatedAt      DateTime    @updatedAt
+  allowMacroStrip Boolean     @default(false)
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
 
-  org             Organization        @relation(fields: [orgId], references: [id], onDelete: Cascade)
-  confluencePage  ConfluencePage?
-  matches         DocCodeMatch[]
-  decisionLogs    MatchDecisionLog[]
-  freshnessStates DocFreshnessState[]
+  org                       Organization                  @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  confluencePage            ConfluencePage?
+  matches                   DocCodeMatch[]
+  decisionLogs              MatchDecisionLog[]
+  freshnessStates           DocFreshnessState[]
   freshnessStateTransitions DocFreshnessStateTransition[]
-  proposals       DocUpdateProposal[]
+  proposals                 DocUpdateProposal[]
 
   @@unique([orgId, provider, externalId])
   @@index([orgId, provider])
@@ -289,45 +290,45 @@ model Dependency {
 // ============================================================
 
 model ConfluenceConnection {
-  id             String    @id @default(uuid())
-  orgId          String    @unique
-  cloudId        String
-  siteUrl        String
-  accessToken    String
-  refreshToken   String
-  tokenExpiresAt DateTime
-  scopes         String[]
-  lastSyncedAt   DateTime?
-  syncStage      String    @default("idle")
-  syncStartedAt  DateTime?
-  syncFinishedAt DateTime?
-  syncError      String?
+  id                    String    @id @default(uuid())
+  orgId                 String    @unique
+  cloudId               String
+  siteUrl               String
+  accessToken           String
+  refreshToken          String
+  tokenExpiresAt        DateTime
+  scopes                String[]
+  lastSyncedAt          DateTime?
+  syncStage             String    @default("idle")
+  syncStartedAt         DateTime?
+  syncFinishedAt        DateTime?
+  syncError             String?
   // Structured warnings collected during an otherwise-successful sync (e.g.
   // listPages threw for one space but the other N completed). NULL on clean
   // runs. `syncError` keeps its role for full-failure messages — these two
   // fields are orthogonal: a sync can succeed with warnings, or fail with
   // both a top-level error and accumulated partial warnings.
-  syncErrorSummary Json?
+  syncErrorSummary      Json?
   // Lock-busy drops are written here when runWithOrgLock exhausts retries
   // and silently drops a Confluence-scope job. Without this, the UI keeps
   // spinning "Refreshing…" until the 30-min stuck-sync reaper. The fields
   // are cleared whenever a new refresh successfully advances to "done".
-  syncDroppedAt     DateTime?
-  syncDroppedReason String?
+  syncDroppedAt         DateTime?
+  syncDroppedReason     String?
   // P1 progress (2026-05-14): per-stage counts let the UI show
   // "Ingesting 14/26 pages" instead of a binary spinner. Both null when
   // no refresh is in flight; both set during a refresh. They are NOT
   // reset on "done" — the last successful counts remain for reference
   // until the next claim starts.
-  syncPageTotal       Int?
-  syncPageProcessed   Int?
+  syncPageTotal         Int?
+  syncPageProcessed     Int?
   // Cancellation primitive: the API endpoint sets this when the user
   // clicks Cancel; job handlers check it at every chunk boundary and
   // bail early. Once flipped, the chain writes syncStage="cancelled"
   // on the way out. NULL when no cancel has been requested.
   syncCancelRequestedAt DateTime?
-  createdAt      DateTime  @default(now())
-  updatedAt      DateTime  @updatedAt
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
 
   org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
 
@@ -362,13 +363,13 @@ model ConfluencePage {
   // `content`. The body itself is fetched ephemerally via withEphemeralFetch
   // whenever the matcher needs it; we never retain it.
   structuralFingerprint Json?
-  lastUpdatedAt    DateTime?
-  lastUpdatedBy    String?
-  parentPageId     String?
-  status           String    @default("current")
-  docSourceId      String?   @unique
-  createdAt        DateTime  @default(now())
-  updatedAt        DateTime  @updatedAt
+  lastUpdatedAt         DateTime?
+  lastUpdatedBy         String?
+  parentPageId          String?
+  status                String    @default("current")
+  docSourceId           String?   @unique
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
 
   space           ConfluenceSpace  @relation(fields: [spaceId], references: [id], onDelete: Cascade)
   docSource       DocSource?       @relation(fields: [docSourceId], references: [id], onDelete: SetNull)
@@ -495,8 +496,8 @@ model TrailEvent {
 model SyncJob {
   id          String    @id @default(uuid())
   orgId       String
-  scope       String    // "org" or "repo"
-  repoId      String?   // null for org-wide sync
+  scope       String // "org" or "repo"
+  repoId      String? // null for org-wide sync
   status      String    @default("active") // active | done | failed
   progress    Int       @default(0) // 0–100
   error       String?
@@ -507,6 +508,38 @@ model SyncJob {
 
   @@index([orgId, status])
   @@map("sync_jobs")
+}
+
+// Structured reason for "computeFreshness ran on this page but didn't
+// produce a proposal." Without these the UI can only show silence — a
+// user pushes a commit, the pipeline runs, nothing surfaces, and the
+// only way to diagnose is SQL. Persisted per-page so the diagnostics
+// endpoint can group by reason/repo/sync.
+enum FreshnessSkipReason {
+  NO_DOC_SOURCE
+  NO_TRUSTED_MATCH
+  MATCH_UNTRUSTED_MID_COMPUTE
+  NO_RELEVANT_EVENTS
+  NO_TRANSITION
+  DEDUP_OPEN_PROPOSAL
+}
+
+model FreshnessSkipEvent {
+  id          String              @id @default(uuid())
+  orgId       String
+  pageId      String?
+  docSourceId String?
+  repoId      String?
+  reason      FreshnessSkipReason
+  syncJobId   String?
+  occurredAt  DateTime            @default(now())
+
+  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, repoId, occurredAt])
+  @@index([orgId, reason, occurredAt])
+  @@index([syncJobId])
+  @@map("freshness_skip_events")
 }
 
 // ============================================================
@@ -554,7 +587,7 @@ model DocGeneration {
   spaceId          String?
   title            String
   status           String    @default("pending") // pending | generating | created | failed | skipped
-  progress         Int       @default(0)         // 0-100, updated per section during generation
+  progress         Int       @default(0) // 0-100, updated per section during generation
   error            String?
   generatedAt      DateTime?
   createdAt        DateTime  @default(now())
@@ -738,9 +771,9 @@ model Spec {
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 
-  org             Organization        @relation(fields: [orgId], references: [id], onDelete: Cascade)
-  matches         DocCodeMatch[]
-  decisionLogs    MatchDecisionLog[]
+  org               Organization       @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  matches           DocCodeMatch[]
+  decisionLogs      MatchDecisionLog[]
   specChangeSignals SpecChangeSignal[]
 
   @@unique([orgId, source, externalId])
@@ -762,25 +795,25 @@ enum DocProposalStatus {
   dismissed
   applied
   // F3 — proposal lifecycle extensions:
-  applying      // user clicked Approve; write-back worker job in flight
-  superseded    // drafter saw a new breaking signal OR Confluence page was deleted mid-flight
+  applying // user clicked Approve; write-back worker job in flight
+  superseded // drafter saw a new breaking signal OR Confluence page was deleted mid-flight
 }
 
 model DocUpdateProposal {
   // ── identity + lifecycle (existing) ─────────────────────────────
-  id               String            @id @default(uuid())
-  orgId            String
-  matchId          String
-  docSourceId      String
-  triggeringState  FreshnessState
-  status           DocProposalStatus @default(open)
-  changeSummary    String?
+  id                String            @id @default(uuid())
+  orgId             String
+  matchId           String
+  docSourceId       String
+  triggeringState   FreshnessState
+  status            DocProposalStatus @default(open)
+  changeSummary     String?
   // S1.2 — `relatedCommits Json?` was dropped (P3.B.3 cleanup). Evidence
   // is now event IDs referencing RepoChangeEvent.id; this finishes the
   // migration started on FreshnessScore. UI joins these IDs to surface
   // commit metadata at read time instead of carrying a snapshot.
-  relatedEventIds  String[]          @default([])
-  dismissedReason  String?
+  relatedEventIds   String[]          @default([])
+  dismissedReason   String?
   // F3 — structured reject category (parallel to dismissedReason free text).
   // Enables G2 readiness script to compute accept-rate without parsing free-text.
   // Values handled at the API layer (Zod):
@@ -793,40 +826,40 @@ model DocUpdateProposal {
   // All fields nullable: drafter may abstain, or may not have run yet.
   // `draftBody` is allow-listed in schemaForbiddenColumns.test.ts with
   // the trust-gate reasoning. Cap 50KB enforced at the writer.
-  draftBody         String?
-  draftBodyHash     String?    // sha256(draftBody) — cheap change detection
-  draftedAt         DateTime?
-  draftSignalIds    String[]   @default([])
-  draftEventIds     String[]   @default([])
-  draftModel        String?    // "claude-sonnet-4-…" — for cross-model eval
+  draftBody      String?
+  draftBodyHash  String? // sha256(draftBody) — cheap change detection
+  draftedAt      DateTime?
+  draftSignalIds String[]  @default([])
+  draftEventIds  String[]  @default([])
+  draftModel     String? // "claude-sonnet-4-…" — for cross-model eval
   // Abstain reason when drafter declined to write a body:
   //   "no-consent" | "low-confidence" | "evergreen" | "macro-bearing"
   //   | "oversized" | "budget-exhausted" | "invalid-output"
-  draftError        String?
+  draftError     String?
 
   // ── F3 apply state (set by approve + writeProposalDraftToConfluence) ─
-  applyingAt           DateTime?
-  appliedAt            DateTime?
-  confluenceDraftLink  String?
+  applyingAt          DateTime?
+  appliedAt           DateTime?
+  confluenceDraftLink String?
   // Apply error when Confluence write fails or stale-applying reaper fires:
   //   "target-deleted" | "version-conflict" | "auth-failed"
   //   | "rate-limited" | "stuck-applying-reaped"
   //   | "validation-failed:{status}"  (4xx — body in applyErrorDetail)
-  applyError           String?
+  applyError          String?
   // T2 — Confluence response body (truncated to 8KB) captured when the
   // write fails with a 4xx client-error. Lets a reviewer see WHAT
   // Confluence rejected (unbalanced XHTML, unknown macro placeholder,
   // sentinel residue) without re-running the call manually.
-  applyErrorDetail     String?    @db.Text
+  applyErrorDetail    String?   @db.Text
 
   // L1 (Post-F3 sprint) — true when the drafter rewrote a macro-bearing
   // page because docSource.allowMacroStrip=true. The diff view renders a
   // warning banner above the diff so the reviewer knows the published
   // draft will be missing N Confluence macros.
-  draftStrippedMacros  Boolean           @default(false)
+  draftStrippedMacros Boolean @default(false)
 
-  createdAt        DateTime          @default(now())
-  updatedAt        DateTime          @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   org       Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
   match     DocCodeMatch @relation(fields: [matchId], references: [id], onDelete: Cascade)
@@ -893,12 +926,12 @@ model DocFreshnessState {
 // joins them at render time; no FK so a later event deletion doesn't
 // cascade-delete the historical transition row.
 model DocFreshnessStateTransition {
-  id              String         @id @default(uuid())
+  id              String          @id @default(uuid())
   orgId           String
   docSourceId     String
   fromState       FreshnessState?
   toState         FreshnessState
-  transitionedAt  DateTime       @default(now())
+  transitionedAt  DateTime        @default(now())
   triggerEventId  String?
   triggerSignalId String?
 
@@ -930,14 +963,14 @@ model SourceFetchAudit {
   orgId         String
   jobId         String
   jobName       String
-  provider      String            // "github" | "confluence" | future
-  resource      String            // file path, page id, spec path
+  provider      String // "github" | "confluence" | future
+  resource      String // file path, page id, spec path
   bytes         Int
   durationMs    Int
   result        SourceFetchResult
   errorMessage  String?
   fetchedAt     DateTime          @default(now())
-  retainedUntil DateTime?         // null = dropped after job
+  retainedUntil DateTime? // null = dropped after job
 
   org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
 
@@ -984,21 +1017,26 @@ enum FileCategory {
 }
 
 model RepoChangeEvent {
-  id          String            @id @default(uuid())
-  orgId       String
-  repoId      String
-  commitSha   String
-  ref         String                                  // e.g. "refs/heads/main"
-  parentSha   String?
-  authorLogin String?
-  authoredAt  DateTime
-  receivedAt  DateTime          @default(now())
-  source      ChangeEventSource
-  prNumber    Int?                                    // set when source = pr_merge
+  id             String            @id @default(uuid())
+  orgId          String
+  repoId         String
+  commitSha      String
+  ref            String // e.g. "refs/heads/main"
+  parentSha      String?
+  authorLogin    String?
+  // Git-side author name. Always present in the underlying commit (it's part
+  // of `git commit --author`), even when GitHub can't resolve the email to a
+  // user account. Populated alongside authorLogin so the UI can fall back to
+  // a real human name instead of "unknown author".
+  authorName     String?
+  authoredAt     DateTime
+  receivedAt     DateTime          @default(now())
+  source         ChangeEventSource
+  prNumber       Int? // set when source = pr_merge
   // P2.8 — parsed conventional-commit kind from the message headline.
   // Used in computeFreshness as a multiplier on the file-category
   // weight (refactor/chore/style/build/ci/docs/test → 0.5×).
-  commitKind  String?
+  commitKind     String?
   // S1.1 — commit-message HEADLINE only, trimmed and capped at 200 chars
   // by truncateCommitHeadline() at the writer side. Surfaces in the
   // computeFreshness LLM summary so the model gets real commit intent
@@ -1007,10 +1045,10 @@ model RepoChangeEvent {
   // is metadata-adjacent, body would be source-content adjacent).
   commitHeadline String?
 
-  org             Organization              @relation(fields: [orgId], references: [id], onDelete: Cascade)
-  repo            Repository                @relation(fields: [repoId], references: [id], onDelete: Cascade)
-  fileSignals     ChangedFileSignal[]
-  specSignals     SpecChangeSignal[]
+  org              Organization            @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  repo             Repository              @relation(fields: [repoId], references: [id], onDelete: Cascade)
+  fileSignals      ChangedFileSignal[]
+  specSignals      SpecChangeSignal[]
   docInRepoSignals DocInRepoChangeSignal[]
 
   @@unique([orgId, repoId, commitSha])
@@ -1021,14 +1059,14 @@ model RepoChangeEvent {
 
 model ChangedFileSignal {
   id         String         @id @default(uuid())
-  orgId      String                                   // denormalized for query convenience
+  orgId      String // denormalized for query convenience
   eventId    String
   filePath   String
   changeKind FileChangeKind
   category   FileCategory
   weight     Float
 
-  event      RepoChangeEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  event RepoChangeEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
 
   @@unique([eventId, filePath])
   @@index([orgId, eventId])
@@ -1073,12 +1111,12 @@ enum SpecChangeType {
 
 model SpecChangeSignal {
   id         String         @id @default(uuid())
-  orgId      String                                       // denormalized for query convenience
+  orgId      String // denormalized for query convenience
   eventId    String
   specId     String
   changeType SpecChangeType
-  pointer    String                                       // JSON-pointer or "METHOD /path"
-  before     Json?                                        // ≤2KB normalized fragment, NOT raw spec
+  pointer    String // JSON-pointer or "METHOD /path"
+  before     Json? // ≤2KB normalized fragment, NOT raw spec
   after      Json?
   createdAt  DateTime       @default(now())
 
@@ -1110,10 +1148,10 @@ model SpecChangeSignal {
 
 model DocInRepoChangeSignal {
   id                String         @id @default(uuid())
-  orgId             String                                       // denormalized for query convenience
+  orgId             String // denormalized for query convenience
   eventId           String
-  filePath          String                                       // e.g. "README.md", "docs/architecture.md"
-  changeKind        FileChangeKind                               // added | removed | modified | renamed
+  filePath          String // e.g. "README.md", "docs/architecture.md"
+  changeKind        FileChangeKind // added | removed | modified | renamed
   headingsAdded     String[]
   headingsRemoved   String[]
   linksAdded        String[]
@@ -1157,13 +1195,13 @@ enum CoverageGapKind {
 }
 
 model CoverageGapDismissal {
-  id                      String          @id @default(uuid())
-  orgId                   String
-  kind                    CoverageGapKind
-  subjectId               String
-  reason                  String?
-  dismissedByClerkUserId  String
-  dismissedAt             DateTime        @default(now())
+  id                     String          @id @default(uuid())
+  orgId                  String
+  kind                   CoverageGapKind
+  subjectId              String
+  reason                 String?
+  dismissedByClerkUserId String
+  dismissedAt            DateTime        @default(now())
 
   org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
 

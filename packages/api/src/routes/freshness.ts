@@ -278,6 +278,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
                   // antatlas-api/docs/backlog/impact-commit-type-flow-audit.md.
                   commitKind: true,
                   authorLogin: true,
+                  authorName: true,
                   authoredAt: true,
                   repo: { select: { name: true, fullName: true } },
                   // Impact-1 — join per-file change signals so the dashboard's
@@ -294,7 +295,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
             : Promise.resolve([] as Array<{
                 id: string; commitSha: string; commitHeadline: string | null;
                 commitKind: string | null;
-                authorLogin: string | null; authoredAt: Date;
+                authorLogin: string | null; authorName: string | null; authoredAt: Date;
                 repo: { name: string; fullName: string };
                 fileSignals: { filePath: string }[];
               }>),
@@ -371,6 +372,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
                   // documented in docs/system-designs/impact-commit-type-flow.md.
                   commitKind: e.commitKind,
                   authorLogin: e.authorLogin,
+                  authorName: e.authorName,
                   authoredAt: e.authoredAt.toISOString(),
                   repoName: e.repo.name,
                   // Impact-1 — `repoFullName` (owner/repo) lets the frontend
@@ -971,6 +973,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
                   commitSha: true,
                   ref: true,
                   authorLogin: true,
+                  authorName: true,
                   authoredAt: true,
                   prNumber: true,
                   source: true,
@@ -992,11 +995,17 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
                   changeType: true,
                   pointer: true,
                   eventId: true,
+                  // Normalized ≤2KB before/after fragments; surfaced in the
+                  // freshness detail drawer so reviewers can see exactly what
+                  // the contract was vs what it became, not just the verdict.
+                  before: true,
+                  after: true,
                   event: {
                     select: {
                       commitSha: true,
                       authoredAt: true,
                       authorLogin: true,
+                      authorName: true,
                       prNumber: true,
                       repo: { select: { fullName: true } },
                     },
@@ -1034,6 +1043,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
               commitSha: e.commitSha,
               ref: e.ref,
               authorLogin: e.authorLogin,
+              authorName: e.authorName,
               authoredAt: e.authoredAt.toISOString(),
               prNumber: e.prNumber,
               source: e.source,
@@ -1046,9 +1056,12 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
               changeType: s.changeType,
               pointer: s.pointer,
               eventId: s.eventId,
+              before: s.before ?? null,
+              after: s.after ?? null,
               commitSha: s.event.commitSha,
               authoredAt: s.event.authoredAt.toISOString(),
               authorLogin: s.event.authorLogin,
+              authorName: s.event.authorName,
               prNumber: s.event.prNumber,
               repoFullName: s.event.repo.fullName,
             })),

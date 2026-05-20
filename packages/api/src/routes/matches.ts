@@ -58,6 +58,11 @@ const listQuerySchema = z.object({
   // "triage backlog" rows use this so a click lands on exactly the
   // unmapped pages of one space — no scroll, no scan-by-title.
   spaceId: z.string().uuid().optional(),
+  // Repo diagnostics deeplink. Narrows the queue to matches whose target
+  // repository is this one — the "approve them here" CTA on the repo
+  // diagnostics page lands the reviewer on exactly the matches blocking
+  // that repo from producing proposals.
+  repoId: z.string().uuid().optional(),
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(50),
 });
@@ -146,6 +151,10 @@ export async function matchesRoutes(fastify: FastifyInstance) {
             }
           : {};
 
+        const repoWhere: Prisma.DocCodeMatchWhereInput = query.repoId
+          ? { repoId: query.repoId }
+          : {};
+
         // q is OR-ed across the same columns we render in the table so reviewers
         // can search by what they see (doc title, target name). Case-insensitive
         // ILIKE in Postgres.
@@ -153,6 +162,7 @@ export async function matchesRoutes(fastify: FastifyInstance) {
           ? {
               ...statusWhere,
               ...spaceWhere,
+              ...repoWhere,
               OR: [
                 { docSource: { title: { contains: query.q, mode: "insensitive" } } },
                 { repo: { name: { contains: query.q, mode: "insensitive" } } },
@@ -161,7 +171,7 @@ export async function matchesRoutes(fastify: FastifyInstance) {
                 { service: { name: { contains: query.q, mode: "insensitive" } } },
               ],
             }
-          : { ...statusWhere, ...spaceWhere };
+          : { ...statusWhere, ...spaceWhere, ...repoWhere };
         const [total, matches] = await Promise.all([
           prisma.docCodeMatch.count({ where }),
           prisma.docCodeMatch.findMany({

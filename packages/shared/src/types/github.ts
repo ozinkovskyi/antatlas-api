@@ -98,6 +98,13 @@ export interface GitHubCommitDetail {
   sha: string;
   parents: Array<{ sha: string }>;
   files?: GitHubCommitDetailFile[];
+  // Git author block — name is always present in the commit data itself,
+  // regardless of whether GitHub can resolve the email to a user account.
+  // Used by the backfill enrichment pass to heal legacy null-author rows.
+  commit?: { author?: { name?: string | null } };
+  // GitHub-resolved user object — null when the commit email isn't linked
+  // to a GitHub account.
+  author?: { login?: string | null } | null;
 }
 
 // P1.2b — GitHub push webhook payload (subset we consume).

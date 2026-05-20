@@ -61,6 +61,11 @@ interface RepoSlim {
 export interface BackfillResult {
   inserted: number;
   alreadyPresent: number;
+  /** Rows that already existed but had incomplete author info — updated
+   *  in place from the commit-list payload without spending an extra
+   *  detail API call. Self-healing path for rows ingested before
+   *  authorName capture or before GitHub's webhook resolved the login. */
+  enriched: number;
   classifyEnqueued: number;
   walked: number;
   /** S1.5 — pages for which a targeted COMPUTE_FRESHNESS was enqueued. */
@@ -81,7 +86,7 @@ export async function backfillRepoChangeEvents(
   const [owner] = repo.fullName.split("/");
   if (!owner) {
     logger.warn({ repoId: repo.id, fullName: repo.fullName }, "Cannot parse owner");
-    return { inserted: 0, alreadyPresent: 0, classifyEnqueued: 0, walked: 0, freshnessEnqueued: 0 };
+    return { inserted: 0, alreadyPresent: 0, enriched: 0, classifyEnqueued: 0, walked: 0, freshnessEnqueued: 0 };
   }
 
   // Find the most recent existing event for this repo. New commits since
@@ -114,6 +119,7 @@ export async function backfillRepoChangeEvents(
 
   let inserted = 0;
   let alreadyPresent = 0;
+  let enriched = 0;
   let classifyEnqueued = 0;
   // S1.5 — accumulate touched paths across ALL newly-inserted commits so
   // we can fire ONE targeted COMPUTE_FRESHNESS at the end of the walk,
@@ -151,6 +157,10 @@ export async function backfillRepoChangeEvents(
 
       // Detect whether this commit is already in the event log; we want to
       // skip the per-commit detail fetch if so, to save GitHub API budget.
+      // We also fetch the author fields so we can heal rows that predate
+      // authorName capture (or where the webhook payload didn't resolve
+      // the login) — listCommits already carries the data we need, so the
+      // heal path costs zero extra API calls.
       const existing = await prisma.repoChangeEvent.findUnique({
         where: {
           orgId_repoId_commitSha: {
@@ -159,10 +169,25 @@ export async function backfillRepoChangeEvents(
             commitSha: commit.sha,
           },
         },
-        select: { id: true },
+        select: { id: true, authorLogin: true, authorName: true },
       });
       if (existing) {
-        alreadyPresent++;
+        const nextAuthorName = existing.authorName ?? commit.commit?.author?.name ?? null;
+        // Never overwrite a non-null login (webhook-resolved usernames
+        // can be present even when the REST API can't resolve the email
+        // mapping — preserving the richer source).
+        const nextAuthorLogin = existing.authorLogin ?? commit.author?.login ?? null;
+        const needsUpdate =
+          nextAuthorName !== existing.authorName || nextAuthorLogin !== existing.authorLogin;
+        if (needsUpdate) {
+          await prisma.repoChangeEvent.update({
+            where: { id: existing.id },
+            data: { authorName: nextAuthorName, authorLogin: nextAuthorLogin },
+          });
+          enriched++;
+        } else {
+          alreadyPresent++;
+        }
         continue;
       }
 
@@ -197,6 +222,7 @@ export async function backfillRepoChangeEvents(
           ref: `refs/heads/${repo.defaultBranch}`,
           parentSha: commit.parents[0]?.sha ?? null,
           authorLogin: commit.author?.login ?? null,
+          authorName: commit.commit?.author?.name ?? null,
           authoredAt,
           source: "backfill",
           prNumber: null,
@@ -234,6 +260,56 @@ export async function backfillRepoChangeEvents(
     }
   }
 
+  // Legacy enrichment pass: heal rows whose authorName is null AND whose
+  // authoredAt sits before the `since` cutoff (i.e. were missed by the
+  // main walk above). One getCommitDetail call per legacy row, bounded
+  // by LEGACY_ENRICHMENT_CAP so a freshly-migrated repo with thousands
+  // of legacy rows doesn't burn the GitHub API budget in one sync — the
+  // remainder is healed across subsequent syncs. Existing non-null
+  // authorLogin is preserved (webhook-resolved usernames can be present
+  // even when the REST API can't resolve the email).
+  const LEGACY_ENRICHMENT_CAP = 50;
+  const legacyRows = await prisma.repoChangeEvent.findMany({
+    where: {
+      orgId: repo.orgId,
+      repoId: repo.id,
+      authorName: null,
+      authoredAt: { lt: since },
+    },
+    select: { id: true, commitSha: true, authorLogin: true },
+    take: LEGACY_ENRICHMENT_CAP,
+  });
+  let legacyEnrichmentRemaining = 0;
+  if (legacyRows.length === LEGACY_ENRICHMENT_CAP) {
+    const totalLegacy = await prisma.repoChangeEvent.count({
+      where: {
+        orgId: repo.orgId,
+        repoId: repo.id,
+        authorName: null,
+        authoredAt: { lt: since },
+      },
+    });
+    legacyEnrichmentRemaining = Math.max(0, totalLegacy - LEGACY_ENRICHMENT_CAP);
+  }
+  for (const row of legacyRows) {
+    try {
+      const detail = await getCommitDetail(token, owner, repo.name, row.commitSha);
+      const nextAuthorName = detail.commit?.author?.name ?? null;
+      const nextAuthorLogin = row.authorLogin ?? detail.author?.login ?? null;
+      if (nextAuthorName == null && nextAuthorLogin === row.authorLogin) continue;
+      await prisma.repoChangeEvent.update({
+        where: { id: row.id },
+        data: { authorName: nextAuthorName, authorLogin: nextAuthorLogin },
+      });
+      enriched++;
+    } catch (err) {
+      logger.warn(
+        { err: err instanceof Error ? err.message : String(err), sha: row.commitSha },
+        "Legacy author enrichment failed — skipping commit",
+      );
+    }
+  }
+
   // S1.5 — after the commit-walk loop, enqueue ONE targeted
   // COMPUTE_FRESHNESS for the union of pages whose linked code just
   // changed. Without this, the Refresh-button / nightly-cron ingest
@@ -268,11 +344,13 @@ export async function backfillRepoChangeEvents(
       walked: commits.length,
       inserted,
       alreadyPresent,
+      enriched,
+      legacyEnrichmentRemaining,
       classifyEnqueued,
       freshnessEnqueued,
     },
     "Backfill complete",
   );
 
-  return { inserted, alreadyPresent, classifyEnqueued, walked: commits.length, freshnessEnqueued };
+  return { inserted, alreadyPresent, enriched, classifyEnqueued, walked: commits.length, freshnessEnqueued };
 }

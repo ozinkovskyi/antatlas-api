@@ -70,6 +70,10 @@ export interface PushCommit {
   sha: string;
   parentSha: string | null;
   authorLogin: string | null;
+  // Git author name from the underlying commit. Always present in
+  // well-formed pushes (it's part of the git data itself); kept as
+  // fallback when authorLogin can't be resolved by GitHub.
+  authorName: string | null;
   authoredAt: string;            // ISO 8601 from GitHub
   /** P2.8 — conventional-commit kind parsed from the message headline.
    *  `null` when unparseable. */

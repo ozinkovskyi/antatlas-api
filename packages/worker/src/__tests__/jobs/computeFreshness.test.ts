@@ -40,6 +40,9 @@ vi.mock("@prisma/client", async (importOriginal) => {
     specChangeSignal: { findMany: vi.fn().mockResolvedValue([]) },
     // P2.4 — per-org overrides; tests don't customize, default null = use shared defaults
     organizationSettings: { findUnique: vi.fn().mockResolvedValue(null) },
+    // Trust-gate observability — single create per skipped page so the
+    // diagnostics endpoint can group by reason.
+    freshnessSkipEvent: { create: vi.fn().mockResolvedValue({}) },
   };
   // Preserve the real Prisma namespace export so code that uses
   // Prisma.JsonNull / Prisma.InputJsonValue (e.g. docUpdateProposal) works.
@@ -1592,5 +1595,103 @@ describe("computeFreshness — F3 drafter trigger (B2)", () => {
     expect(call).toBeDefined();
     const payload = call![1] as Record<string, unknown>;
     expect(Object.keys(payload).sort()).toEqual(["orgId", "proposalId"]);
+  });
+});
+
+describe("computeFreshness — trust-gate skip events (observability)", () => {
+  let prisma: ReturnType<typeof makePrisma>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma = makePrisma();
+  });
+
+  it("records NO_TRUSTED_MATCH when match is needs_review", async () => {
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: "page-skip-trust" }),
+    ]);
+    setMatchStatus(prisma, "needs_review");
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.freshnessSkipEvent.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          orgId: "org-1",
+          reason: "NO_TRUSTED_MATCH",
+          pageId: "page-skip-trust",
+        }),
+      }),
+    );
+  });
+
+  it("records NO_DOC_SOURCE when page has no docSource", async () => {
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: "page-no-ds", docSourceId: null }),
+    ]);
+    // No match lookup happens (docSourceId is null), so the trust gate fires
+    // NO_DOC_SOURCE rather than NO_TRUSTED_MATCH.
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.freshnessSkipEvent.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          reason: "NO_DOC_SOURCE",
+          pageId: "page-no-ds",
+        }),
+      }),
+    );
+  });
+
+  it("records MATCH_UNTRUSTED_MID_COMPUTE when the match becomes untrusted between trust-gate and maybeCreateProposal", async () => {
+    // Outer trust gate uses docCodeMatch.findFirst → auto_linked, passes.
+    // maybeCreateProposal does its own findUnique → reviewer rejected/deferred
+    // the match in the gap → reason="untrusted" → skip fires.
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: "page-race", lastUpdatedAt: new Date("2024-01-01T00:00:00Z"), codeDate: new Date("2024-02-15T00:00:00Z") }),
+    ]);
+    setMatchStatus(prisma, "auto_linked");
+    // The race: findUnique inside maybeCreateProposal sees a non-eligible status.
+    // Scoped to a single call (Once) so the override doesn't leak into the
+    // next test — vi.clearAllMocks only clears call history, not implementations.
+    (prisma.docCodeMatch.findUnique as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      status: "needs_review",
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.freshnessSkipEvent.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          reason: "MATCH_UNTRUSTED_MID_COMPUTE",
+          pageId: "page-race",
+        }),
+      }),
+    );
+    // Proposal must NOT be created on the untrusted path.
+    expect(prisma.docUpdateProposal.create).not.toHaveBeenCalled();
+  });
+
+  it("does NOT record a skip when a proposal is created on stale transition", async () => {
+    const docDate = new Date("2024-01-01T00:00:00Z");
+    const codeDate = new Date("2024-02-15T00:00:00Z"); // 45 days → stale
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: "page-fires", lastUpdatedAt: docDate, codeDate }),
+    ]);
+    setMatchStatus(prisma, "auto_linked");
+    // Make persistDocFreshnessFromDecision report fresh→stale transition so
+    // maybeCreateProposal returns reason="created".
+    (prisma.docFreshnessState.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      state: "fresh",
+    });
+    (prisma.docUpdateProposal.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    (prisma.docUpdateProposal.create as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "prop-1",
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.freshnessSkipEvent.create).not.toHaveBeenCalled();
   });
 });
