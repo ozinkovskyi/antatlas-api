@@ -8,10 +8,14 @@ import {
   getFileTree,
   getFileCommits,
   getFileContent,
+  getFileContentOrNull,
 } from "../integrations/github.client.js";
 import { isLikelySpecPath, parseSpec } from "../parsers/openapi.js";
+import { parseCodeowners, type CodeownersRule } from "../parsers/codeowners.js";
 import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
 import { backfillRepoChangeEvents } from "./backfillRepoChangeEvents.js";
+
+const CODEOWNERS_CANDIDATES = [".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"];
 
 const prisma = new PrismaClient();
 const logger = pino({ name: "ingestRepos" });
@@ -301,6 +305,56 @@ async function doIngestion(job: Job<IngestReposPayload>) {
 
     // Stage 3 done: specs ingested (cumulative 0.65 of repo)
     await updateSyncJob(syncJobId, { progress: repoStageProgress(ri, 0.65) });
+
+    // CODEOWNERS ingestion — fetch `.github/CODEOWNERS` (or fallback paths),
+    // parse, wipe-and-replace the RepoCodeowner rows for this repo in one
+    // transaction. 404 across all candidates means the repo has no CODEOWNERS
+    // file → wipe rules. Any other error preserves last-known-good (don't
+    // erase rules on transient GitHub failures).
+    try {
+      let found: { sourcePath: string; rules: CodeownersRule[] } | null = null;
+      for (const candidate of CODEOWNERS_CANDIDATES) {
+        const parsed = await withEphemeralFetch(
+          {
+            orgId,
+            jobId: String(job.id ?? ""),
+            jobName: JOBS.INGEST_REPOS,
+            provider: "github",
+            resource: candidate,
+          },
+          () => getFileContentOrNull(token, owner!, ghRepo.name, candidate, ghRepo.default_branch),
+          (content) =>
+            content === null
+              ? null
+              : { sourcePath: candidate, rules: parseCodeowners(content) },
+        );
+        if (parsed) {
+          found = parsed;
+          break;
+        }
+      }
+      await prisma.$transaction(async (tx) => {
+        await tx.repoCodeowner.deleteMany({ where: { repoId: repo.id } });
+        if (found && found.rules.length > 0) {
+          await tx.repoCodeowner.createMany({
+            data: found.rules.map((r, i) => ({
+              orgId,
+              repoId: repo.id,
+              pattern: r.pattern,
+              owners: r.owners,
+              ruleOrder: i,
+              sourcePath: found!.sourcePath,
+            })),
+          });
+        }
+      });
+      logger.info(
+        { repoId: repo.id, sourcePath: found?.sourcePath ?? null, ruleCount: found?.rules.length ?? 0 },
+        "CODEOWNERS ingested",
+      );
+    } catch (err) {
+      logger.warn({ err, repoId: repo.id }, "CODEOWNERS fetch failed; keeping previous rules");
+    }
 
     // P1.2d — backfill RepoChangeEvent rows from recent commit history so
     // freshness has something to read for repos that haven't received push

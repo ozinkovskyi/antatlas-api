@@ -143,6 +143,43 @@ export async function getFileContent(
   return Buffer.from(data.content.replace(/\n/g, ""), "base64").toString("utf8");
 }
 
+// Variant that distinguishes "file genuinely doesn't exist" (404 → null) from
+// "request failed for some other reason" (throw). Lets callers handle optional
+// files (CODEOWNERS, config files) without conflating absence with errors that
+// should preserve last-known-good state.
+export async function getFileContentOrNull(
+  token: string,
+  owner: string,
+  repo: string,
+  path: string,
+  ref?: string,
+): Promise<string | null> {
+  const url = new URL(
+    `${GITHUB_API}/repos/${owner}/${repo}/contents/${encodeURIComponent(path)}`,
+  );
+  if (ref) url.searchParams.set("ref", ref);
+
+  const resp = await fetch(url.toString(), {
+    headers: {
+      Authorization: `token ${token}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+    },
+  });
+
+  if (resp.status === 404) return null;
+  if (!resp.ok) {
+    throw new Error(`Failed to get file content ${path}${ref ? `@${ref}` : ""}: ${resp.status}`);
+  }
+
+  const data = (await resp.json()) as { content: string; encoding: string };
+  if (data.encoding !== "base64") {
+    throw new Error(`Unexpected encoding: ${data.encoding}`);
+  }
+
+  return Buffer.from(data.content.replace(/\n/g, ""), "base64").toString("utf8");
+}
+
 // P1.2d — list recent commits (default branch). Used by backfill to populate
 // RepoChangeEvent rows for repos that haven't received push webhooks yet
 // (newly connected, long-inactive, or events were missed).

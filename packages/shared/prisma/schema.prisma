@@ -42,6 +42,7 @@ model Organization {
   specs                        Spec[]
   sourceFetchAudits            SourceFetchAudit[]
   repoChangeEvents             RepoChangeEvent[]
+  repoCodeowners               RepoCodeowner[]
   freshnessSkipEvents          FreshnessSkipEvent[]
   settings                     OrganizationSettings?
   retentionSweepRuns           RetentionSweepRun[]
@@ -240,9 +241,28 @@ model Repository {
   docCodeMatches    DocCodeMatch[]
   matchDecisionLogs MatchDecisionLog[]
   repoChangeEvents  RepoChangeEvent[]
+  repoCodeowners    RepoCodeowner[]
 
   @@unique([orgId, githubRepoId])
   @@map("repositories")
+}
+
+model RepoCodeowner {
+  id         String   @id @default(uuid())
+  orgId      String
+  repoId     String
+  pattern    String
+  owners     String[]
+  ruleOrder  Int
+  sourcePath String
+  syncedAt   DateTime @default(now())
+
+  org  Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  repo Repository   @relation(fields: [repoId], references: [id], onDelete: Cascade)
+
+  @@unique([repoId, ruleOrder])
+  @@index([repoId])
+  @@map("repo_codeowners")
 }
 
 model File {

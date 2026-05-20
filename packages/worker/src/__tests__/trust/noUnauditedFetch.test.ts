@@ -63,9 +63,10 @@ describe("trust gate: no unaudited raw-content fetches", () => {
         const lines = readFileSync(file, "utf8").split("\n");
         for (let i = 0; i < lines.length; i++) {
           const text = lines[i] ?? "";
-          // We look for invocation: `getFileContent(` or `getPageContent(`.
-          // Imports like `import { getFileContent } from ...` have no `(` after the name.
-          if (!/\b(getFileContent|getPageContent)\(/.test(text)) continue;
+          // We look for invocation: `getFileContent(`, `getFileContentOrNull(`,
+          // or `getPageContent(`. Imports like `import { getFileContent } from ...`
+          // have no `(` after the name.
+          if (!/\b(?:getFileContent(?:OrNull)?|getPageContent)\(/.test(text)) continue;
 
           // Any reference inside a withEphemeralFetch(...) block will have
           // `withEphemeralFetch(` appear within ~12 lines above the call.

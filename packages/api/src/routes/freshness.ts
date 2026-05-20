@@ -7,6 +7,8 @@ import {
   isDisplayTrusted,
   DISPLAY_TRUSTED_STATUSES,
   STUCK_SYNC_AFTER_MS,
+  resolveOwners,
+  type CodeownersRule,
 } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
 import { confluenceQueue, githubQueue, freshnessQueue, validateIngestReposPayload } from "../services/queue.service.js";
@@ -215,6 +217,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
                   docSourceId: true,
                   status: true,
                   score: true,
+                  repoId: true,
                   repo: { select: { name: true } },
                 },
               }),
@@ -234,13 +237,14 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         // The (orgId, docSourceId) compound unique on DocCodeMatch already
         // makes this a 1:1 mapping; the dedupe-on-insert is defensive only
         // (cheaper than a second round-trip if a duplicate ever leaks in).
-        const matchByDocSourceId = new Map<string, { id: string; status: MatchStatus; score: number | null; repoName: string | null }>();
+        const matchByDocSourceId = new Map<string, { id: string; status: MatchStatus; score: number | null; repoId: string | null; repoName: string | null }>();
         for (const m of matches) {
           if (matchByDocSourceId.has(m.docSourceId)) continue;
           matchByDocSourceId.set(m.docSourceId, {
             id: m.id,
             status: m.status,
             score: m.score,
+            repoId: m.repoId,
             repoName: m.repo?.name ?? null,
           });
         }
@@ -309,6 +313,31 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         const eventById = new Map(evidenceEvents.map((e) => [e.id, e]));
         const signalById = new Map(evidenceSignals.map((s) => [s.id, s]));
 
+        // CODEOWNERS rules for every repo referenced on this page of results.
+        // Resolved at query time (not pre-joined per-file at ingest) because
+        // CODEOWNERS drifts independently of the file commits and the per-
+        // page match volume is small. Empty when no matched repos.
+        const repoIdsForOwners = [
+          ...new Set(
+            [...matchByDocSourceId.values()]
+              .map((m) => m.repoId)
+              .filter((id): id is string => Boolean(id)),
+          ),
+        ];
+        const codeownerRows = repoIdsForOwners.length
+          ? await prisma.repoCodeowner.findMany({
+              where: { repoId: { in: repoIdsForOwners } },
+              orderBy: { ruleOrder: "asc" },
+              select: { repoId: true, pattern: true, owners: true },
+            })
+          : [];
+        const rulesByRepoId = new Map<string, CodeownersRule[]>();
+        for (const row of codeownerRows) {
+          const arr = rulesByRepoId.get(row.repoId);
+          if (arr) arr.push({ pattern: row.pattern, owners: row.owners });
+          else rulesByRepoId.set(row.repoId, [{ pattern: row.pattern, owners: row.owners }]);
+        }
+
         const siteUrl = confluenceConn?.siteUrl ?? "";
 
         return reply.send({
@@ -333,6 +362,37 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
               .filter((s): s is NonNullable<typeof s> => Boolean(s));
             const triggerSummary = buildTriggerSummary(topEvents, topSignals);
 
+            // Per-file CODEOWNERS resolution: walk every file touched by the
+            // row's top events, look up its owners against the repo's parsed
+            // rules (last-rule-wins), union case-insensitively while preserving
+            // first-seen casing. Strip a leading `@` for display.
+            const repoRules = match?.repoId ? rulesByRepoId.get(match.repoId) ?? [] : [];
+            let codeowners: string[] | undefined;
+            if (repoRules.length > 0) {
+              const ownerDisplay = new Map<string, string>();
+              const addOwner = (raw: string) => {
+                const display = raw.startsWith("@") ? raw.slice(1) : raw;
+                const key = display.toLowerCase();
+                if (!ownerDisplay.has(key)) ownerDisplay.set(key, display);
+              };
+              for (const e of topEvents) {
+                for (const sig of e.fileSignals) {
+                  for (const raw of resolveOwners(repoRules, sig.filePath)) addOwner(raw);
+                }
+              }
+              // `fresh` rows have no evidence events (by design — nothing to
+              // highlight when the doc is up-to-date). Without file evidence
+              // the file loop above contributes nothing, so fall back to the
+              // catch-all `*` rule's owners as repo-level defaults.
+              if (ownerDisplay.size === 0) {
+                const catchAll = repoRules.find((r) => r.pattern === "*");
+                if (catchAll) for (const raw of catchAll.owners) addOwner(raw);
+              }
+              if (ownerDisplay.size > 0) {
+                codeowners = [...ownerDisplay.values()].sort();
+              }
+            }
+
             return {
               id: item.id,
               pageId: item.pageId,
@@ -351,6 +411,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
               // dividing by 100. null when no match is attached.
               matchConfidence: match?.score ?? null,
               repoName,
+              ...(codeowners ? { codeowners } : {}),
               isAiGenerated: item.page.docCodeRefs.some((r) => r.refType === "generated"),
               isDraft: item.page.status === "draft",
               siteUrl,
