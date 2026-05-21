@@ -230,12 +230,22 @@ export async function createPage(
 }
 
 // F1 — `versionMessage` is the optional human-readable revision label
-// Atlassian shows in the page history sidebar. The drafter uses
+// Atlassian shows in the page history sidebar. The writeback uses
 // "Suggested by AntAtlas (proposal <id>)" so reviewers can attribute
-// the draft revision to us without inspecting body content.
+// the new revision to us without inspecting body content.
 // `throwOnError=false` lets the caller branch on HTTP status (404 vs 409
 // vs 401 etc) — the default `true` keeps the legacy create-doc flow
 // behavior so unrelated callers don't change.
+//
+// 2026-05-21 — flipped `status: "draft"` → `"current"` so this PUT
+// actually publishes the new revision instead of staging an unpublished
+// draft that Confluence sits on. The previous draft semantics made
+// every Approve flow look successful at our worker layer (Confluence
+// returned 200) while the published `version.when` never advanced —
+// the next Confluence ingest then pulled the still-stale value and the
+// dashboard regressed to Critical right after the user clicked Approve.
+// See docs/backlog/deploy-skew-handling.md for the diagnostic write-up
+// of how that gap was identified.
 export interface UpdatePageOptions {
   versionMessage?: string;
   throwOnError?: boolean;
@@ -270,7 +280,10 @@ export async function updatePage(
     },
     body: JSON.stringify({
       id: pageId,
-      status: "draft",
+      // PUBLISH directly. With "draft" here, Confluence creates an
+      // unpublished revision and the live page's `version.when` does
+      // not advance — see comment block above for the bug history.
+      status: "current",
       title,
       version: {
         number: versionNumber + 1,

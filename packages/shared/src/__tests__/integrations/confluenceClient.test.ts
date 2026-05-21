@@ -182,14 +182,18 @@ describe("updatePage — request shape (F1)", () => {
     expect(body.version).not.toHaveProperty("message");
   });
 
-  it("sets status='draft' on the PUT body (never publishes directly)", async () => {
+  // 2026-05-21 — flipped from "draft" to "current". The previous draft
+  // semantics caused the live Confluence page's `version.when` to never
+  // advance, which made our dashboard re-flag the row as stale on every
+  // sync after the user clicked Approve.
+  it("sets status='current' on the PUT body (publishes directly, NOT a draft)", async () => {
     mockResponse = {
       status: 200,
       body: { id: "page-1", title: "T", _links: { webui: "/x" } },
     };
     await updatePage("cloud-1", "page-1", "T", "<p>body</p>", 3, "tok");
     const body = JSON.parse(String(calls[0]!.init?.body));
-    expect(body.status).toBe("draft");
+    expect(body.status).toBe("current");
   });
 
   it("encodes body as representation='storage' + value=bodyHtml", async () => {
@@ -200,6 +204,57 @@ describe("updatePage — request shape (F1)", () => {
     await updatePage("cloud-1", "page-1", "T", "<h2>x</h2>", 1, "tok");
     const body = JSON.parse(String(calls[0]!.init?.body));
     expect(body.body).toEqual({ representation: "storage", value: "<h2>x</h2>" });
+  });
+
+  // Confluence's v2 PUT body schema requires both `id` and `title`
+  // alongside the version + body fields. Pin them so a future refactor
+  // can't accidentally drop them — Confluence would return a cryptic
+  // 400 that's hard to debug without these tests catching it first.
+  it("serializes id matching the pageId argument", async () => {
+    mockResponse = {
+      status: 200,
+      body: { id: "page-special", title: "T", _links: { webui: "/x" } },
+    };
+    await updatePage("cloud-1", "page-special", "T", "<p>x</p>", 1, "tok");
+    const body = JSON.parse(String(calls[0]!.init?.body));
+    expect(body.id).toBe("page-special");
+  });
+
+  it("serializes title matching the title argument", async () => {
+    mockResponse = {
+      status: 200,
+      body: { id: "page-1", title: "T", _links: { webui: "/x" } },
+    };
+    await updatePage("cloud-1", "page-1", "API Reference", "<p>x</p>", 1, "tok");
+    const body = JSON.parse(String(calls[0]!.init?.body));
+    expect(body.title).toBe("API Reference");
+  });
+
+  it("sends Accept: application/json so Confluence returns JSON (not the legacy XML format)", async () => {
+    mockResponse = {
+      status: 200,
+      body: { id: "page-1", title: "T", _links: { webui: "/x" } },
+    };
+    await updatePage("cloud-1", "page-1", "T", "<p>x</p>", 1, "tok");
+    const headers = calls[0]!.init?.headers as Record<string, string>;
+    expect(headers.Accept).toBe("application/json");
+  });
+
+  // 2026-05-21 regression guard: the body MUST NOT contain the legacy
+  // status="draft" value anywhere. The flip from draft to current was
+  // the load-bearing change to fix the dashboard-stuck-at-Critical bug;
+  // a future revert would re-introduce the silent failure mode.
+  it("does NOT include any 'draft' status anywhere in the PUT body (regression guard)", async () => {
+    mockResponse = {
+      status: 200,
+      body: { id: "page-1", title: "T", _links: { webui: "/x" } },
+    };
+    await updatePage("cloud-1", "page-1", "T", "<p>x</p>", 1, "tok");
+    const rawBody = String(calls[0]!.init?.body);
+    // Allow "draft" to appear in unrelated test bodyHtml fixtures, but
+    // not as a top-level JSON status field.
+    const body = JSON.parse(rawBody);
+    expect(body.status).not.toBe("draft");
   });
 });
 
@@ -241,6 +296,54 @@ describe("updatePage — outcome handling (F1)", () => {
     });
     expect(r.ok).toBe(false);
     expect(r.status).toBe(404);
+  });
+
+  // The 4xx-throws branch was only covered for 404 above; pin the other
+  // common ones to lock the contract end-to-end.
+  it.each([401, 403, 409, 422])(
+    "throws on HTTP %s when throwOnError is unset (default)",
+    async (status) => {
+      mockResponse = { status, body: { error: "x" } };
+      await expect(
+        updatePage("cloud-1", "page-1", "T", "<p>x</p>", 1, "tok"),
+      ).rejects.toThrow(`Failed to update Confluence page page-1: ${status}`);
+    },
+  );
+
+  // 5xx must also surface to throw — BullMQ retries on a thrown error
+  // but treats a clean { ok: false } as a terminal classifier. Pinning
+  // the default-throws contract for 5xx is what makes the worker's
+  // retry mechanism actually trigger on transient outages.
+  it("throws on 5xx by default (so the worker's BullMQ retries fire)", async () => {
+    mockResponse = { status: 503, body: { error: "down" } };
+    await expect(
+      updatePage("cloud-1", "page-1", "T", "<p>x</p>", 1, "tok"),
+    ).rejects.toThrow(/503/);
+  });
+
+  it("returns { ok: false, status: 5xx } when throwOnError=false (caller opt-in)", async () => {
+    mockResponse = { status: 503, body: { error: "down" } };
+    const r = await updatePage("cloud-1", "page-1", "T", "<p>x</p>", 1, "tok", {
+      throwOnError: false,
+    });
+    expect(r.ok).toBe(false);
+    expect(r.status).toBe(503);
+    expect(r.body).toBeNull();
+    expect(r.errorBody).toContain("down");
+  });
+
+  it("preserves the webui link returned by Confluence (load-bearing for the proposal's confluenceDraftLink)", async () => {
+    mockResponse = {
+      status: 200,
+      body: {
+        id: "page-42",
+        title: "API Reference",
+        _links: { webui: "/spaces/API/pages/42/API+Reference" },
+      },
+    };
+    const r = await updatePage("cloud-1", "page-42", "T", "<p>x</p>", 1, "tok");
+    expect(r.ok).toBe(true);
+    expect(r.body?._links.webui).toBe("/spaces/API/pages/42/API+Reference");
   });
 });
 

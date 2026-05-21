@@ -265,12 +265,12 @@ describe("writeProposalDraftToConfluence — happy path (F1)", () => {
     expect(options.throwOnError).toBe(false);
   });
 
-  // A2.b — superseded by the new "passes versionNumber=0" test above.
-  // The published page's version (7 here) MUST NOT be passed to
-  // updatePage anymore because draft revisions live in a parallel
-  // version stream and must start at 1. Worker passes 0 always; the
-  // +1 inside updatePage produces version=1 on the wire.
-  it("ignores the published page's version number — always passes 0 to updatePage", async () => {
+  // 2026-05-21 — flipped from `0` to `versionResult.version`. The worker
+  // now writes published revisions (status="current" inside updatePage)
+  // instead of drafts. Confluence requires `published_version + 1` on
+  // the wire for a published update; updatePage adds +1 internally, so
+  // we pass the page's current version through unchanged.
+  it("passes the published page's version through to updatePage (so +1 → published_version+1 on the wire)", async () => {
     const prisma = new FakePrisma();
     const cf = new FakeConfluence();
     cf.getCurrentPageVersion.mockResolvedValueOnce({ ok: true, version: 7, title: "T", pageStatus: "current" });
@@ -281,7 +281,7 @@ describe("writeProposalDraftToConfluence — happy path (F1)", () => {
     expect(cf.updatePage).toHaveBeenCalled();
     const args = cf.updatePage.mock.calls[0]!;
     // updatePage signature is (cloudId, pageId, title, body, versionNumber, token, opts).
-    expect(args[4]).toBe(0);
+    expect(args[4]).toBe(7);
   });
 });
 
@@ -467,17 +467,14 @@ describe("writeProposalDraftToConfluence — error branches (F1)", () => {
     expect(prisma.updates[0]?.data.applyErrorDetail).toMatch(/^https:\/\/.*pageId=page-1343490$/);
   });
 
-  // A2.b — pin the version=1 contract. The worker must pass 0 to
-  // updatePage so the existing `+1` arithmetic produces version=1 on
-  // the wire. Draft revisions live in a version stream parallel to
-  // the published version; v2 requires the first draft be version 1
-  // regardless of the published page's version.
-  it("happy path: passes versionNumber=0 to updatePage (so +1 → version=1 reaches wire)", async () => {
+  // 2026-05-21 — flipped from passing `0` to passing the published
+  // page's actual version. The worker now writes a PUBLISHED revision
+  // (status="current"); Confluence v2 requires `published_version + 1`
+  // on the wire and updatePage adds +1 internally, so passing
+  // versionResult.version produces the correct number.
+  it("happy path: passes versionResult.version to updatePage (so +1 → published_version+1 reaches wire)", async () => {
     const prisma = new FakePrisma();
     const cf = new FakeConfluence();
-    // Mock the published page at version 7 — used to be the value the
-    // worker incremented from. With A2.b it must be IGNORED for the
-    // PUT's version field; the worker passes 0 unconditionally.
     cf.getCurrentPageVersion.mockResolvedValueOnce({
       ok: true,
       version: 7,
@@ -491,7 +488,7 @@ describe("writeProposalDraftToConfluence — error branches (F1)", () => {
     expect(cf.updatePage).toHaveBeenCalledTimes(1);
     // updatePage signature: (cloudId, pageId, title, bodyHtml, versionNumber, token, opts)
     const args = cf.updatePage.mock.calls[0]!;
-    expect(args[4]).toBe(0);
+    expect(args[4]).toBe(7);
   });
 
   // A2/A3 — target-state-blocked: detect Confluence-side state BEFORE the

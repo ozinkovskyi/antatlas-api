@@ -504,18 +504,21 @@ async function attemptWrite(params: {
     return { kind: "target-state-blocked", confluenceStatus: "draft" };
   }
 
-  // PUT the draft revision. Confluence v2 treats draft revisions as a
-  // version stream parallel to the published version: a NEW draft must
-  // be version 1, NOT `published_version + 1`. `updatePage` internally
-  // adds +1 to whatever we pass, so 0 → 1 reaches the wire. Don't
-  // "fix" this back to `versionResult.version` without also changing
-  // updatePage's arithmetic (a separate refactor — see backlog).
+  // PUT the new PUBLISHED revision. Confluence v2 requires the body's
+  // `version.number` to be `published_version + 1` when status="current".
+  // `updatePage` internally adds +1 to the value we pass, so passing
+  // `versionResult.version` produces `published_version + 1` on the
+  // wire — what Confluence expects for a published-page update.
+  //
+  // 2026-05-21 — was `0` while we wrote drafts (where Confluence wants
+  // the draft revision to start at 1). With status flipped to "current"
+  // in the underlying client, 0 would 409 every time. Don't revert.
   const writeResult = await confluence.updatePage(
     auth.cloudId,
     pageId,
     versionResult.title,
     bodyHtml,
-    0,
+    versionResult.version,
     auth.token,
     { versionMessage, throwOnError: false },
   );
