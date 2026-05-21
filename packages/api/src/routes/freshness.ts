@@ -192,7 +192,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         // (FreshnessScore.createdAt lies whenever a re-compute happens without a
         // state change). The transitions table is append-only; for the dashboard
         // list we want the MOST RECENT transition per docSource.
-        const [freshnessStates, matches, transitions] = docSourceIds.length
+        const [freshnessStates, matches, transitions, openProposals] = docSourceIds.length
           ? await Promise.all([
               prisma.docFreshnessState.findMany({
                 where: { orgId: request.org.id, docSourceId: { in: docSourceIds } },
@@ -226,8 +226,21 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
                 orderBy: { transitionedAt: "desc" },
                 select: { docSourceId: true, toState: true, transitionedAt: true },
               }),
+              // Pages with at least one OPEN DocUpdateProposal can't honestly
+              // display as Fresh — there's demonstrated drift the doc hasn't
+              // absorbed. We surface this as `hasOpenProposal` so the
+              // dashboard hook can promote the badge to "drifting" without
+              // contradicting the Review queue.
+              prisma.docUpdateProposal.findMany({
+                where: {
+                  orgId: request.org.id,
+                  status: "open",
+                  match: { docSourceId: { in: docSourceIds } },
+                },
+                select: { match: { select: { docSourceId: true } } },
+              }),
             ])
-          : [[], [], []];
+          : [[], [], [], []];
         const stateByDocSourceId = new Map(
           freshnessStates.map((s) => [
             s.docSourceId,
@@ -256,6 +269,12 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
             toState: t.toState,
             transitionedAt: t.transitionedAt,
           });
+        }
+
+        // docSourceIds with at least one open proposal — O(1) lookup per row.
+        const openProposalDocSourceIds = new Set<string>();
+        for (const p of openProposals) {
+          if (p.match?.docSourceId) openProposalDocSourceIds.add(p.match.docSourceId);
         }
 
         // S4.1 — resolve top-N evidence rows for triggerSummary + hover preview.
@@ -401,6 +420,12 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
               score: item.score,
               state: dfs?.state ?? null,
               reason: dfs?.reason ?? null,
+              // S5 — true when any DocUpdateProposal on this page is `open`.
+              // The dashboard hook uses this to promote a "fresh" badge to
+              // "drifting" so the table never contradicts the Review queue.
+              hasOpenProposal: item.page.docSourceId
+                ? openProposalDocSourceIds.has(item.page.docSourceId)
+                : false,
               staleDays: item.staleDays,
               spaceKey: item.page.space.key,
               spaceName: item.page.space.name,

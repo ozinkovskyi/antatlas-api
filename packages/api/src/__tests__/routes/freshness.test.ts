@@ -41,6 +41,10 @@ const mockPrisma = vi.hoisted(() => ({
   // P1.4d — evidence-resolution reads on the freshness detail endpoint.
   repoChangeEvent: { findMany: vi.fn().mockResolvedValue([]) },
   specChangeSignal: { findMany: vi.fn().mockResolvedValue([]) },
+  // S5 — open-proposal lookup feeds the `hasOpenProposal` flag on each
+  // freshness row so the dashboard can promote a stale-bucket Fresh badge
+  // to Drifting. Default: no open proposals.
+  docUpdateProposal: { findMany: vi.fn().mockResolvedValue([]) },
   // P3.A.2 — evergreen flag fetched alongside freshness detail.
   docSource: { findUnique: vi.fn().mockResolvedValue({ id: "ds-1", evergreen: false }) },
 }));
@@ -279,6 +283,61 @@ describe("GET /api/v1/freshness/pages", () => {
     expect(body.items[0].matchId).toBe("match-untrusted");
     // matchStatus is exposed verbatim so the frontend can derive review state from it.
     expect(body.items[0].matchStatus).toBe("needs_review");
+    await app.close();
+  });
+
+  // S5 — `hasOpenProposal` lets the dashboard never show "Fresh" on a
+  // page that has an unresolved DocUpdateProposal. Backend computes it
+  // once per request from a batched docUpdateProposal lookup.
+  it("S5 — hasOpenProposal is true when the page has at least one OPEN proposal", async () => {
+    mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
+    mockPrisma.freshnessScore.count.mockResolvedValue(1);
+    mockPrisma.docUpdateProposal.findMany.mockResolvedValue([
+      { match: { docSourceId: "ds-1" } },
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/freshness/pages" });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.items[0].hasOpenProposal).toBe(true);
+    // Query filters by status="open" so dismissed/applied proposals can't
+    // re-trigger the badge override.
+    expect(mockPrisma.docUpdateProposal.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ status: "open" }),
+      }),
+    );
+    await app.close();
+  });
+
+  it("S5 — hasOpenProposal is false when no proposals are open for the page", async () => {
+    mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
+    mockPrisma.freshnessScore.count.mockResolvedValue(1);
+    mockPrisma.docUpdateProposal.findMany.mockResolvedValue([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/freshness/pages" });
+
+    const body = JSON.parse(res.body);
+    expect(body.items[0].hasOpenProposal).toBe(false);
+    await app.close();
+  });
+
+  it("S5 — hasOpenProposal is false when only dismissed proposals exist for the page", async () => {
+    mockPrisma.freshnessScore.findMany.mockResolvedValue([fakeScore]);
+    mockPrisma.freshnessScore.count.mockResolvedValue(1);
+    // The route filters by status="open" — dismissed proposals never reach
+    // the result set. Returning an empty array here simulates the post-filter
+    // result the route would actually see.
+    mockPrisma.docUpdateProposal.findMany.mockResolvedValue([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/freshness/pages" });
+
+    const body = JSON.parse(res.body);
+    expect(body.items[0].hasOpenProposal).toBe(false);
     await app.close();
   });
 

@@ -9,7 +9,14 @@ import {
   truncateCommitHeadline,
 } from "@antatlas/shared";
 import { generateInstallUrl, verifyWebhookSignature, getInstallationToken, getInstallation, listInstallationRepos } from "../services/github.service.js";
-import { githubQueue, webhookQueue, validateIngestReposPayload } from "../services/queue.service.js";
+import {
+  githubQueue,
+  webhookQueue,
+  validateIngestReposPayload,
+  architectureQueue,
+  llmQueue,
+  freshnessQueue,
+} from "../services/queue.service.js";
 import { orgContext, resolveOrg } from "../middleware/orgContext.js";
 import type {
   GitHubInstallationPayload,
@@ -161,7 +168,7 @@ export async function githubRoutes(fastify: FastifyInstance) {
       });
       if (!connection) return reply.send({ connected: false });
 
-      const [latestRepo, activeJob] = await Promise.all([
+      const [latestRepo, activeJob, queueCounts] = await Promise.all([
         prisma.repository.findFirst({
           where: { orgId: org.id, lastSyncedAt: { not: null } },
           orderBy: { lastSyncedAt: "desc" },
@@ -172,7 +179,33 @@ export async function githubRoutes(fastify: FastifyInstance) {
           orderBy: { startedAt: "desc" },
           select: { progress: true, startedAt: true },
         }),
+        // S5 — `analyzing` signal. After `ingestRepos` marks the sync_job
+        // done, the post-ingest chain (`extractDependencies` →
+        // `buildArchitecture` → `linkDocsToCode` → `computeFreshness` →
+        // `generateDocUpdateDraft`) keeps running for tens of seconds to
+        // minutes. Without this, the dashboard says "Sync complete" while
+        // proposals haven't appeared yet. We sum active+waiting across the
+        // four queues that ONLY ever run post-ingest work; if any has work
+        // pending and there's no active ingest, the chain is in flight.
+        //
+        // NOTE: this is org-coarse (BullMQ doesn't filter `getJobCounts`
+        // by job-data). For local-dev / single-tenant pilots that matches
+        // user expectation; under multi-tenant load the cross-org bleed
+        // would need a `phase` column on `sync_jobs` instead. Out of
+        // scope here.
+        Promise.all([
+          githubQueue.getJobCounts("active", "waiting"),
+          architectureQueue.getJobCounts("active", "waiting"),
+          llmQueue.getJobCounts("active", "waiting"),
+          freshnessQueue.getJobCounts("active", "waiting"),
+        ]),
       ]);
+
+      const totalInFlight = queueCounts.reduce(
+        (sum, c) => sum + (c.active ?? 0) + (c.waiting ?? 0),
+        0,
+      );
+      const analyzing = activeJob == null && totalInFlight > 0;
 
       return reply.send({
         connected: true,
@@ -180,6 +213,7 @@ export async function githubRoutes(fastify: FastifyInstance) {
         activeJob: activeJob
           ? { progress: activeJob.progress, startedAt: activeJob.startedAt }
           : null,
+        analyzing,
       });
     });
   });

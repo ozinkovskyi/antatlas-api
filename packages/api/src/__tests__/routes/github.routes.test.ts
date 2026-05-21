@@ -35,8 +35,18 @@ vi.mock("@prisma/client", () => ({
 }));
 
 const mockQueueAdd = vi.hoisted(() => vi.fn().mockResolvedValue({ id: "job-1" }));
+// S5 — `/api/v1/github/last-sync` introspects BullMQ to derive the
+// `analyzing` flag. Tests need to drive different counts per case;
+// default is "all queues idle" so unrelated tests are unaffected.
+const mockGetJobCounts = vi.hoisted(() =>
+  vi.fn().mockResolvedValue({ active: 0, waiting: 0 }),
+);
 vi.mock("bullmq", () => ({
-  Queue: vi.fn(() => ({ add: mockQueueAdd, close: vi.fn() })),
+  Queue: vi.fn(() => ({
+    add: mockQueueAdd,
+    close: vi.fn(),
+    getJobCounts: mockGetJobCounts,
+  })),
 }));
 
 const redisMock = vi.hoisted(() => ({ setex: vi.fn(), get: vi.fn(), del: vi.fn(), set: vi.fn(), quit: vi.fn() }));
@@ -1384,6 +1394,89 @@ describe("GET /api/v1/github/sync-status", () => {
     // CRITICAL: a 404 must not accidentally sweep another org's jobs first.
     expect(mockPrisma.syncJob.updateMany).not.toHaveBeenCalled();
     expect(mockPrisma.syncJob.findMany).not.toHaveBeenCalled();
+    await app.close();
+  });
+});
+
+// ─── /api/v1/github/last-sync — S5 analyzing flag ────────────────────────────
+describe("GET /api/v1/github/last-sync — S5 analyzing flag", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setupOrg();
+    mockPrisma.gitHubConnection.findUnique.mockResolvedValue(MOCK_CONNECTION);
+    mockPrisma.repository.findFirst.mockResolvedValue({
+      lastSyncedAt: new Date("2026-05-21T17:00:00Z"),
+    });
+    mockPrisma.syncJob.findFirst.mockResolvedValue(null);
+    // Default for this suite: every queue idle. Specific tests override.
+    mockGetJobCounts.mockResolvedValue({ active: 0, waiting: 0 });
+  });
+
+  it("returns analyzing: false when no syncJob is active AND all queues idle", async () => {
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/github/last-sync" });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.connected).toBe(true);
+    expect(body.activeJob).toBeNull();
+    expect(body.analyzing).toBe(false);
+    await app.close();
+  });
+
+  it("returns analyzing: true when ingest is done but a downstream queue has waiting work", async () => {
+    // Simulate the post-ingest chain mid-flight. The route polls 4 queues
+    // (github-ingestion, architecture-build, llm-analysis,
+    // freshness-computation). Any non-zero count flips the flag.
+    mockGetJobCounts
+      .mockResolvedValueOnce({ active: 0, waiting: 0 }) // github-ingestion
+      .mockResolvedValueOnce({ active: 0, waiting: 0 }) // architecture-build
+      .mockResolvedValueOnce({ active: 0, waiting: 0 }) // llm-analysis
+      .mockResolvedValueOnce({ active: 1, waiting: 0 }); // freshness-computation
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/github/last-sync" });
+
+    const body = JSON.parse(res.body);
+    expect(body.activeJob).toBeNull();
+    expect(body.analyzing).toBe(true);
+    await app.close();
+  });
+
+  it("returns analyzing: false when a syncJob IS active (regardless of queue depth)", async () => {
+    // While the ingest itself is still running, the existing `activeJob`
+    // chip is the user-facing signal — we don't want both indicators
+    // competing for attention.
+    mockPrisma.syncJob.findFirst.mockResolvedValue({
+      progress: 45,
+      startedAt: new Date("2026-05-21T17:30:00Z"),
+    });
+    mockGetJobCounts.mockResolvedValue({ active: 5, waiting: 2 });
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/github/last-sync" });
+
+    const body = JSON.parse(res.body);
+    expect(body.activeJob).not.toBeNull();
+    expect(body.activeJob.progress).toBe(45);
+    expect(body.analyzing).toBe(false);
+    await app.close();
+  });
+
+  it("sums active+waiting across all four post-ingest queues (any non-zero flips the flag)", async () => {
+    // Verify that work in the GH ingestion queue alone (e.g. extractDeps
+    // still chewing through repos) is enough to set analyzing=true.
+    mockGetJobCounts
+      .mockResolvedValueOnce({ active: 0, waiting: 1 }) // github-ingestion
+      .mockResolvedValueOnce({ active: 0, waiting: 0 })
+      .mockResolvedValueOnce({ active: 0, waiting: 0 })
+      .mockResolvedValueOnce({ active: 0, waiting: 0 });
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/github/last-sync" });
+
+    const body = JSON.parse(res.body);
+    expect(body.analyzing).toBe(true);
     await app.close();
   });
 });
