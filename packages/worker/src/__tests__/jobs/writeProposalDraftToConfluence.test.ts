@@ -19,9 +19,17 @@ interface FakeProposalRow {
   docSource: { id: string; externalId: string; provider: string; title: string };
 }
 
+interface FakePageRow {
+  id: string;
+  docSourceId: string;
+  lastUpdatedAt: Date;
+}
+
 class FakePrisma {
   proposalsById: Map<string, FakeProposalRow> = new Map();
+  pagesByDocSourceId: Map<string, FakePageRow> = new Map();
   updates: Array<{ where: { id: string }; data: Record<string, unknown> }> = [];
+  pageUpdates: Array<{ where: { id: string }; data: Record<string, unknown> }> = [];
   audits: Array<Record<string, unknown>> = [];
 
   docUpdateProposal = {
@@ -39,6 +47,29 @@ class FakePrisma {
       }
       return null;
     }),
+  };
+
+  // F3+ — added for post-publish freshness recompute. The success path
+  // looks up the ConfluencePage by docSourceId and bumps lastUpdatedAt.
+  confluencePage = {
+    findFirst: vi.fn(
+      async ({ where }: { where: { docSourceId: string }; select?: unknown }) => {
+        const row = this.pagesByDocSourceId.get(where.docSourceId);
+        return row ?? null;
+      },
+    ),
+    update: vi.fn(
+      async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+        this.pageUpdates.push({ where, data });
+        for (const row of this.pagesByDocSourceId.values()) {
+          if (row.id === where.id) {
+            Object.assign(row, data);
+            return row;
+          }
+        }
+        return null;
+      },
+    ),
   };
 
   sourceFetchAudit = {
@@ -100,12 +131,22 @@ function makeProposal(over: Partial<FakeProposalRow> = {}): FakeProposalRow {
   };
 }
 
-function makeCtx(prisma: FakePrisma, confluence: FakeConfluence): WriteProposalDraftContext {
+function makeCtx(
+  prisma: FakePrisma,
+  confluence: FakeConfluence,
+  overrides: Partial<WriteProposalDraftContext> = {},
+): WriteProposalDraftContext {
   return {
     prisma: prisma as unknown as WriteProposalDraftContext["prisma"],
     confluence,
     now: () => new Date("2026-05-13T12:00:00Z"),
     logger: makeLogger(),
+    // Default is a resolved no-op so existing tests don't need to
+    // know about the new DI seam. Tests that care about the enqueue
+    // pass `{ enqueueComputeFreshness: vi.fn().mockResolvedValue() }`
+    // via `overrides` and assert against it directly.
+    enqueueComputeFreshness: vi.fn().mockResolvedValue(undefined),
+    ...overrides,
   };
 }
 
@@ -599,5 +640,204 @@ describe("writeProposalDraftToConfluence — audit row contract (F1)", () => {
       await writeProposalDraftToConfluence(makeCtx(prisma, cf), "prop-1");
       expect(prisma.audits.length, `branch ${label} should write an audit row`).toBe(1);
     }
+  });
+});
+
+// F3+ — after-publish freshness recompute. When the write to Confluence
+// succeeds, the worker MUST bump ConfluencePage.lastUpdatedAt and enqueue
+// a targeted COMPUTE_FRESHNESS so the dashboard row clears within seconds.
+// Without this, the row stays Critical/Stale until the next full Confluence
+// ingest pulls the new version.when from Confluence — for an org-scale
+// connection that's potentially hours.
+describe("writeProposalDraftToConfluence — after-publish freshness recompute", () => {
+  function seedAppliedReady(prisma: FakePrisma): void {
+    prisma.proposalsById.set("prop-1", makeProposal());
+    prisma.pagesByDocSourceId.set("ds-1", {
+      id: "page-internal-1",
+      docSourceId: "ds-1",
+      lastUpdatedAt: new Date("2026-04-07T11:00:00Z"), // stale; pre-publish
+    });
+  }
+
+  it("bumps ConfluencePage.lastUpdatedAt to ctx.now() on a successful write", async () => {
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    seedAppliedReady(prisma);
+
+    await writeProposalDraftToConfluence(makeCtx(prisma, cf), "prop-1");
+
+    expect(prisma.pageUpdates.length).toBe(1);
+    expect(prisma.pageUpdates[0]!.where.id).toBe("page-internal-1");
+    expect(prisma.pageUpdates[0]!.data.lastUpdatedAt).toEqual(
+      new Date("2026-05-13T12:00:00Z"),
+    );
+  });
+
+  it("enqueues COMPUTE_FRESHNESS with { orgId, pageIds: [internalId] } on success", async () => {
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    seedAppliedReady(prisma);
+    const enqueueComputeFreshness = vi.fn().mockResolvedValue(undefined);
+
+    await writeProposalDraftToConfluence(
+      makeCtx(prisma, cf, { enqueueComputeFreshness }),
+      "prop-1",
+    );
+
+    expect(enqueueComputeFreshness).toHaveBeenCalledTimes(1);
+    expect(enqueueComputeFreshness).toHaveBeenCalledWith({
+      orgId: "org-1",
+      pageIds: ["page-internal-1"],
+    });
+  });
+
+  it("returns 'applied' even when the recompute enqueue REJECTS (best-effort, never rolls back)", async () => {
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    seedAppliedReady(prisma);
+    const enqueueComputeFreshness = vi
+      .fn()
+      .mockRejectedValue(new Error("redis blip"));
+
+    const out = await writeProposalDraftToConfluence(
+      makeCtx(prisma, cf, { enqueueComputeFreshness }),
+      "prop-1",
+    );
+
+    expect(out.kind).toBe("applied");
+    // Proposal stayed applied — apply succeeded, only the local
+    // bookkeeping had an issue.
+    const final = prisma.proposalsById.get("prop-1");
+    expect(final?.status).toBe("applied");
+  });
+
+  it("when the ConfluencePage row is missing (orphan docSource), logs + returns applied without bumping/enqueueing", async () => {
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    prisma.proposalsById.set("prop-1", makeProposal());
+    // NO page seeded — findFirst returns null.
+    const enqueueComputeFreshness = vi.fn().mockResolvedValue(undefined);
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+
+    const out = await writeProposalDraftToConfluence(
+      makeCtx(prisma, cf, { enqueueComputeFreshness, logger }),
+      "prop-1",
+    );
+
+    expect(out.kind).toBe("applied");
+    expect(prisma.pageUpdates.length).toBe(0);
+    expect(enqueueComputeFreshness).not.toHaveBeenCalled();
+    // The orphan case logs a warn so operators can investigate.
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ proposalId: "prop-1", docSourceId: "ds-1" }),
+      expect.stringContaining("no ConfluencePage linked"),
+    );
+  });
+
+  it("does NOT bump lastUpdatedAt or enqueue when the write returns 'superseded' (target-deleted)", async () => {
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    seedAppliedReady(prisma);
+    cf.getCurrentPageVersion.mockResolvedValueOnce({ ok: false, status: 404 });
+    const enqueueComputeFreshness = vi.fn().mockResolvedValue(undefined);
+
+    const out = await writeProposalDraftToConfluence(
+      makeCtx(prisma, cf, { enqueueComputeFreshness }),
+      "prop-1",
+    );
+
+    expect(out.kind).toBe("superseded");
+    expect(prisma.pageUpdates.length).toBe(0);
+    expect(enqueueComputeFreshness).not.toHaveBeenCalled();
+  });
+
+  it("does NOT bump lastUpdatedAt or enqueue when the write returns 'open' (auth-failed)", async () => {
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    seedAppliedReady(prisma);
+    cf.getValidToken.mockRejectedValueOnce(new Error("invalid_grant"));
+    const enqueueComputeFreshness = vi.fn().mockResolvedValue(undefined);
+
+    const out = await writeProposalDraftToConfluence(
+      makeCtx(prisma, cf, { enqueueComputeFreshness }),
+      "prop-1",
+    );
+
+    expect(out.kind).toBe("open");
+    expect(prisma.pageUpdates.length).toBe(0);
+    expect(enqueueComputeFreshness).not.toHaveBeenCalled();
+  });
+
+  it("does NOT bump lastUpdatedAt or enqueue on the idempotency noop (proposal already 'applied')", async () => {
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    // Pre-applied proposal — a BullMQ retry hits this branch.
+    prisma.proposalsById.set("prop-1", makeProposal({ status: "applied" }));
+    prisma.pagesByDocSourceId.set("ds-1", {
+      id: "page-internal-1",
+      docSourceId: "ds-1",
+      lastUpdatedAt: new Date("2026-05-13T12:00:00Z"),
+    });
+    const enqueueComputeFreshness = vi.fn().mockResolvedValue(undefined);
+
+    const out = await writeProposalDraftToConfluence(
+      makeCtx(prisma, cf, { enqueueComputeFreshness }),
+      "prop-1",
+    );
+
+    expect(out.kind).toBe("noop-not-applying");
+    // Critical: no duplicate recompute on retry. If we enqueued here a
+    // BullMQ replay loop could mass-trigger compute-freshness.
+    expect(prisma.pageUpdates.length).toBe(0);
+    expect(enqueueComputeFreshness).not.toHaveBeenCalled();
+  });
+
+  it("does NOT bump lastUpdatedAt or enqueue on the 'no-draft' noop (drafter abstained)", async () => {
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    prisma.proposalsById.set("prop-1", makeProposal({ draftBody: null }));
+    prisma.pagesByDocSourceId.set("ds-1", {
+      id: "page-internal-1",
+      docSourceId: "ds-1",
+      lastUpdatedAt: new Date("2026-04-07T11:00:00Z"),
+    });
+    const enqueueComputeFreshness = vi.fn().mockResolvedValue(undefined);
+
+    const out = await writeProposalDraftToConfluence(
+      makeCtx(prisma, cf, { enqueueComputeFreshness }),
+      "prop-1",
+    );
+
+    expect(out.kind).toBe("noop-no-draft");
+    expect(prisma.pageUpdates.length).toBe(0);
+    expect(enqueueComputeFreshness).not.toHaveBeenCalled();
+  });
+
+  it("bumps + enqueues even when the page already has a recent lastUpdatedAt (re-stamp is harmless)", async () => {
+    // Edge case: user clicked Approve twice in a row, second click
+    // races the first's freshness write. We don't try to detect
+    // "already updated"; we just re-stamp. The freshness algo is
+    // idempotent against same-or-newer timestamps.
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    prisma.proposalsById.set("prop-1", makeProposal());
+    prisma.pagesByDocSourceId.set("ds-1", {
+      id: "page-internal-1",
+      docSourceId: "ds-1",
+      // Already fresh — stamped a moment ago.
+      lastUpdatedAt: new Date("2026-05-13T11:59:00Z"),
+    });
+    const enqueueComputeFreshness = vi.fn().mockResolvedValue(undefined);
+
+    await writeProposalDraftToConfluence(
+      makeCtx(prisma, cf, { enqueueComputeFreshness }),
+      "prop-1",
+    );
+
+    expect(prisma.pageUpdates.length).toBe(1);
+    expect(prisma.pageUpdates[0]!.data.lastUpdatedAt).toEqual(
+      new Date("2026-05-13T12:00:00Z"),
+    );
+    expect(enqueueComputeFreshness).toHaveBeenCalledTimes(1);
   });
 });

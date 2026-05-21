@@ -42,6 +42,30 @@ const envSchema = z.object({
     .string()
     .default("60")
     .transform((v) => Math.max(15, parseInt(v, 10) || 60)),
+
+  // Deploy-skew watchdog. When enabled, the worker periodically polls
+  // /api/v1/health/worker to compare the API's gitSha against its own.
+  // After SKEW_TOLERANCE_SECONDS of CONTINUOUS mismatch it process.exit(1)s,
+  // letting the orchestrator restart it from the current image. Defensive:
+  // network failures DO NOT count as skew — the mismatch must be positively
+  // observed (api.gitSha returned and differs from local). Off by default;
+  // first prod rollout should run with this OFF + alerts ON to observe
+  // baseline skew patterns before enabling auto-restart.
+  ENABLE_DEPLOY_SKEW_WATCHDOG: z
+    .union([z.literal("true"), z.literal("false"), z.literal("")])
+    .transform((v) => v === "true")
+    .default("false"),
+  SKEW_TOLERANCE_SECONDS: z
+    .string()
+    .default("300")
+    .transform((v) => Math.max(60, parseInt(v, 10) || 300)),
+  SKEW_CHECK_INTERVAL_SECONDS: z
+    .string()
+    .default("60")
+    .transform((v) => Math.max(15, parseInt(v, 10) || 60)),
+  // URL the watchdog hits for the gitSha check. Defaults to local-host
+  // single-process dev; prod sets this to the internal API URL.
+  API_HEALTH_URL: z.string().url().default("http://localhost:3001"),
 });
 
 const result = envSchema.safeParse(process.env);

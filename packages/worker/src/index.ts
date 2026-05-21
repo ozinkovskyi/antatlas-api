@@ -12,6 +12,7 @@ import {
   docGenerationQueue,
 } from "./queues.js";
 import { setupScheduler } from "./scheduler.js";
+import { config } from "./config.js";
 import {
   runWithOrgLock as runWithOrgLockBase,
   DOC_PIPELINE_SCOPE,
@@ -238,6 +239,30 @@ try {
   logger.error({ err }, "Worker health publish failed — continuing boot");
 }
 
+// Deploy-skew watchdog. Off by default; opt-in via env flag. When the
+// API's gitSha and ours diverge for longer than tolerance, we exit so
+// the orchestrator restarts us at the current image and skew clears.
+let stopSkewWatchdog: (() => void) | null = null;
+if (config.ENABLE_DEPLOY_SKEW_WATCHDOG) {
+  try {
+    const { startSkewWatchdog } = await import("./skewWatchdog.js");
+    stopSkewWatchdog = startSkewWatchdog({
+      apiUrl: config.API_HEALTH_URL,
+      toleranceMs: config.SKEW_TOLERANCE_SECONDS * 1000,
+      intervalMs: config.SKEW_CHECK_INTERVAL_SECONDS * 1000,
+    });
+    logger.info(
+      {
+        toleranceSeconds: config.SKEW_TOLERANCE_SECONDS,
+        intervalSeconds: config.SKEW_CHECK_INTERVAL_SECONDS,
+      },
+      "Deploy-skew watchdog started",
+    );
+  } catch (err) {
+    logger.error({ err }, "Failed to start deploy-skew watchdog — continuing boot");
+  }
+}
+
 logger.info("Worker started. Listening for jobs on all queues...");
 
 // S3.3 — graceful shutdown. Without this, SIGTERM (from `service.sh
@@ -249,6 +274,15 @@ let shuttingDown = false;
 async function shutdown(signal: string): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
+  // Stop the skew watchdog FIRST so it doesn't race with the rest of
+  // shutdown by trying to process.exit(1) mid-cleanup.
+  if (stopSkewWatchdog) {
+    try {
+      stopSkewWatchdog();
+    } catch (err) {
+      logger.error({ err, signal }, "Worker shutdown — stopSkewWatchdog failed");
+    }
+  }
   try {
     const { releaseAllHeldLocks, heldLocksCount } = await import("./orgLock.js");
     const heldBefore = heldLocksCount();

@@ -87,6 +87,16 @@ export interface WriteProposalDraftContext {
   confluence: ConfluenceWriter;
   now: () => Date;
   logger: Logger;
+  /**
+   * Fire a targeted COMPUTE_FRESHNESS job. Called after a successful write
+   * back to Confluence so the dashboard's freshness state for the just-
+   * published page flips to Fresh within seconds, instead of waiting for
+   * the next full Confluence ingest to pull the new `version.when`.
+   *
+   * Best-effort: the writeback already committed (Confluence has the new
+   * revision); a failure to enqueue is logged but never propagates.
+   */
+  enqueueComputeFreshness: (payload: { orgId: string; pageIds: string[] }) => Promise<void>;
 }
 
 export type WriteProposalDraftOutcome =
@@ -231,6 +241,48 @@ export async function writeProposalDraftToConfluence(
       { proposalId, status: writeResult.response.status, link },
       "writeback.applied",
     );
+
+    // After-publish freshness recompute. Without this the dashboard
+    // row sits at Critical/Stale until the next full Confluence ingest
+    // catches the new revision timestamp — for a real org that's hours.
+    // Mirrors POST /api/v1/freshness/pages/:id/mark-updated (the manual
+    // equivalent of this flow).
+    //
+    // Best-effort: a failure here logs but does NOT throw. The write to
+    // Confluence already succeeded; flipping the proposal back to
+    // `applying` over a local-bookkeeping glitch would be worse than
+    // a temporarily-stale dashboard.
+    try {
+      const page = await ctx.prisma.confluencePage.findFirst({
+        where: { docSourceId: proposal.docSource.id },
+        select: { id: true },
+      });
+      if (page) {
+        await ctx.prisma.confluencePage.update({
+          where: { id: page.id },
+          data: { lastUpdatedAt: ctx.now() },
+        });
+        await ctx.enqueueComputeFreshness({
+          orgId: proposal.orgId,
+          pageIds: [page.id],
+        });
+        ctx.logger.info(
+          { proposalId, pageId: page.id },
+          "writeback.recompute-enqueued",
+        );
+      } else {
+        ctx.logger.warn(
+          { proposalId, docSourceId: proposal.docSource.id },
+          "writeback.post-publish: no ConfluencePage linked to docSource — skipping recompute",
+        );
+      }
+    } catch (err) {
+      ctx.logger.error(
+        { proposalId, err: err instanceof Error ? err.message : String(err) },
+        "writeback.post-publish: failed to bump lastUpdatedAt / enqueue recompute (apply itself succeeded)",
+      );
+    }
+
     return { kind: "applied", proposalId, confluenceDraftLink: link };
   }
 

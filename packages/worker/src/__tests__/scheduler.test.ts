@@ -130,9 +130,13 @@ describe("setupScheduler idempotency (S4.1)", () => {
 
   it("calls removeJobScheduler + clearOrphanIterations + upsertJobScheduler for each scheduler", async () => {
     await setupScheduler({ host: "h", port: 1 });
-    // Two schedulers → 2 removes + 2 sweeps + 2 upserts.
-    expect(removeJobSchedulerMock).toHaveBeenCalledTimes(2);
-    expect(redisMock.scanStream).toHaveBeenCalledTimes(2);
+    // Three scheduler IDs are cleaned up on every boot (nightly-sync,
+    // nightly-retention-reap, local-polling-fallback) so a previous
+    // boot's entries don't accumulate even when the local-polling
+    // fallback is later turned off. Only 2 upserts because
+    // ENABLE_LOCAL_POLLING_FALLBACK is unset in this test env.
+    expect(removeJobSchedulerMock).toHaveBeenCalledTimes(3);
+    expect(redisMock.scanStream).toHaveBeenCalledTimes(3);
     expect(upsertJobSchedulerMock).toHaveBeenCalledTimes(2);
   });
 

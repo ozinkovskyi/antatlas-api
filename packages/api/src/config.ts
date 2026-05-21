@@ -51,6 +51,11 @@ const envSchema = z.object({
     .union([z.literal("true"), z.literal("false"), z.literal("")])
     .default("false")
     .transform((v) => v === "true"),
+
+  // Ops alerts channel (shared with worker). When set, the API posts a
+  // Slack notification on detected deploy-skew between API and worker.
+  // Unset → alerts are silent no-ops (local dev).
+  OPS_SLACK_WEBHOOK_URL: z.string().url().optional(),
 });
 
 const result = envSchema.safeParse(process.env);

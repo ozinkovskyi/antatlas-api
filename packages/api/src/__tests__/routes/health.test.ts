@@ -28,6 +28,16 @@ vi.mock("ioredis", () => ({
   Redis: vi.fn(() => redisMock),
 }));
 
+// opsAlerts mocked so we can assert "fired exactly once per episode"
+// without actually hitting Slack. The route imports both
+// `notifyDeploySkew` and `resetDeploySkewDedupe` — mock both.
+const mockNotifyDeploySkew = vi.hoisted(() => vi.fn());
+const mockResetDeploySkewDedupe = vi.hoisted(() => vi.fn());
+vi.mock("../../services/opsAlerts.js", () => ({
+  notifyDeploySkew: mockNotifyDeploySkew,
+  resetDeploySkewDedupe: mockResetDeploySkewDedupe,
+}));
+
 import { buildTestServer } from "../helpers/testServer.js";
 
 describe("GET /health", () => {
@@ -165,6 +175,261 @@ describe("GET /api/v1/health/worker", () => {
     expect(res.statusCode).toBe(200);
     const body = JSON.parse(res.body);
     expect(body.worker).toBeNull();
+    await app.close();
+  });
+});
+
+// Deploy-skew tracking — `/api/v1/health/worker` records the first
+// observation timestamp when api.gitSha ≠ worker.gitSha (skewSince) and
+// fires a debounced Slack alert. SHAs match again → both reset.
+describe("GET /api/v1/health/worker — deploy-skew tracking", () => {
+  // SKEW_SINCE is module-scope on the route — reset between tests
+  // so order doesn't leak state. The route exports a test-only hook.
+  let resetSkewState: () => void;
+  beforeEach(async () => {
+    redisMock.set.mockReset();
+    redisMock.get.mockReset();
+    redisMock.del.mockReset();
+    mockNotifyDeploySkew.mockReset();
+    mockResetDeploySkewDedupe.mockReset();
+    const mod = await import("../../routes/health.js");
+    resetSkewState = mod._resetSkewStateForTests;
+    resetSkewState();
+  });
+
+  // Helper: build a worker heartbeat record with a controllable gitSha.
+  // The api's gitSha comes from gitShaShort() reading .git/HEAD of the
+  // antatlas-api repo at test boot — we never assume a literal value;
+  // we either MATCH it (by reading the response first) or pick a
+  // string we can be sure is DIFFERENT.
+  function workerRecord(gitSha: string) {
+    return JSON.stringify({
+      pid: 99999,
+      gitSha,
+      bootedAt: "2026-05-21T08:00:00.000Z",
+      lastHeartbeatAt: "2026-05-21T10:00:00.000Z",
+      lastJobCompletedAt: null,
+      waitingCount: 0,
+    });
+  }
+
+  it("skewSince=null when api and worker SHAs match", async () => {
+    const app = await buildTestServer();
+
+    // First request: get the api's actual gitSha.
+    redisMock.get.mockResolvedValueOnce(workerRecord("placeholder")); // throwaway to read api
+    const probe = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    const apiSha = JSON.parse(probe.body).api.gitSha;
+    resetSkewState();
+
+    // Second request: matching worker.
+    redisMock.get.mockResolvedValueOnce(workerRecord(apiSha));
+    const res = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    const body = JSON.parse(res.body);
+    expect(body.skewSince).toBeNull();
+    expect(body.worker.gitSha).toBe(apiSha);
+    await app.close();
+  });
+
+  it("skewSince becomes an ISO timestamp when SHAs first diverge", async () => {
+    const app = await buildTestServer();
+    redisMock.get.mockResolvedValueOnce(workerRecord("ZZZ_DEFINITELY_NOT_API_SHA"));
+    const res = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    const body = JSON.parse(res.body);
+    expect(body.skewSince).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    await app.close();
+  });
+
+  it("skewSince is STABLE across repeat polls within the same episode (not reset on each request)", async () => {
+    const app = await buildTestServer();
+    redisMock.get.mockResolvedValue(workerRecord("ZZZ_DEFINITELY_NOT_API_SHA"));
+
+    const r1 = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    const ts1 = JSON.parse(r1.body).skewSince;
+    // Even a tiny delay would be enough for a "reset every request"
+    // implementation to produce a NEW timestamp. We assert stability.
+    await new Promise((r) => setTimeout(r, 5));
+    const r2 = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    const ts2 = JSON.parse(r2.body).skewSince;
+
+    expect(ts1).not.toBeNull();
+    expect(ts2).toBe(ts1);
+    await app.close();
+  });
+
+  it("skewSince resets to null on the request where SHAs match again", async () => {
+    const app = await buildTestServer();
+
+    // Episode opens.
+    redisMock.get.mockResolvedValueOnce(workerRecord("ZZZ_DEFINITELY_NOT_API_SHA"));
+    const r1 = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    expect(JSON.parse(r1.body).skewSince).not.toBeNull();
+    const apiSha = JSON.parse(r1.body).api.gitSha;
+
+    // Match restored.
+    redisMock.get.mockResolvedValueOnce(workerRecord(apiSha));
+    const r2 = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    expect(JSON.parse(r2.body).skewSince).toBeNull();
+    await app.close();
+  });
+
+  it("skewSince stays null when worker is offline (don't conflate offline with skew)", async () => {
+    const app = await buildTestServer();
+    redisMock.get.mockResolvedValueOnce(null);
+    const res = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    const body = JSON.parse(res.body);
+    expect(body.worker).toBeNull();
+    expect(body.skewSince).toBeNull();
+    await app.close();
+  });
+
+  it("after an episode closes and a NEW mismatch appears, skewSince is a FRESH timestamp (not the old one)", async () => {
+    const app = await buildTestServer();
+
+    // Probe to get apiSha.
+    redisMock.get.mockResolvedValueOnce(workerRecord("placeholder"));
+    const probe = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    const apiSha = JSON.parse(probe.body).api.gitSha;
+    resetSkewState();
+
+    // First skew episode opens.
+    redisMock.get.mockResolvedValueOnce(workerRecord("OLD_MISMATCH"));
+    const r1 = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    const ts1 = JSON.parse(r1.body).skewSince;
+
+    // Episode closes — SHAs match again.
+    redisMock.get.mockResolvedValueOnce(workerRecord(apiSha));
+    await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+
+    // Detectable gap before the second episode opens.
+    await new Promise((r) => setTimeout(r, 10));
+
+    // New episode opens with a different mismatched SHA.
+    redisMock.get.mockResolvedValueOnce(workerRecord("NEW_MISMATCH"));
+    const r2 = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    const ts2 = JSON.parse(r2.body).skewSince;
+
+    expect(ts1).not.toBeNull();
+    expect(ts2).not.toBeNull();
+    expect(ts2).not.toBe(ts1);
+    await app.close();
+  });
+
+  // ─── opsAlerts integration ─────────────────────────────────────────────
+  // The route is responsible for firing notifyDeploySkew on the FIRST
+  // mismatch per episode and resetting the dedupe when SHAs match again.
+  // These tests pin that contract from the route side.
+
+  it("fires notifyDeploySkew exactly ONCE on first mismatch, not on repeat polls", async () => {
+    const app = await buildTestServer();
+    redisMock.get.mockResolvedValue(workerRecord("ZZZ_DEFINITELY_NOT_API_SHA"));
+
+    await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+
+    expect(mockNotifyDeploySkew).toHaveBeenCalledTimes(1);
+    const arg = mockNotifyDeploySkew.mock.calls[0]![0]!;
+    expect(arg.workerSha).toBe("ZZZ_DEFINITELY_NOT_API_SHA");
+    expect(arg.observedAt).toBeInstanceOf(Date);
+    expect(typeof arg.apiSha).toBe("string");
+    expect(arg.apiSha.length).toBeGreaterThan(0);
+    await app.close();
+  });
+
+  it("does NOT fire notifyDeploySkew when SHAs match", async () => {
+    const app = await buildTestServer();
+    // Probe for apiSha.
+    redisMock.get.mockResolvedValueOnce(workerRecord("placeholder"));
+    const probe = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    const apiSha = JSON.parse(probe.body).api.gitSha;
+    resetSkewState();
+    mockNotifyDeploySkew.mockReset();
+
+    redisMock.get.mockResolvedValueOnce(workerRecord(apiSha));
+    await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+
+    expect(mockNotifyDeploySkew).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("calls resetDeploySkewDedupe when SHAs match again after a skew episode", async () => {
+    const app = await buildTestServer();
+    // Probe for apiSha.
+    redisMock.get.mockResolvedValueOnce(workerRecord("placeholder"));
+    const probe = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    const apiSha = JSON.parse(probe.body).api.gitSha;
+    resetSkewState();
+    mockNotifyDeploySkew.mockReset();
+    mockResetDeploySkewDedupe.mockReset();
+
+    // Open episode.
+    redisMock.get.mockResolvedValueOnce(workerRecord("ZZZ_DEFINITELY_NOT_API_SHA"));
+    await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    expect(mockResetDeploySkewDedupe).not.toHaveBeenCalled();
+
+    // Close episode.
+    redisMock.get.mockResolvedValueOnce(workerRecord(apiSha));
+    await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    expect(mockResetDeploySkewDedupe).toHaveBeenCalledTimes(1);
+    await app.close();
+  });
+
+  it("does NOT call resetDeploySkewDedupe on a request that finds NO skew + NO prior episode (idle)", async () => {
+    // We don't want to spam reset() on every idle health-check; it
+    // should only fire on a real transition from skew → match.
+    const app = await buildTestServer();
+    // Probe for apiSha + reset state.
+    redisMock.get.mockResolvedValueOnce(workerRecord("placeholder"));
+    const probe = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    const apiSha = JSON.parse(probe.body).api.gitSha;
+    resetSkewState();
+    mockResetDeploySkewDedupe.mockReset();
+
+    // Matching request, no prior skew.
+    redisMock.get.mockResolvedValueOnce(workerRecord(apiSha));
+    await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+
+    expect(mockResetDeploySkewDedupe).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("does NOT fire notifyDeploySkew when worker is offline (worker null is a DIFFERENT problem)", async () => {
+    // The 🔴 'Updates paused' pill handles worker-offline. We must
+    // never double-up with a skew alert that would confuse ops.
+    const app = await buildTestServer();
+    redisMock.get.mockResolvedValueOnce(null);
+    await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    expect(mockNotifyDeploySkew).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("preserves skewSince across a worker-offline blip mid-episode (skew → offline → skew = same timestamp)", async () => {
+    const app = await buildTestServer();
+
+    // Open episode.
+    redisMock.get.mockResolvedValueOnce(workerRecord("ZZZ_DEFINITELY_NOT_API_SHA"));
+    const r1 = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    const ts1 = JSON.parse(r1.body).skewSince;
+    expect(ts1).not.toBeNull();
+
+    // Worker briefly offline — no transition either way.
+    redisMock.get.mockResolvedValueOnce(null);
+    await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+
+    // Detectable gap so a hypothetical "reset on every request"
+    // implementation would produce a different timestamp.
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Worker back online with the SAME mismatched SHA — still in the
+    // same episode, timestamp must NOT have moved.
+    redisMock.get.mockResolvedValueOnce(workerRecord("ZZZ_DEFINITELY_NOT_API_SHA"));
+    const r3 = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    const ts3 = JSON.parse(r3.body).skewSince;
+
+    expect(ts3).toBe(ts1);
+    // And notifyDeploySkew must NOT fire again — same episode.
+    expect(mockNotifyDeploySkew).toHaveBeenCalledTimes(1);
     await app.close();
   });
 });

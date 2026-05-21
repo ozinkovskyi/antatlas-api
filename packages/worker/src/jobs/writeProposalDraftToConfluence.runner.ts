@@ -9,7 +9,7 @@ import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
 import pino from "pino";
 
-import type { WriteProposalDraftToConfluencePayload } from "@antatlas/shared";
+import { JOBS, type WriteProposalDraftToConfluencePayload } from "@antatlas/shared";
 import {
   getValidToken,
   getCurrentPageVersion,
@@ -17,6 +17,7 @@ import {
   updatePage,
 } from "@antatlas/shared";
 
+import { freshnessQueue } from "../queues.js";
 import {
   writeProposalDraftToConfluence,
   type ConfluenceWriter,
@@ -37,7 +38,19 @@ export async function processWriteProposalDraft(
 ): Promise<void> {
   const { proposalId } = job.data;
   const outcome = await writeProposalDraftToConfluence(
-    { prisma, confluence: productionConfluence, now: () => new Date(), logger },
+    {
+      prisma,
+      confluence: productionConfluence,
+      now: () => new Date(),
+      logger,
+      // Targeted recompute after a successful write so the dashboard
+      // row flips off Critical without waiting for the next full
+      // Confluence ingest. Mirrors the /mark-updated endpoint's last
+      // step (freshness.ts:949-954).
+      enqueueComputeFreshness: async (payload) => {
+        await freshnessQueue.add(JOBS.COMPUTE_FRESHNESS, payload);
+      },
+    },
     proposalId,
   );
   logger.info({ jobId: job.id, ...outcome }, "writeback.finished");
