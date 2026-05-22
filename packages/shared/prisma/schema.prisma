@@ -393,6 +393,14 @@ model ConfluencePage {
   confluencePageId      String
   title                 String
   contentHash           String?
+  // GitHub-sync speedup #13 — contentHash of the page at the END of the
+  // last successful linkDocsToCode run. When this equals the current
+  // `contentHash`, the page's matching context (title + body symbols)
+  // hasn't moved since we last linked, so the LLM call + deterministic
+  // matcher + DocCodeRef write would all just re-derive the same
+  // signals. Skip the page entirely. Closes the dominant re-run cost
+  // for linkDocsToCode (LLM per page, ~5-10s each).
+  lastLinkedAtContentHash String?
   // P2.1 — structural summary of the page (headings, link URLs, code-block
   // hashes). Replaces the full storage-format body that used to live in
   // `content`. The body itself is fetched ephemerally via withEphemeralFetch

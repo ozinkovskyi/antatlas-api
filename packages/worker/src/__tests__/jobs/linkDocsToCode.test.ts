@@ -10,7 +10,7 @@ vi.mock("@prisma/client", () => {
   const mockPrisma = {
     repository: { findMany: vi.fn() },
     spec: { findMany: vi.fn() },
-    confluencePage: { findMany: vi.fn() },
+    confluencePage: { findMany: vi.fn(), update: vi.fn().mockResolvedValue({}) },
     // P1 cancel: link polls findUnique to read syncCancelRequestedAt.
     // Default to "no cancel" so legacy tests stay happy-path.
     confluenceConnection: {
@@ -111,6 +111,77 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
     (getPageContent as ReturnType<typeof vi.fn>).mockImplementation(
       async (_cloudId: string, pageId: string) => bodyByConfluencePageId.get(pageId) ?? "",
     );
+  });
+
+  // ─── GitHub-sync speedup #13: contentHash gate ───────────────────────
+  //
+  // linkDocsToCode used to re-run the LLM matcher + writeLegacyRefs +
+  // persistMatchDecision for every page on every org-wide link pass,
+  // even when the page body hadn't moved. ~33s for typical orgs. Win
+  // #13 stores `lastLinkedAtContentHash` and skips the page when it
+  // matches the current `contentHash`.
+  it("Win #13 — skips a page entirely when contentHash === lastLinkedAtContentHash", async () => {
+    (prisma.repository.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([baseRepo]);
+    // Page has not changed since last linking pass.
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        ...pageRow({ id: "page-stable", title: "Handler Docs", content: "see src/handler.ts" }),
+        contentHash: "hash-abc",
+        lastLinkedAtContentHash: "hash-abc",
+      },
+    ]);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // None of the per-page work fires.
+    expect(getPageContent).not.toHaveBeenCalled();
+    expect(callClaude).not.toHaveBeenCalled();
+    // Per-page DocCodeRef writes are skipped (the post-loop B5.10
+    // orphan reaper still calls deleteMany with its own filter; that
+    // path is unrelated and exercised by separate tests).
+    expect(prisma.docCodeRef.createMany).not.toHaveBeenCalled();
+    // No final update either (lastLinkedAtContentHash already correct).
+    expect(prisma.confluencePage.update).not.toHaveBeenCalled();
+  });
+
+  it("Win #13 — proceeds + writes new lastLinkedAtContentHash when hashes differ", async () => {
+    (prisma.repository.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([baseRepo]);
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        ...pageRow({ id: "page-moved", title: "Handler Docs", content: "see src/handler.ts for details" }),
+        contentHash: "hash-new",
+        lastLinkedAtContentHash: "hash-old",
+      },
+    ]);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // Per-page work happened.
+    expect(getPageContent).toHaveBeenCalled();
+    // Final update writes the new hash.
+    expect(prisma.confluencePage.update).toHaveBeenCalledWith({
+      where: { id: "page-moved" },
+      data: { lastLinkedAtContentHash: "hash-new" },
+    });
+  });
+
+  it("Win #13 — cold start (lastLinkedAtContentHash=null) proceeds and records the new hash", async () => {
+    (prisma.repository.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([baseRepo]);
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        ...pageRow({ id: "page-cold", title: "Handler Docs", content: "see src/handler.ts for details" }),
+        contentHash: "fresh-hash",
+        lastLinkedAtContentHash: null,
+      },
+    ]);
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(getPageContent).toHaveBeenCalled();
+    expect(prisma.confluencePage.update).toHaveBeenCalledWith({
+      where: { id: "page-cold" },
+      data: { lastLinkedAtContentHash: "fresh-hash" },
+    });
   });
 
   it("writes a DocCodeRef when content has an explicit file_path that exists in a repo", async () => {

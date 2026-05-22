@@ -119,6 +119,12 @@ async function runLink(job: Job<LinkDocsToCodePayload>) {
       confluencePageId: true,
       title: true,
       docSourceId: true,
+      // Win #13 — contentHash gate. When `lastLinkedAtContentHash`
+      // matches `contentHash`, the page hasn't moved since our last
+      // linking pass and the LLM matcher + writeLegacyRefs +
+      // persistMatchDecision would just re-derive the same signals.
+      contentHash: true,
+      lastLinkedAtContentHash: true,
       space: { select: { key: true } },
     },
   });
@@ -146,6 +152,23 @@ async function runLink(job: Job<LinkDocsToCodePayload>) {
   }
 
   async function processPage(page: (typeof pages)[0]): Promise<void> {
+    // GitHub-sync speedup #13 — skip pages whose content hasn't moved
+    // since the last successful linking pass. The LLM matcher, the
+    // deterministic-signal collector, and the legacy DocCodeRef writer
+    // all derive from the page's title + body — if the contentHash
+    // matches what we linked against last time, every output would be
+    // identical. Closes the dominant re-run cost for linkDocsToCode
+    // (LLM per page × 5-10s each). Pages reached via the `pageIds`
+    // filter (P1 incremental) naturally bypass this skip because
+    // ingestConfluence only included them BECAUSE their contentHash
+    // moved — so contentHash !== lastLinkedAtContentHash and we proceed.
+    if (
+      page.contentHash &&
+      page.contentHash === page.lastLinkedAtContentHash
+    ) {
+      return;
+    }
+
     let content = "";
     if (confluenceToken && cloudId) {
       try {
@@ -229,6 +252,18 @@ ${repoSummary.map((r) => `- ${r.name}: ${r.topLevelDirs.join(", ")}`).join("\n")
       signals: allSignals,
       decision,
     });
+
+    // Win #13 — record the contentHash we just linked against. Written
+    // at the END so a mid-page crash leaves the prior value intact and
+    // the next run re-links. Guard the null case (defensive — a page
+    // ingested via a path that didn't set contentHash yet shouldn't get
+    // null written over null).
+    if (page.contentHash) {
+      await prisma.confluencePage.update({
+        where: { id: page.id },
+        data: { lastLinkedAtContentHash: page.contentHash },
+      });
+    }
   }
 
   for (let i = 0; i < pages.length; i += LINK_CONCURRENCY) {
