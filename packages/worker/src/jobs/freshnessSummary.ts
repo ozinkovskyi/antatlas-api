@@ -126,8 +126,27 @@ export function appendSourcesFooter(body: string, input: SummaryInput): string {
   const eventIds = input.events.slice(0, MAX_EVENT_HEADLINES).map((e) => e.id);
   const signalIds = input.signals.slice(0, MAX_SIGNAL_ROWS).map((s) => s.id);
   const footer = `Sources: events=[${eventIds.join(",")}], signals=[${signalIds.join(",")}]`;
-  const trimmed = body.replace(/\n*Sources:\s*events=\[[^\]]*\],\s*signals=\[[^\]]*\]\s*$/i, "").trimEnd();
+  const trimmed = stripTrailingSourcesFooters(body);
   return `${trimmed}\n\n${footer}`;
+}
+
+/** Win #28 — strip ANY number of trailing `Sources: events=[…], signals=[…]`
+ *  lines from a body. Used in two places:
+ *    1. Drafter: clean the fetched Confluence currentBody BEFORE sending
+ *       to Claude, so old footers don't leak into patches.
+ *    2. Writeback: strip BEFORE writing to Confluence so the published
+ *       page never accumulates internal-only audit footers.
+ *
+ *  Why we need this even though `appendSourcesFooter` already strips one
+ *  line: when previous publishes leaked footers (legacy data), there can
+ *  be N accumulated lines. Loop until idempotent. */
+export function stripTrailingSourcesFooters(body: string): string {
+  let prev = body;
+  while (true) {
+    const next = prev.replace(/\n*Sources:\s*events=\[[^\]]*\],\s*signals=\[[^\]]*\]\s*$/i, "").trimEnd();
+    if (next === prev) return prev;
+    prev = next;
+  }
 }
 
 /**

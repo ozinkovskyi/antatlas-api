@@ -36,6 +36,7 @@
 // writeProposalDraftToConfluence.test.ts).
 
 import type { Prisma, PrismaClient } from "@prisma/client";
+import { stripTrailingSourcesFooters } from "./proposalDrafterUtils.js";
 
 // ──────────────────────────────────────────────────────────────────────
 // Public types
@@ -207,12 +208,21 @@ export async function writeProposalDraftToConfluence(
 
   // 6. Attempt the write. 409 gets a single refetch+retry; everything else
   //    branches by HTTP status.
+  //
+  // Win #28 — strip the trailing `Sources: events=[…], signals=[…]`
+  // footer(s) before publishing. The footer is internal traceability
+  // (kept on DocUpdateProposal.draftBody for the diff view + audit),
+  // not user-visible content. Without this strip, every Approve cycle
+  // accumulated another Sources line in the published page (next
+  // drafter fetch sees them, Claude preserves them in patches, …).
+  // Belt-and-suspenders with the orchestrator's pre-Claude strip.
   const versionMessage = `Suggested by AntAtlas (proposal ${proposalId})`;
+  const publishBody = stripTrailingSourcesFooters(proposal.draftBody);
   const writeResult = await attemptWrite({
     confluence: ctx.confluence,
     auth,
     pageId: proposal.docSource.externalId,
-    bodyHtml: proposal.draftBody,
+    bodyHtml: publishBody,
     versionMessage,
     allowRetryOnConflict: true,
   });

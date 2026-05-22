@@ -5,6 +5,7 @@ import {
   appendSourcesFooter,
   assertSourcesAreSubset,
   produceSummary,
+  stripTrailingSourcesFooters,
   UnknownSourceIdError,
   type EventEvidence,
   type SignalEvidence,
@@ -266,5 +267,51 @@ describe("produceSummary (S2.2 — integration with the LLM bridge)", () => {
     });
     expect(result.fromLLM).toBe(false);
     expect(result.summary.trim().length).toBeGreaterThan(0);
+  });
+});
+
+// Win #28 — strip ANY number of trailing Sources footers. The drafter uses
+// this on the fetched Confluence body (so Claude doesn't see old footers)
+// AND the writeback uses it before publishing (so Confluence pages never
+// accumulate audit-only lines).
+describe("stripTrailingSourcesFooters — Win #28", () => {
+  it("returns body unchanged when no Sources footer is present", () => {
+    const body = "<p>Some content.</p>";
+    expect(stripTrailingSourcesFooters(body)).toBe(body);
+  });
+
+  it("strips a single trailing Sources footer", () => {
+    const body = "<p>Body content.</p>\n\nSources: events=[evt-1], signals=[sig-1]";
+    expect(stripTrailingSourcesFooters(body)).toBe("<p>Body content.</p>");
+  });
+
+  it("strips MULTIPLE accumulated Sources footers (legacy bug recovery)", () => {
+    const body = [
+      "<p>Body content.</p>",
+      "",
+      "Sources: events=[evt-1], signals=[]",
+      "",
+      "Sources: events=[evt-2], signals=[sig-1]",
+      "",
+      "Sources: events=[evt-3,evt-4], signals=[]",
+    ].join("\n");
+    const stripped = stripTrailingSourcesFooters(body);
+    expect(stripped).toBe("<p>Body content.</p>");
+  });
+
+  it("preserves Sources-like strings that aren't actual trailing footers", () => {
+    // A Sources mention IN the body (followed by real content) stays.
+    const body = "<p>See Sources: events=[evt-1], signals=[] for details.</p>\n\n<p>More content.</p>";
+    expect(stripTrailingSourcesFooters(body)).toBe(body);
+  });
+
+  it("is idempotent on already-clean output", () => {
+    const clean = "<p>Body.</p>";
+    expect(stripTrailingSourcesFooters(stripTrailingSourcesFooters(clean))).toBe(clean);
+  });
+
+  it("strips footers with empty arrays", () => {
+    const body = "<p>x</p>\n\nSources: events=[], signals=[]";
+    expect(stripTrailingSourcesFooters(body)).toBe("<p>x</p>");
   });
 });

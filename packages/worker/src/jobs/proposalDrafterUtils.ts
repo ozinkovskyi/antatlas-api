@@ -320,6 +320,7 @@ export {
   UnknownSourceIdError,
   extractSourcesLine,
   appendSourcesFooter,
+  stripTrailingSourcesFooters,
 } from "./freshnessSummary.js";
 
 // ────────────────────────────────────────────────────────────────────

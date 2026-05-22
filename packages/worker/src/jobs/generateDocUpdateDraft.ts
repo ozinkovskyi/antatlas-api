@@ -55,6 +55,7 @@ import {
   applyPatches,
   autoRepairXhtml,
   assertStructuralConstraints,
+  stripTrailingSourcesFooters,
   type ExtractedMacro,
   type PatchDocument,
   type AutoRepair,
@@ -276,7 +277,13 @@ export async function generateDocUpdateDraft(
     if (body === null) {
       return await abstain(ctx, loaded, "fetch-failed", "page body was null");
     }
-    currentBody = body;
+    // Win #28 — strip any leaked `Sources: events=[…], signals=[…]`
+    // lines from prior publishes BEFORE Claude sees the body. Without
+    // this, Claude's patches preserve old footers (it doesn't know
+    // they're internal audit metadata) and a NEW footer is appended
+    // each cycle — published pages accumulated 7+ Sources lines over
+    // repeated approves before this fix.
+    currentBody = stripTrailingSourcesFooters(body);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     return await abstain(ctx, loaded, "fetch-failed", detail);
