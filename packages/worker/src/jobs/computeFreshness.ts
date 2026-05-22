@@ -41,6 +41,26 @@ const SCORE_SEVERITY: Record<FreshnessScore, number> = {
   dead: 3,
 };
 
+// Win #17 — pre-drafter low-signal gate. By the time we reach a drafter
+// enqueue site below, events have already passed Filter 2 (each surviving
+// event has weight >= cfg.relevanceThreshold, default 0.4). So "low signal"
+// here means: only ≤1 such event AND a weak match score. These proposals
+// would almost certainly hit `low-confidence` or `invalid-output` abstain
+// after the drafter spends 5-30s of Claude time — skipping saves that
+// budget and surfaces the same UX (abstain banner) immediately.
+const LOW_SIGNAL_EVENT_THRESHOLD = 1;
+const LOW_SIGNAL_MATCH_THRESHOLD = 50;
+
+function isLowSignalProposal(
+  eventCount: number,
+  matchScore: number | null,
+): boolean {
+  return (
+    eventCount <= LOW_SIGNAL_EVENT_THRESHOLD &&
+    (matchScore ?? 0) < LOW_SIGNAL_MATCH_THRESHOLD
+  );
+}
+
 /** Coerce the new-track FreshnessState (which has "unknown") to a legacy
  *  FreshnessScore value ("unknown" → "fresh", caps at "stale"). */
 function stateToScore(state: string | null | undefined): FreshnessScore {
@@ -568,19 +588,47 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
       // prisma.docUpdateProposal.create can violate that contract.
       const createdProposalId = result.reason === "created" ? result.created?.id : null;
       if (createdProposalId) {
-        try {
-          await llmQueue.add(JOBS.GENERATE_DOC_UPDATE_DRAFT, {
-            orgId,
-            proposalId: createdProposalId,
-          } satisfies GenerateDocUpdateDraftPayload);
-        } catch (err) {
-          // BullMQ enqueue failure shouldn't fail computeFreshness — the
-          // drafter is a downstream surface; the freshness state is the
-          // authoritative output of this job. Log and move on.
-          logger.warn(
-            { err, orgId, proposalId: createdProposalId },
-            "Failed to enqueue drafter — freshness state still written",
-          );
+        // Win #17 — low-signal gate. Skip the drafter enqueue when the
+        // proposal would almost certainly abstain anyway, and write the
+        // abstain reason directly so the UI surfaces "Drafter abstained"
+        // without burning 5-30s of Claude time first.
+        const lowSignal = isLowSignalProposal(relevantEvents.length, match?.score ?? null);
+        if (lowSignal) {
+          try {
+            await prisma.docUpdateProposal.update({
+              where: { id: createdProposalId },
+              data: { draftError: "low-signal" },
+            });
+            logger.info(
+              {
+                orgId,
+                proposalId: createdProposalId,
+                events: relevantEvents.length,
+                matchScore: match?.score ?? null,
+              },
+              "Skipping drafter enqueue — low signal (≤1 event + matchScore<50)",
+            );
+          } catch (err) {
+            logger.warn(
+              { err, orgId, proposalId: createdProposalId },
+              "Failed to mark proposal as low-signal abstain",
+            );
+          }
+        } else {
+          try {
+            await llmQueue.add(JOBS.GENERATE_DOC_UPDATE_DRAFT, {
+              orgId,
+              proposalId: createdProposalId,
+            } satisfies GenerateDocUpdateDraftPayload);
+          } catch (err) {
+            // BullMQ enqueue failure shouldn't fail computeFreshness — the
+            // drafter is a downstream surface; the freshness state is the
+            // authoritative output of this job. Log and move on.
+            logger.warn(
+              { err, orgId, proposalId: createdProposalId },
+              "Failed to enqueue drafter — freshness state still written",
+            );
+          }
         }
       } else if (
         result.reason === "already_open" &&
@@ -588,6 +636,12 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
         result.existing?.triggeringState === "drifting"
       ) {
         const escalatedId = result.existing.id;
+        // Win #17 — apply the same low-signal gate on escalation. On
+        // escalation we always clear the prior draft (the page state
+        // moved drifting→stale, so the old draft is no longer valid);
+        // if signals are still weak, fold the abstain reason into that
+        // clear-and-reset update instead of enqueueing the drafter.
+        const lowSignal = isLowSignalProposal(relevantEvents.length, match?.score ?? null);
         try {
           await prisma.docUpdateProposal.update({
             where: { id: escalatedId },
@@ -596,16 +650,28 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
               draftBody: null,
               draftBodyHash: null,
               draftedAt: null,
-              draftError: null,
+              draftError: lowSignal ? "low-signal" : null,
               draftSignalIds: [],
               draftEventIds: [],
               draftModel: null,
             },
           });
-          await llmQueue.add(JOBS.GENERATE_DOC_UPDATE_DRAFT, {
-            orgId,
-            proposalId: escalatedId,
-          } satisfies GenerateDocUpdateDraftPayload);
+          if (lowSignal) {
+            logger.info(
+              {
+                orgId,
+                proposalId: escalatedId,
+                events: relevantEvents.length,
+                matchScore: match?.score ?? null,
+              },
+              "Skipping drafter enqueue on escalation — low signal (≤1 event + matchScore<50)",
+            );
+          } else {
+            await llmQueue.add(JOBS.GENERATE_DOC_UPDATE_DRAFT, {
+              orgId,
+              proposalId: escalatedId,
+            } satisfies GenerateDocUpdateDraftPayload);
+          }
         } catch (err) {
           logger.warn(
             { err, orgId, proposalId: escalatedId },

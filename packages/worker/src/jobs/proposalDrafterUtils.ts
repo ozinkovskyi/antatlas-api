@@ -513,6 +513,7 @@ export class SentinelMismatchError extends Error {
 export type DrafterAbstainReason =
   | "no-consent"          // noLLMMode=true OR docBodyToLLM=false
   | "low-confidence"      // DocCodeMatch.score < 70 (auto_linked threshold)
+  | "low-signal"          // Win #17: pre-drafter gate — ≤1 event + matchScore<50
   | "evergreen"           // DocSource.evergreen=true (aspirational doc)
   | "macro-bearing"       // current body contains <ac:*> macros
   | "macro-sentinel-mismatch" // L2: Claude dropped, modified, or hallucinated a macro sentinel

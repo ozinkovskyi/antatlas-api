@@ -140,7 +140,7 @@ function makePage(over: PageOverrides = {}) {
 function setMatchStatus(
   prisma: ReturnType<typeof makePrisma>,
   status: string | null,
-  opts: { repoId?: string | null; specId?: string | null } = {},
+  opts: { repoId?: string | null; specId?: string | null; score?: number | null } = {},
 ) {
   (prisma.docCodeMatch.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(
     status === null
@@ -148,6 +148,10 @@ function setMatchStatus(
       : {
           id: "match-1",
           status,
+          // Win #17 — match score is now read by the low-signal drafter gate.
+          // Default to 80 (above the 50 threshold) so existing tests that
+          // don't care about the gate keep their pre-Win-#17 behavior.
+          score: "score" in opts ? opts.score : 80,
           repoId: "repoId" in opts ? opts.repoId : "repo-1",
           specId: "specId" in opts ? opts.specId : null,
         },
@@ -1752,6 +1756,209 @@ describe("computeFreshness — F3 drafter trigger (B2)", () => {
     expect(call).toBeDefined();
     const payload = call![1] as Record<string, unknown>;
     expect(Object.keys(payload).sort()).toEqual(["orgId", "proposalId"]);
+  });
+});
+
+// Win #17 — pre-drafter low-signal gate. When relevantEvents.length <= 1 AND
+// matchScore < 50, skip the drafter enqueue and set draftError="low-signal"
+// directly on the proposal. Otherwise enqueue normally.
+describe("computeFreshness — Win #17 low-signal drafter gate", () => {
+  let prisma: ReturnType<typeof makePrisma>;
+  const DOC_UPDATED = new Date("2026-04-01T00:00:00Z");
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma = makePrisma();
+  });
+
+  function seedSingleEventStaleTransition(opts: { matchScore?: number | null } = {}): void {
+    setMatchStatus(prisma, "auto_linked", { score: opts.matchScore ?? 80 });
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({
+        id: "page-low",
+        docSourceId: "ds-low",
+        lastUpdatedAt: DOC_UPDATED,
+        codeDate: new Date(DOC_UPDATED.getTime() + 60 * 86400_000),
+      }),
+    ]);
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "evt-1",
+        authoredAt: new Date(DOC_UPDATED.getTime() + 60 * 86400_000),
+        commitKind: "feat",
+        commitHeadline: "feat: minor change",
+        authorLogin: "alice",
+        fileSignals: [{ weight: 1.0, category: "api" }],
+      },
+    ]);
+    (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "dfs-1",
+      state: "stale",
+      evidenceEventIds: ["evt-1"],
+      evidenceSignalIds: [],
+    });
+    (prisma.docCodeMatch.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      status: "auto_linked",
+    });
+    (prisma.docUpdateProposal.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    (prisma.docUpdateProposal.create as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "prop-low-1",
+      orgId: "org-1",
+      matchId: "match-1",
+      status: "open",
+    });
+  }
+
+  it("Branch A: SKIPS drafter enqueue and writes draftError='low-signal' when ≤1 event AND matchScore<50", async () => {
+    seedSingleEventStaleTransition({ matchScore: 49 });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const drafterCalls = mockLlmQueueAdd.mock.calls.filter(
+      (c) => c[0] === "generate-doc-update-draft",
+    );
+    expect(drafterCalls).toHaveLength(0);
+
+    expect(prisma.docUpdateProposal.update).toHaveBeenCalledWith({
+      where: { id: "prop-low-1" },
+      data: { draftError: "low-signal" },
+    });
+  });
+
+  it("Branch A: STILL enqueues drafter when matchScore is exactly 50 (boundary)", async () => {
+    seedSingleEventStaleTransition({ matchScore: 50 });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(mockLlmQueueAdd).toHaveBeenCalledWith(
+      "generate-doc-update-draft",
+      expect.objectContaining({ orgId: "org-1", proposalId: "prop-low-1" }),
+    );
+  });
+
+  it("Branch A: STILL enqueues drafter when relevantEvents.length=2 (event count above gate)", async () => {
+    setMatchStatus(prisma, "auto_linked", { score: 30 });
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({
+        id: "page-multi",
+        docSourceId: "ds-multi",
+        lastUpdatedAt: DOC_UPDATED,
+        codeDate: new Date(DOC_UPDATED.getTime() + 60 * 86400_000),
+      }),
+    ]);
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "evt-a",
+        authoredAt: new Date(DOC_UPDATED.getTime() + 60 * 86400_000),
+        commitKind: "feat",
+        commitHeadline: "feat: change A",
+        authorLogin: "alice",
+        fileSignals: [{ weight: 1.0, category: "api" }],
+      },
+      {
+        id: "evt-b",
+        authoredAt: new Date(DOC_UPDATED.getTime() + 50 * 86400_000),
+        commitKind: "feat",
+        commitHeadline: "feat: change B",
+        authorLogin: "bob",
+        fileSignals: [{ weight: 1.0, category: "api" }],
+      },
+    ]);
+    (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "dfs-multi",
+      state: "stale",
+      evidenceEventIds: ["evt-a", "evt-b"],
+      evidenceSignalIds: [],
+    });
+    (prisma.docCodeMatch.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      status: "auto_linked",
+    });
+    (prisma.docUpdateProposal.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    (prisma.docUpdateProposal.create as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "prop-multi-1",
+      orgId: "org-1",
+      matchId: "match-1",
+      status: "open",
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(mockLlmQueueAdd).toHaveBeenCalledWith(
+      "generate-doc-update-draft",
+      expect.objectContaining({ orgId: "org-1", proposalId: "prop-multi-1" }),
+    );
+  });
+
+  it("Branch B: escalation gate folds draftError='low-signal' into the clear-update when signal weak, skips enqueue", async () => {
+    // Escalation: existing drifting proposal escalates to stale, but the
+    // signal is still weak — gate trips, no drafter enqueue.
+    seedSingleEventStaleTransition({ matchScore: 49 });
+    (prisma.docUpdateProposal.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "prop-escalating",
+      status: "open",
+      triggeringState: "drifting",
+      draftedAt: new Date("2026-05-21T20:00:00Z"),
+      draftBody: "old drifting-tier body",
+      draftBodyHash: "hash-old",
+      draftError: null,
+      relatedCommits: null,
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // The clear-and-set update includes draftError="low-signal".
+    expect(prisma.docUpdateProposal.update).toHaveBeenCalledWith({
+      where: { id: "prop-escalating" },
+      data: {
+        triggeringState: "stale",
+        draftBody: null,
+        draftBodyHash: null,
+        draftedAt: null,
+        draftError: "low-signal",
+        draftSignalIds: [],
+        draftEventIds: [],
+        draftModel: null,
+      },
+    });
+    const drafterCalls = mockLlmQueueAdd.mock.calls.filter(
+      (c) => c[0] === "generate-doc-update-draft",
+    );
+    expect(drafterCalls).toHaveLength(0);
+  });
+
+  it("Branch B: escalation with strong matchScore enqueues drafter (gate does NOT trip)", async () => {
+    seedSingleEventStaleTransition({ matchScore: 75 });
+    (prisma.docUpdateProposal.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "prop-escalating-strong",
+      status: "open",
+      triggeringState: "drifting",
+      draftedAt: new Date("2026-05-21T20:00:00Z"),
+      draftBody: "old drifting-tier body",
+      draftBodyHash: "hash-old",
+      draftError: null,
+      relatedCommits: null,
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // The clear-and-set update has draftError=null (cleared).
+    expect(prisma.docUpdateProposal.update).toHaveBeenCalledWith({
+      where: { id: "prop-escalating-strong" },
+      data: {
+        triggeringState: "stale",
+        draftBody: null,
+        draftBodyHash: null,
+        draftedAt: null,
+        draftError: null,
+        draftSignalIds: [],
+        draftEventIds: [],
+        draftModel: null,
+      },
+    });
+    expect(mockLlmQueueAdd).toHaveBeenCalledWith(
+      "generate-doc-update-draft",
+      expect.objectContaining({ orgId: "org-1", proposalId: "prop-escalating-strong" }),
+    );
   });
 });
 
