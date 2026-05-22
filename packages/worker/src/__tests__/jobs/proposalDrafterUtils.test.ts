@@ -767,11 +767,21 @@ describe("parsePatchOutput — Win #14 JSON patch parser", () => {
     expect(doc.patches).toEqual([]);
   });
 
-  it("still rejects fenced output with prose preamble (unbalanced)", () => {
+  it("tolerates fenced output with a prose preamble (extracts content between fences)", () => {
     const inner = JSON.stringify({ patches: [], sources: { events: [], signals: [] } });
-    const malformed = "Here is the result:\n```json\n" + inner + "\n```";
-    // Leading prose means the fence is not at the start → strip is skipped → parse fails.
-    expect(() => parsePatchOutput(malformed)).toThrow(/JSON parse failed/);
+    const withPreamble = "Here is the result:\n```json\n" + inner + "\n```";
+    // New permissive strip extracts content between the first fence pair,
+    // regardless of surrounding prose. Real Claude regression mode.
+    const doc = parsePatchOutput(withPreamble);
+    expect(doc.patches).toEqual([]);
+  });
+
+  it("tolerates fenced output without trailing newline before the closing fence", () => {
+    const inner = JSON.stringify({ patches: [], sources: { events: [], signals: [] } });
+    // No \n between } and ``` — observed in production.
+    const compact = "```json\n" + inner + "```";
+    const doc = parsePatchOutput(compact);
+    expect(doc.patches).toEqual([]);
   });
 
   it("stripMarkdownFences is idempotent on already-clean output", () => {

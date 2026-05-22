@@ -661,19 +661,21 @@ export interface PatchDocument {
   };
 }
 
-/** Strip a balanced leading/trailing markdown code-fence pair if present.
+/** Strip markdown code-fence wrapping from a drafter JSON output.
  *  Claude regresses to wrapping JSON output in ```json ... ``` despite
- *  explicit "no markdown fences" prompt instructions. Idempotent on
- *  already-clean output. Does NOT strip unbalanced fences or prose
- *  around the JSON — those are real malformedness signals. */
+ *  explicit "no markdown fences" prompt instructions, sometimes with
+ *  a brief preamble ("Here is the JSON:") or no trailing newline
+ *  before the closing fence. Extracts the content between the FIRST
+ *  ``` and the matching closing ``` — tolerant of optional `json`
+ *  language tag, optional surrounding prose, and missing newlines.
+ *  Idempotent on already-clean output. */
 export function stripMarkdownFences(raw: string): string {
-  const trimmed = raw.trim();
-  const fenceStart = /^```(?:json|JSON)?\s*\n/;
-  const fenceEnd = /\n```\s*$/;
-  if (fenceStart.test(trimmed) && fenceEnd.test(trimmed)) {
-    return trimmed.replace(fenceStart, "").replace(fenceEnd, "");
+  // [\s\S]*? = non-greedy any-character (including newlines).
+  const fenceMatch = raw.match(/```(?:json|JSON)?\s*([\s\S]*?)\s*```/);
+  if (fenceMatch !== null && fenceMatch[1] !== undefined) {
+    return fenceMatch[1].trim();
   }
-  return trimmed;
+  return raw.trim();
 }
 
 /** Parse + schema-validate the drafter's JSON output. Throws with a
