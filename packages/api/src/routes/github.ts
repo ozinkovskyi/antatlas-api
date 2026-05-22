@@ -181,12 +181,19 @@ export async function githubRoutes(fastify: FastifyInstance) {
         }),
         // S5 — `analyzing` signal. After `ingestRepos` marks the sync_job
         // done, the post-ingest chain (`extractDependencies` →
-        // `buildArchitecture` → `linkDocsToCode` → `computeFreshness` →
-        // `generateDocUpdateDraft`) keeps running for tens of seconds to
-        // minutes. Without this, the dashboard says "Sync complete" while
-        // proposals haven't appeared yet. We sum active+waiting across the
-        // four queues that ONLY ever run post-ingest work; if any has work
-        // pending and there's no active ingest, the chain is in flight.
+        // `buildArchitecture` → `linkDocsToCode` → `computeFreshness`)
+        // keeps running for a few more seconds. We surface that as
+        // `analyzing` so the dashboard pill stays up until the table is
+        // browsable.
+        //
+        // Win #18 — `llmQueue` is intentionally EXCLUDED from
+        // `analyzing`. The drafter (generateDocUpdateDraft) lives there
+        // and takes 14-30s — that's NOT a reason to block the dashboard,
+        // since `DocFreshnessState.state` was already written by
+        // computeFreshness before the drafter started. Drafter progress
+        // surfaces per-row via the proposal's draftedAt/draftError
+        // fields. We DO still surface `draftsInFlight` separately for
+        // telemetry / future per-row UX hints.
         //
         // NOTE: this is org-coarse (BullMQ doesn't filter `getJobCounts`
         // by job-data). For local-dev / single-tenant pilots that matches
@@ -201,11 +208,16 @@ export async function githubRoutes(fastify: FastifyInstance) {
         ]),
       ]);
 
-      const totalInFlight = queueCounts.reduce(
-        (sum, c) => sum + (c.active ?? 0) + (c.waiting ?? 0),
-        0,
-      );
-      const analyzing = activeJob == null && totalInFlight > 0;
+      const [githubCounts, archCounts, llmCounts, freshCounts] = queueCounts;
+      const ingestInFlight =
+        (githubCounts.active ?? 0) +
+        (githubCounts.waiting ?? 0) +
+        (archCounts.active ?? 0) +
+        (archCounts.waiting ?? 0) +
+        (freshCounts.active ?? 0) +
+        (freshCounts.waiting ?? 0);
+      const draftsInFlight = (llmCounts.active ?? 0) + (llmCounts.waiting ?? 0);
+      const analyzing = activeJob == null && ingestInFlight > 0;
 
       return reply.send({
         connected: true,
@@ -214,6 +226,9 @@ export async function githubRoutes(fastify: FastifyInstance) {
           ? { progress: activeJob.progress, startedAt: activeJob.startedAt }
           : null,
         analyzing,
+        // Win #18 — drafter / writeback / linker queue. Pure telemetry;
+        // does NOT control the global pill (per-row state owns that UX).
+        draftsInFlight,
       });
     });
   });

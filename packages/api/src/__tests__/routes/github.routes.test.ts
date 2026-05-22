@@ -1479,4 +1479,38 @@ describe("GET /api/v1/github/last-sync — S5 analyzing flag", () => {
     expect(body.analyzing).toBe(true);
     await app.close();
   });
+
+  // Win #18 — llmQueue is intentionally EXCLUDED from `analyzing`. Drafter
+  // work shouldn't keep the global pill up; per-row state owns that UX.
+  it("Win #18: analyzing=false when ONLY llmQueue has work (drafter running solo)", async () => {
+    mockGetJobCounts
+      .mockResolvedValueOnce({ active: 0, waiting: 0 }) // github-ingestion
+      .mockResolvedValueOnce({ active: 0, waiting: 0 }) // architecture-build
+      .mockResolvedValueOnce({ active: 1, waiting: 2 }) // llm-analysis (drafter)
+      .mockResolvedValueOnce({ active: 0, waiting: 0 }); // freshness-computation
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/github/last-sync" });
+
+    const body = JSON.parse(res.body);
+    expect(body.analyzing).toBe(false);
+    expect(body.draftsInFlight).toBe(3); // active(1) + waiting(2)
+    await app.close();
+  });
+
+  it("Win #18: draftsInFlight surfaces llmQueue count even when analyzing=true", async () => {
+    mockGetJobCounts
+      .mockResolvedValueOnce({ active: 0, waiting: 0 }) // github-ingestion
+      .mockResolvedValueOnce({ active: 0, waiting: 0 }) // architecture-build
+      .mockResolvedValueOnce({ active: 1, waiting: 0 }) // llm-analysis
+      .mockResolvedValueOnce({ active: 0, waiting: 1 }); // freshness-computation
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/github/last-sync" });
+
+    const body = JSON.parse(res.body);
+    expect(body.analyzing).toBe(true); // freshness has work
+    expect(body.draftsInFlight).toBe(1); // separate field, unaffected
+    await app.close();
+  });
 });

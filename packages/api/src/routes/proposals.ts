@@ -355,6 +355,50 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
       },
     );
 
+    // Win #20 — POST /api/v1/proposals/:id/retry-draft
+    //
+    // Manually re-enqueue the drafter for a proposal whose draft state
+    // is stuck or unwanted. Lifts the logic from the operator script
+    // `enqueue-drafter-retry.ts` to an org-scoped API endpoint that the
+    // UI's "Retry" button (Win #19) calls when the drafter appears stalled.
+    //
+    // Resets the proposal's draft fields (draftBody, draftedAt, etc.) to
+    // null and enqueues a fresh GENERATE_DOC_UPDATE_DRAFT job. Drafter is
+    // idempotent on absent draftBody — safe to call repeatedly.
+    //
+    // Audit trail: every retry produces a new DrafterRunLog row (Win #14e)
+    // so abstain-rate analytics correctly attribute retried runs.
+    app.post<{ Params: { id: string } }>(
+      "/api/v1/proposals/:id/retry-draft",
+      async (request, reply) => {
+        const proposal = await prisma.docUpdateProposal.findUnique({
+          where: { id: request.params.id },
+          select: { id: true, orgId: true },
+        });
+        if (!proposal || proposal.orgId !== request.org.id) {
+          throw new NotFoundError("Proposal not found");
+        }
+        await prisma.docUpdateProposal.update({
+          where: { id: proposal.id },
+          data: {
+            draftBody: null,
+            draftBodyHash: null,
+            draftedAt: null,
+            draftError: null,
+            draftEventIds: [],
+            draftSignalIds: [],
+            draftModel: null,
+            draftAutoRepairs: null as never,
+          },
+        });
+        await llmQueue.add(JOBS.GENERATE_DOC_UPDATE_DRAFT, {
+          orgId: proposal.orgId,
+          proposalId: proposal.id,
+        });
+        return reply.code(202).send({ status: "retry_enqueued" });
+      },
+    );
+
     // Win #14e — GET /api/v1/diagnostics/drafter-outcomes?since=7d
     //
     // Returns the abstain-rate distribution over the last `since` window
