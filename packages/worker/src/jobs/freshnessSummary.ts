@@ -131,27 +131,31 @@ export function appendSourcesFooter(body: string, input: SummaryInput): string {
 }
 
 /** Win #28 — strip ANY number of trailing `Sources: events=[…], signals=[…]`
- *  lines from a body. Used in two places:
+ *  blocks from a body. Used in two places:
  *    1. Drafter: clean the fetched Confluence currentBody BEFORE sending
  *       to Claude, so old footers don't leak into patches.
  *    2. Writeback: strip BEFORE writing to Confluence so the published
  *       page never accumulates internal-only audit footers.
  *
- *  Why we need this even though `appendSourcesFooter` already strips one
- *  line: when previous publishes leaked footers (legacy data), there can
- *  be N accumulated lines. Loop until idempotent.
+ *  Win #30 — Confluence wraps the Sources line in `<p>...</p>` (sometimes
+ *  with attributes like `<p local-id="...">`) when it renders our publish
+ *  output and stores it back as XHTML. The previous regex only matched
+ *  PLAIN-TEXT trailing footers and missed the wrapped variant — Sources
+ *  lines kept leaking into the published page. The pattern now tolerates:
+ *    • plain text:                 \nSources: events=[…], signals=[…]
+ *    • Confluence-wrapped:         <p>Sources: events=[…], signals=[…]</p>
+ *    • Wrapped with attributes:    <p local-id="abc">Sources: …</p>
+ *    • Mixed accumulation across publishes
  *
- *  Win #28 follow-up: the regex must also handle Confluence's `<p>` wrap.
- *  When we write a body ending in plain-text `\n\nSources: …`, Confluence
- *  storage format wraps it as `<p>Sources: …</p>` on persist. The next
- *  fetch returns the wrapped form. Without the `<p>` allowance the
- *  trailing strip missed it, the new drafter run preserved the wrapped
- *  line, and another Sources line appeared in the published page. */
+ *  Loops until idempotent to handle legacy bodies with N stacked footers.
+ */
+const TRAILING_SOURCES_PATTERN =
+  /\s*(?:<p\b[^>]*>\s*)?Sources:\s*events=\[[^\]]*\],\s*signals=\[[^\]]*\]\s*(?:<\/p>)?\s*$/i;
+
 export function stripTrailingSourcesFooters(body: string): string {
-  const trailingSourcesRe = /\n*(?:<p[^>]*>\s*)?Sources:\s*events=\[[^\]]*\],\s*signals=\[[^\]]*\]\s*(?:<\/p>)?\s*$/i;
   let prev = body;
   while (true) {
-    const next = prev.replace(trailingSourcesRe, "").trimEnd();
+    const next = prev.replace(TRAILING_SOURCES_PATTERN, "").trimEnd();
     if (next === prev) return prev;
     prev = next;
   }

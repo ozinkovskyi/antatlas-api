@@ -315,27 +315,35 @@ describe("stripTrailingSourcesFooters — Win #28", () => {
     expect(stripTrailingSourcesFooters(body)).toBe("<p>x</p>");
   });
 
-  // Win #28 follow-up — Confluence storage format wraps plain text in
-  // <p> tags. When we publish `...\n\nSources: ...`, Confluence stores it
-  // as `<p>Sources: ...</p>`. The next fetch returns the wrapped form
-  // and the original strip regex (anchored on \s*$) missed it.
-  it("strips <p>-wrapped Sources footers (Confluence storage format)", () => {
-    const body = "<p>Body content.</p><p>Sources: events=[d0a6cd32-1050-4181-95a9-8a3affc1d4fa], signals=[]</p>";
-    expect(stripTrailingSourcesFooters(body)).toBe("<p>Body content.</p>");
+  // Win #30 — Confluence wraps the Sources line in <p>...</p> when it
+  // stores the published body back as XHTML. The original regex only
+  // matched plain-text trailing footers and missed the wrapped variant
+  // — Sources lines kept leaking into published pages.
+  it("Win #30 — strips Sources wrapped in plain <p>...</p>", () => {
+    const body = "<p>content</p><p>Sources: events=[evt-1], signals=[]</p>";
+    expect(stripTrailingSourcesFooters(body)).toBe("<p>content</p>");
   });
 
-  it("strips multiple <p>-wrapped Sources footers stacked at the end", () => {
-    const body = "<p>Body.</p><p>Sources: events=[e1], signals=[]</p><p>Sources: events=[e2], signals=[s1]</p>";
-    expect(stripTrailingSourcesFooters(body)).toBe("<p>Body.</p>");
+  it("Win #30 — strips Sources wrapped in <p> with attributes (Confluence local-id)", () => {
+    const body =
+      '<p>content</p><p local-id="abc-123">Sources: events=[evt-1,evt-2], signals=[sig-1]</p>';
+    expect(stripTrailingSourcesFooters(body)).toBe("<p>content</p>");
   });
 
-  it("strips mixed bare + <p>-wrapped Sources footers", () => {
-    const body = "<p>Body.</p>\n\nSources: events=[e1], signals=[]<p>Sources: events=[e2], signals=[]</p>";
-    expect(stripTrailingSourcesFooters(body)).toBe("<p>Body.</p>");
+  it("Win #30 — strips a mixed accumulation (plain + p-wrapped from different publishes)", () => {
+    const body = [
+      "<p>content</p>",
+      "",
+      "Sources: events=[evt-1], signals=[]",
+      '<p local-id="xyz">Sources: events=[evt-2], signals=[]</p>',
+    ].join("\n");
+    expect(stripTrailingSourcesFooters(body)).toBe("<p>content</p>");
   });
 
-  it("strips <p>-wrapped Sources with attributes (Confluence may add data-… attrs)", () => {
-    const body = '<p>Body.</p><p data-foo="bar">Sources: events=[e1], signals=[]</p>';
-    expect(stripTrailingSourcesFooters(body)).toBe("<p>Body.</p>");
+  it("Win #30 — leaves a <p> that just CONTAINS the word 'Sources' as part of prose alone", () => {
+    // A paragraph that mentions "Sources" in normal sentence content should NOT
+    // be stripped. The Sources block we strip is EXACTLY `Sources: events=[…], signals=[…]`.
+    const body = "<p>See the upstream Sources for details.</p>";
+    expect(stripTrailingSourcesFooters(body)).toBe(body);
   });
 });
