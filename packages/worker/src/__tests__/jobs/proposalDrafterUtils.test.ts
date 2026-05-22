@@ -18,6 +18,10 @@ import {
   computeMaxOutputTokens,
   OUTPUT_BYTES_PER_TOKEN_ESTIMATE,
   OUTPUT_TOKEN_HEADROOM,
+  chooseDrafterRole,
+  DRAFTER_FAST_MAX_BODY_BYTES,
+  DRAFTER_FAST_MAX_EVENTS,
+  DRAFTER_FAST_MIN_MATCH_SCORE,
 } from "../../jobs/proposalDrafterUtils.js";
 import { PROPOSAL_DRAFT_SYSTEM_PROMPT } from "../../integrations/claude.client.js";
 
@@ -635,5 +639,68 @@ describe("computeMaxOutputTokens", () => {
   it("exports the formula constants so callers can reason about adjustments", () => {
     expect(OUTPUT_BYTES_PER_TOKEN_ESTIMATE).toBe(3);
     expect(OUTPUT_TOKEN_HEADROOM).toBe(1024);
+  });
+});
+
+// Win #16 — adaptive Sonnet ↔ Haiku routing predicate. Conservative AND-gate:
+// ANY failing condition routes to Sonnet ("drafter"). All conditions safe →
+// "drafter-fast" (Haiku 4.5).
+describe("chooseDrafterRole — Win #16 adaptive routing", () => {
+  // Helper: build a "safe-for-Haiku" feature set; tests override one field.
+  function safeFeatures(over: Partial<Parameters<typeof chooseDrafterRole>[0]> = {}) {
+    return {
+      bodyBytes: 5_000,
+      hasMacros: false,
+      hasBreakingSignals: false,
+      matchScore: 80,
+      eventCount: 2,
+      ...over,
+    };
+  }
+
+  it("routes to drafter-fast when ALL conditions are safe (small body, no macros, no breaking, strong match, few events)", () => {
+    expect(chooseDrafterRole(safeFeatures())).toBe("drafter-fast");
+  });
+
+  it("routes to drafter when bodyBytes >= threshold (10KB)", () => {
+    expect(chooseDrafterRole(safeFeatures({ bodyBytes: DRAFTER_FAST_MAX_BODY_BYTES }))).toBe(
+      "drafter",
+    );
+    expect(chooseDrafterRole(safeFeatures({ bodyBytes: DRAFTER_FAST_MAX_BODY_BYTES + 1 }))).toBe(
+      "drafter",
+    );
+  });
+
+  it("routes to drafter when the body contains Confluence macros", () => {
+    expect(chooseDrafterRole(safeFeatures({ hasMacros: true }))).toBe("drafter");
+  });
+
+  it("routes to drafter when there are breaking spec signals", () => {
+    expect(chooseDrafterRole(safeFeatures({ hasBreakingSignals: true }))).toBe("drafter");
+  });
+
+  it("routes to drafter when matchScore is below the threshold (70)", () => {
+    expect(
+      chooseDrafterRole(safeFeatures({ matchScore: DRAFTER_FAST_MIN_MATCH_SCORE - 1 })),
+    ).toBe("drafter");
+    expect(chooseDrafterRole(safeFeatures({ matchScore: null }))).toBe("drafter");
+  });
+
+  it("routes to drafter when eventCount exceeds the threshold (5)", () => {
+    expect(
+      chooseDrafterRole(safeFeatures({ eventCount: DRAFTER_FAST_MAX_EVENTS + 1 })),
+    ).toBe("drafter");
+  });
+
+  it("boundary: matchScore exactly at threshold (70) still routes fast", () => {
+    expect(
+      chooseDrafterRole(safeFeatures({ matchScore: DRAFTER_FAST_MIN_MATCH_SCORE })),
+    ).toBe("drafter-fast");
+  });
+
+  it("boundary: eventCount exactly at threshold (5) still routes fast", () => {
+    expect(
+      chooseDrafterRole(safeFeatures({ eventCount: DRAFTER_FAST_MAX_EVENTS })),
+    ).toBe("drafter-fast");
   });
 });

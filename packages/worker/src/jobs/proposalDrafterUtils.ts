@@ -580,3 +580,43 @@ export function sliceAroundError(raw: string, parserDetail: string | undefined):
   const end = Math.min(total, center + SLICE_AROUND_ERROR_RADIUS);
   return raw.slice(start, end);
 }
+
+// ────────────────────────────────────────────────────────────────────
+// Win #16 — Adaptive drafter routing (Sonnet ↔ Haiku per proposal)
+// ────────────────────────────────────────────────────────────────────
+
+/**
+ * Observable proposal features at the moment of the drafter call.
+ * `chooseDrafterRole` AND-gates on all of them: if ANY is unsafe for
+ * Haiku, route to Sonnet. The orchestrator computes these from already-
+ * loaded data — no extra DB reads.
+ */
+export interface DrafterRouteFeatures {
+  bodyBytes: number;
+  hasMacros: boolean;
+  hasBreakingSignals: boolean;
+  matchScore: number | null;
+  eventCount: number;
+}
+
+export const DRAFTER_FAST_MAX_BODY_BYTES = 10_000;
+export const DRAFTER_FAST_MAX_EVENTS = 5;
+export const DRAFTER_FAST_MIN_MATCH_SCORE = 70;
+
+/**
+ * Win #16 — adaptive routing: return `"drafter-fast"` (Haiku 4.5) ONLY
+ * when every safety condition holds. Any single failing condition routes
+ * to `"drafter"` (Sonnet 4.6). Conservative by design — quality regression
+ * on Haiku is harder to detect than a slightly-slower Sonnet run.
+ */
+export function chooseDrafterRole(
+  f: DrafterRouteFeatures,
+): "drafter" | "drafter-fast" {
+  const safeForHaiku =
+    f.bodyBytes < DRAFTER_FAST_MAX_BODY_BYTES &&
+    !f.hasMacros &&
+    !f.hasBreakingSignals &&
+    (f.matchScore ?? 0) >= DRAFTER_FAST_MIN_MATCH_SCORE &&
+    f.eventCount <= DRAFTER_FAST_MAX_EVENTS;
+  return safeForHaiku ? "drafter-fast" : "drafter";
+}

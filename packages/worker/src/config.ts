@@ -78,6 +78,11 @@ const envSchema = z.object({
   //   linker     → Haiku 4.5  (small JSON output, simple inference)
   //   summarizer → Haiku 4.5  (one-line commit-set summaries)
   LLM_DRAFTER_MODEL: z.string().min(1).default("claude-sonnet-4-6"),
+  // Win #16 — adaptive routing target. The drafter orchestrator routes
+  // simple proposals (small body, no macros, no breaking signals, strong
+  // match) to this model instead of LLM_DRAFTER_MODEL for ~50% latency
+  // reduction. Conservative AND-gate keeps Sonnet as the default fallback.
+  LLM_DRAFTER_FAST_MODEL: z.string().min(1).default("claude-haiku-4-5-20251001"),
   LLM_LINKER_MODEL: z.string().min(1).default("claude-haiku-4-5-20251001"),
   LLM_SUMMARIZER_MODEL: z.string().min(1).default("claude-haiku-4-5-20251001"),
 });

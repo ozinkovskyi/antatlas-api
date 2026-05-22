@@ -19,10 +19,13 @@ const CLAUDE_API_URL = "https://api.anthropic.com/v1/messages";
 //         vars, fallbacks, or model strings.
 //   • D — high-level callers depend on the `modelForRole` abstraction;
 //         low-level config can change without touching them.
-export type LlmRole = "drafter" | "linker" | "summarizer";
+export type LlmRole = "drafter" | "drafter-fast" | "linker" | "summarizer";
 
 const MODEL_RESOLVERS: Record<LlmRole, () => string> = {
   drafter: () => config.LLM_DRAFTER_MODEL,
+  // Win #16 — adaptive fast route. Intent-named (not coupled to "haiku")
+  // so the model family can swap via env without code change.
+  "drafter-fast": () => config.LLM_DRAFTER_FAST_MODEL,
   linker: () => config.LLM_LINKER_MODEL,
   summarizer: () => config.LLM_SUMMARIZER_MODEL,
 };

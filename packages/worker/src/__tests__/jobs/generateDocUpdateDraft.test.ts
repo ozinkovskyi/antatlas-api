@@ -119,7 +119,7 @@ function baseState(over: Partial<MockPrismaState> = {}): MockPrismaState {
 }
 
 function buildCtx(state: MockPrismaState, opts: {
-  callClaude?: (system: string, user: string, maxTokens?: number) => Promise<string>;
+  callClaude?: (system: string, user: string, maxTokens?: number, model?: string) => Promise<string>;
   fetchPageBody?: PageBodyFetcher["fetchPageBody"];
   now?: () => Date;
   ledger?: InMemoryTokenLedger;
@@ -906,5 +906,74 @@ describe("checkSupersedeNeeded", () => {
     } as Parameters<typeof checkSupersedeNeeded>[0]);
     expect(result).not.toBeNull();
     expect(result).toMatch(/evidence churn/);
+  });
+});
+
+// Win #16 — adaptive model routing integration. The orchestrator now passes
+// a per-proposal model to ctx.callClaude based on `chooseDrafterRole`. These
+// tests assert the model arg flows through (not the model strings themselves
+// — those are exercised in proposalDrafterUtils.test.ts).
+describe("generateDocUpdateDraft — Win #16 adaptive routing", () => {
+  it("simple proposal (small body, non-breaking signal, strong match) routes to drafter-fast model", async () => {
+    // Override the default state to make ALL safe-for-Haiku conditions hold:
+    // small body (via short fetched content), non-breaking signal, strong score.
+    const state = baseState({
+      signals: [
+        // "param_optional_added" is NOT in BREAKING_SPEC_CHANGES.
+        { id: "sig-1", changeType: "param_optional_added", pointer: "GET /widgets?foo", before: null, after: { optional: "foo" } },
+      ],
+      match: { id: "match-1", status: "auto_linked", score: 90, repoId: "repo-1", specId: null },
+    });
+    const recordedCalls: { model: string | undefined }[] = [];
+    const { ctx } = buildCtx(state, {
+      // Fetched body is a few hundred bytes — well under 10KB.
+      fetchPageBody: async () => "<p>tiny body</p>",
+      callClaude: async (_s, _u, _mt, model) => {
+        recordedCalls.push({ model });
+        return "<p>updated body</p>\n\nSources: events=[evt-1], signals=[sig-1]";
+      },
+    });
+
+    const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+
+    expect(result.outcome).toBe("drafted");
+    expect(recordedCalls).toHaveLength(1);
+    // Default config: LLM_DRAFTER_FAST_MODEL = "claude-haiku-4-5-20251001"
+    expect(recordedCalls[0]!.model).toBe("claude-haiku-4-5-20251001");
+  });
+
+  it("complex proposal (breaking signal) routes to drafter model (Sonnet)", async () => {
+    // Default state already has a breaking signal (endpoint_removed) → Sonnet route.
+    const state = baseState();
+    const recordedCalls: { model: string | undefined }[] = [];
+    const { ctx } = buildCtx(state, {
+      callClaude: async (_s, _u, _mt, model) => {
+        recordedCalls.push({ model });
+        return "<p>updated body</p>\n\nSources: events=[evt-1], signals=[sig-1]";
+      },
+    });
+
+    const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+
+    expect(result.outcome).toBe("drafted");
+    expect(recordedCalls).toHaveLength(1);
+    expect(recordedCalls[0]!.model).toBe("claude-sonnet-4-6");
+  });
+
+  it("records the actually-used model on DocUpdateProposal.draftModel (not policy default)", async () => {
+    const state = baseState({
+      signals: [
+        { id: "sig-1", changeType: "param_optional_added", pointer: "GET /widgets?foo", before: null, after: { optional: "foo" } },
+      ],
+    });
+    const { ctx, prismaMock } = buildCtx(state, {
+      fetchPageBody: async () => "<p>tiny body</p>",
+    });
+
+    await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+
+    const updateArgs = prismaMock.docUpdateProposal.update.mock.calls[0]![0];
+    // Should reflect the Haiku model (route=drafter-fast), NOT the Sonnet default.
+    expect(updateArgs.data.draftModel).toBe("claude-haiku-4-5-20251001");
   });
 });

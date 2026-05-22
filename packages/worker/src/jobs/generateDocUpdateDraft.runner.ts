@@ -83,17 +83,22 @@ export async function processProposalDraft(
 ): Promise<void> {
   const { proposalId } = job.data;
   const ledger = new RedisTokenLedger(asLedgerRedis(getLedgerRedis()));
-  // Win #15b — bind the drafter model at the runner edge. The
-  // orchestrator's CallClaudeFn signature is `(system, user, maxTokens?)`
-  // so model selection stays out of the drafter logic (D/I principles).
-  // Reads config via `modelForRole("drafter")` each call, so an env
-  // override applies without a worker restart of the orchestrator.
-  const drafterModel = modelForRole("drafter");
+  // Win #15b + #16 — bind the DEFAULT drafter model at the runner edge,
+  // but honor an optional per-call override. The orchestrator's adaptive
+  // routing (`chooseDrafterRole`) passes a Haiku 4.5 model for simple
+  // proposals; complex ones get the default Sonnet 4.6 fallback. Reads
+  // config each call so env overrides apply.
+  const drafterDefaultModel = modelForRole("drafter");
   const ctx = makeDrafterContext({
     prisma,
     fetcher: productionFetcher,
-    callClaude: (system, user, maxTokens) =>
-      callClaudeExtendedReal(system, user, maxTokens ?? 4096, drafterModel),
+    callClaude: (system, user, maxTokens, model) =>
+      callClaudeExtendedReal(
+        system,
+        user,
+        maxTokens ?? 4096,
+        model ?? drafterDefaultModel,
+      ),
     ledger,
     now: () => new Date(),
     logger,

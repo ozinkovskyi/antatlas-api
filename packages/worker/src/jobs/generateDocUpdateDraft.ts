@@ -31,6 +31,7 @@
 import type { Prisma, PrismaClient } from "@prisma/client";
 import { createHash } from "node:crypto";
 
+import { isBreakingSpecChange } from "@antatlas/shared";
 import { PROPOSAL_DRAFT_SYSTEM_PROMPT, modelForRole } from "../integrations/claude.client.js";
 import {
   DrafterAbstainReason,
@@ -49,6 +50,7 @@ import {
   reinjectMacros,
   SentinelMismatchError,
   sliceAroundError,
+  chooseDrafterRole,
   type ExtractedMacro,
 } from "./proposalDrafterUtils.js";
 
@@ -91,11 +93,17 @@ export interface PageBodyFetcher {
  *  freshnessSummary.ts so the test patterns match. `maxTokens` is optional
  *  so existing call sites that don't need it (and test mocks) can ignore
  *  it; the drafter passes a value derived from `consent.maxBodyBytes` so
- *  Claude never truncates a body that the abstain gate just admitted. */
+ *  Claude never truncates a body that the abstain gate just admitted.
+ *
+ *  Win #16 — `model` is an optional override. When provided, the runner's
+ *  lambda passes it to `callClaudeExtended` instead of the default drafter
+ *  model bound at runner construction time. Used by the adaptive routing
+ *  logic in the orchestrator to send simple proposals to Haiku. */
 export type CallClaudeFn = (
   system: string,
   user: string,
   maxTokens?: number,
+  model?: string,
 ) => Promise<string>;
 
 /** Aggregate dependencies the drafter needs. The job wrapper (B1.b)
@@ -316,6 +324,36 @@ export async function generateDocUpdateDraft(
     preserveMacroSentinels: usingL2Preservation,
   });
 
+  // Win #16 — adaptive routing. Pure-data decision: when ALL safety
+  // conditions hold (small body, no macros, no breaking signals, strong
+  // match, few events) route to Haiku 4.5 (~50% wall-time). Otherwise
+  // stay on Sonnet 4.6. The decision is logged for observability.
+  const hasBreakingSignals = evidence.signals.some((s) =>
+    isBreakingSpecChange(s.changeType),
+  );
+  const route = chooseDrafterRole({
+    bodyBytes,
+    hasMacros: currentBodyHasMacros,
+    hasBreakingSignals,
+    matchScore: loaded.matchScore,
+    eventCount: evidence.events.length,
+  });
+  const chosenModel = modelForRole(route);
+  ctx.logger.info(
+    {
+      proposalId,
+      orgId: loaded.orgId,
+      route,
+      chosenModel,
+      bodyBytes,
+      hasMacros: currentBodyHasMacros,
+      hasBreakingSignals,
+      matchScore: loaded.matchScore,
+      eventCount: evidence.events.length,
+    },
+    "drafter.run: routing decision",
+  );
+
   let llmRaw: string;
   let estimatedTokens = 0;
   try {
@@ -327,7 +365,12 @@ export async function generateDocUpdateDraft(
     // footer and small expansions. Avoids the `max_tokens=2000` cliff
     // that was producing mid-attribute XHTML truncations on long pages.
     const maxOutputTokens = computeMaxOutputTokens(consent.maxBodyBytes);
-    llmRaw = await ctx.callClaude(PROPOSAL_DRAFT_SYSTEM_PROMPT, userMessage, maxOutputTokens);
+    llmRaw = await ctx.callClaude(
+      PROPOSAL_DRAFT_SYSTEM_PROMPT,
+      userMessage,
+      maxOutputTokens,
+      chosenModel,
+    );
     // Conservative token estimate: 1 token ≈ 4 chars (English). This is the
     // upper-bound the ledger records; B3 can refine when the Claude client
     // exposes the actual `usage.input_tokens + usage.output_tokens`.
@@ -428,7 +471,10 @@ export async function generateDocUpdateDraft(
       draftedAt: ctx.now(),
       draftEventIds: evidence.events.map((e) => e.id),
       draftSignalIds: evidence.signals.map((s) => s.id),
-      draftModel: ctx.policy.draftModel,
+      // Win #16 — record the actually-used model (adaptive route), not
+      // the policy's static default. Lets observability + retroactive
+      // quality analysis see which model produced each draft.
+      draftModel: chosenModel,
       draftError: null,
       // L1 — propagate the "macros will be stripped" signal to the
       // proposal so the diff view can warn the reviewer.
@@ -441,7 +487,7 @@ export async function generateDocUpdateDraft(
     {
       proposalId,
       orgId: loaded.orgId,
-      model: ctx.policy.draftModel,
+      model: chosenModel,
       estimatedTokens,
       eventCount: evidence.events.length,
       signalCount: evidence.signals.length,
