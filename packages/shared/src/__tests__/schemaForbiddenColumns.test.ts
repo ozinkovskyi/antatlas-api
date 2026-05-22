@@ -27,6 +27,11 @@ const ALLOW_LIST: ReadonlyArray<{ model: string; column: string; reason: string 
   { model: "File", column: "contentHash", reason: "hash of file body, not the body" },
   { model: "Spec", column: "contentHash", reason: "hash of spec text, not the spec" },
   { model: "DocSource", column: "contentHash", reason: "hash mirrored from ConfluencePage" },
+  // Win #13 — sha256 of the page body at last linkDocsToCode run. Used as a
+  // cheap "skip if unchanged" gate to avoid re-running the LLM linker on pages
+  // whose content has not moved since the last link. Hash, not content.
+  { model: "ConfluencePage", column: "lastLinkedAtContentHash",
+    reason: "Win #13 — sha256(body) used as a re-link skip gate; hash, not body" },
   // Single import statement string captured by extractDependencies — narrow
   // source snippet, not body. Reviewed 2026-05-02 as part of P3.D.1.
   // If a future change widens this to include surrounding code, drop the

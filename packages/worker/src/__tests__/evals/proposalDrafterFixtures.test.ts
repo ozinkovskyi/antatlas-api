@@ -172,7 +172,8 @@ describe("Drafter eval fixtures (G1)", () => {
     expect(outcome.outcome).toBe("drafted");
     expect(state.updates[0]?.draftError).toBeNull();
     expect(state.updates[0]?.draftBody).toContain("/items");
-    expect(state.updates[0]?.draftBody).toContain("Sources:");
+    // Win #31 — audit lives in the dedicated columns, not in the body.
+    expect(state.updates[0]?.draftBody).not.toContain("Sources:");
     expect(state.updates[0]?.draftSignalIds).toEqual(["sig-rename"]);
     expect(state.updates[0]?.draftEventIds).toEqual(["evt-rename"]);
   });

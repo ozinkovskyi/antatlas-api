@@ -575,11 +575,17 @@ export async function generateDocUpdateDraft(
     });
     return await abstain(ctx, loaded, "macro-sentinel-mismatch", detail);
   }
-  const bodyHash = sha256Hex(bodyWithMacros);
+  // Win #31 — strip the audit-only Sources footer before persisting.
+  // The footer is redundant with `draftEventIds[]` / `draftSignalIds[]`
+  // columns (populated below), and the diff view + writeback both
+  // read this body — neither needs the footer. Strip here so the
+  // customer-visible body is never tainted by audit string.
+  const persistedBody = stripTrailingSourcesFooters(bodyWithMacros);
+  const bodyHash = sha256Hex(persistedBody);
   await ctx.prisma.docUpdateProposal.update({
     where: { id: proposalId },
     data: {
-      draftBody: bodyWithMacros,
+      draftBody: persistedBody,
       draftBodyHash: bodyHash,
       draftedAt: ctx.now(),
       draftEventIds: evidence.events.map((e) => e.id),
@@ -601,7 +607,7 @@ export async function generateDocUpdateDraft(
   await ctx.ledger.recordUsage(loaded.orgId, estimatedTokens, ctx.now());
   await writeRunLog(ctx, loaded, {
     route, chosenModel, runStartMs, bodyBytes,
-    outputBytes: Buffer.byteLength(bodyWithMacros, "utf8"),
+    outputBytes: Buffer.byteLength(persistedBody, "utf8"),
     outcome: "drafted",
     autoRepairs: runAutoRepairs, structuralIssues: runStructuralIssues,
   });

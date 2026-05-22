@@ -846,8 +846,15 @@ describe("generateDocUpdateDraft — idempotency", () => {
 // Sources-footer behavior
 // ────────────────────────────────────────────────────────────────────
 
-describe("generateDocUpdateDraft — Sources-footer handling", () => {
-  it("reconstructs the Sources footer from JSON sources and persists it on the body", async () => {
+describe("generateDocUpdateDraft — Win #31 sources audit handling", () => {
+  // Win #31 contract:
+  //   • The audit-only "Sources: events=[…], signals=[…]" footer is
+  //     reconstructed from the JSON sources field for validation, but
+  //     STRIPPED before persisting to draftBody — the line is redundant
+  //     with the dedicated `draftEventIds[]` / `draftSignalIds[]` columns
+  //     and was leaking into the customer-visible diff view.
+  //   • Audit storage moves to the columns; the body stays clean.
+  it("persists the patched body WITHOUT the Sources footer (audit moves to columns)", async () => {
     const state = baseState();
     const { ctx, prismaMock } = buildCtx(state, {
       callClaude: vi.fn(async () =>
@@ -861,13 +868,15 @@ describe("generateDocUpdateDraft — Sources-footer handling", () => {
     await generateDocUpdateDraft(ctx, PROPOSAL_ID);
     const updateArgs = prismaMock.docUpdateProposal.update.mock.calls[0]![0];
     const persisted = updateArgs.data.draftBody as string;
-    // Body part should include the heading.
     expect(persisted).toMatch(/<h2>Endpoints<\/h2>/);
-    // Footer reconstructed from JSON sources is always present.
-    expect(persisted).toMatch(/Sources: events=\[evt-1\], signals=\[sig-1\]/);
+    // Footer must NOT be persisted to the body.
+    expect(persisted).not.toMatch(/Sources: events=/);
+    // Audit lives in the dedicated columns instead.
+    expect(updateArgs.data.draftEventIds).toEqual(["evt-1"]);
+    expect(updateArgs.data.draftSignalIds).toEqual(["sig-1"]);
   });
 
-  it("Sources footer is ALWAYS present on a successful patch run (reconstructed from JSON sources field)", async () => {
+  it("regression guard: persisted draftBody is free of Sources footer on every successful patch run", async () => {
     const state = baseState();
     const { ctx, prismaMock } = buildCtx(state, {
       callClaude: vi.fn(async () =>
@@ -881,7 +890,7 @@ describe("generateDocUpdateDraft — Sources-footer handling", () => {
     await generateDocUpdateDraft(ctx, PROPOSAL_ID);
     const updateArgs = prismaMock.docUpdateProposal.update.mock.calls[0]![0];
     const persisted = updateArgs.data.draftBody as string;
-    expect(persisted).toMatch(/Sources: events=\[/);
+    expect(persisted).not.toMatch(/Sources: events=/);
   });
 });
 
@@ -1126,7 +1135,8 @@ describe("generateDocUpdateDraft — Win #14 patch-output integration", () => {
     expect(result.outcome).toBe("drafted");
     const updateArgs = prismaMock.docUpdateProposal.update.mock.calls[0]![0];
     expect(updateArgs.data.draftBody).toMatch(/<p>after patch<\/p>/);
-    expect(updateArgs.data.draftBody).toMatch(/Sources: events=\[evt-1\], signals=\[sig-1\]/);
+    // Win #31 — Sources footer is stripped before persist (audit in columns).
+    expect(updateArgs.data.draftBody).not.toMatch(/Sources: events=/);
   });
 
   it("abstains with `patch-malformed` when Claude returns invalid JSON", async () => {
@@ -1168,8 +1178,11 @@ describe("generateDocUpdateDraft — Win #14 patch-output integration", () => {
 
     expect(result.outcome).toBe("drafted");
     const updateArgs = prismaMock.docUpdateProposal.update.mock.calls[0]![0];
-    // Body stays as the fetched content, just with the Sources footer appended.
+    // Body stays as the fetched content; Win #31 — Sources footer stripped.
     expect(updateArgs.data.draftBody).toMatch(/<p>current body<\/p>/);
-    expect(updateArgs.data.draftBody).toMatch(/Sources: events=\[evt-1\]/);
+    expect(updateArgs.data.draftBody).not.toMatch(/Sources: events=/);
+    // Audit lives in the columns.
+    expect(updateArgs.data.draftEventIds).toEqual(["evt-1"]);
   });
 });
+

@@ -9,6 +9,7 @@ import {
   withEphemeralFetch,
   isFreshnessEligible,
   JOBS,
+  stripTrailingSourcesFooters,
   type WriteProposalDraftToConfluencePayload,
 } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
@@ -222,10 +223,21 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
           }
         }
 
+        // Win #31 — defense-in-depth: legacy rows persisted BEFORE the
+        // orchestrator started stripping the Sources footer still have
+        // the line baked into draftBody. Strip on the way out so the
+        // diff view never renders it, even for those rows. New rows
+        // are already clean at persist time.
+        const sanitizedDraftBody = proposal.draftBody
+          ? stripTrailingSourcesFooters(proposal.draftBody)
+          : proposal.draftBody;
+        const sanitizedCurrentBody = currentBody
+          ? stripTrailingSourcesFooters(currentBody)
+          : currentBody;
         return reply.send({
-          proposal,
-          draftBody: proposal.draftBody,
-          currentBody,
+          proposal: { ...proposal, draftBody: sanitizedDraftBody },
+          draftBody: sanitizedDraftBody,
+          currentBody: sanitizedCurrentBody,
           currentBodyError,
           targetMeta,
           targetMetaError,

@@ -14,6 +14,7 @@ export * from "./utils/commitKind.js";
 export * from "./utils/stripCodeFences.js";
 export * from "./utils/processInfo.js";
 export * from "./utils/codeowners.js";
+export * from "./utils/sourcesFooter.js";
 
 // Matching
 export * from "./matching/match_decision_engine.js";

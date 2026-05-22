@@ -126,40 +126,15 @@ export function appendSourcesFooter(body: string, input: SummaryInput): string {
   const eventIds = input.events.slice(0, MAX_EVENT_HEADLINES).map((e) => e.id);
   const signalIds = input.signals.slice(0, MAX_SIGNAL_ROWS).map((s) => s.id);
   const footer = `Sources: events=[${eventIds.join(",")}], signals=[${signalIds.join(",")}]`;
-  const trimmed = stripTrailingSourcesFooters(body);
+  const trimmed = _stripTrailingSourcesFooters(body);
   return `${trimmed}\n\n${footer}`;
 }
 
-/** Win #28 — strip ANY number of trailing `Sources: events=[…], signals=[…]`
- *  blocks from a body. Used in two places:
- *    1. Drafter: clean the fetched Confluence currentBody BEFORE sending
- *       to Claude, so old footers don't leak into patches.
- *    2. Writeback: strip BEFORE writing to Confluence so the published
- *       page never accumulates internal-only audit footers.
- *
- *  Win #30 — Confluence wraps the Sources line in `<p>...</p>` (sometimes
- *  with attributes like `<p local-id="...">`) when it renders our publish
- *  output and stores it back as XHTML. The previous regex only matched
- *  PLAIN-TEXT trailing footers and missed the wrapped variant — Sources
- *  lines kept leaking into the published page. The pattern now tolerates:
- *    • plain text:                 \nSources: events=[…], signals=[…]
- *    • Confluence-wrapped:         <p>Sources: events=[…], signals=[…]</p>
- *    • Wrapped with attributes:    <p local-id="abc">Sources: …</p>
- *    • Mixed accumulation across publishes
- *
- *  Loops until idempotent to handle legacy bodies with N stacked footers.
- */
-const TRAILING_SOURCES_PATTERN =
-  /\s*(?:<p\b[^>]*>\s*)?Sources:\s*events=\[[^\]]*\],\s*signals=\[[^\]]*\]\s*(?:<\/p>)?\s*$/i;
-
-export function stripTrailingSourcesFooters(body: string): string {
-  let prev = body;
-  while (true) {
-    const next = prev.replace(TRAILING_SOURCES_PATTERN, "").trimEnd();
-    if (next === prev) return prev;
-    prev = next;
-  }
-}
+// Win #31 — `stripTrailingSourcesFooters` moved to `@antatlas/shared`
+// so both worker AND api can use the same definition. Re-exported
+// below for back-compat with existing worker callers.
+export { stripTrailingSourcesFooters } from "@antatlas/shared";
+import { stripTrailingSourcesFooters as _stripTrailingSourcesFooters } from "@antatlas/shared";
 
 /**
  * Traceability check: scan the LLM output's "Sources" line for IDs and assert
