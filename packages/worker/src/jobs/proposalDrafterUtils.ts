@@ -523,7 +523,8 @@ export type DrafterAbstainReason =
   | "missing-target"      // proposal's match has no target repo/spec
   | "fetch-failed"        // Confluence read failed (network, 4xx, 5xx)
   | "patch-malformed"     // Win #14: drafter JSON output failed parse / schema
-  | "patch-not-applied";  // Win #14: at least one find had 0 or >1 matches
+  | "patch-not-applied"   // Win #14: at least one find had 0 or >1 matches
+  | "structural-invalid"; // Win #14d: AST child-relationship constraint violated
 
 /** Map the validator's failure reason to the drafter's abstain reason
  *  vocabulary. Keeps the two layers' types coupled in one place. */
@@ -758,4 +759,231 @@ export function applyPatches(body: string, patches: readonly Patch[]): ApplyPatc
     current = current.slice(0, idx) + replacement + current.slice(idx + find.length);
   }
   return { ok: true, body: current };
+}
+
+// ────────────────────────────────────────────────────────────────────
+// Win #14c — Auto-repair common HTML5 regressions in Claude output
+// ────────────────────────────────────────────────────────────────────
+//
+// Live e2e exposed that Claude regresses to HTML5 conventions inside
+// patch `with` strings — emitting `<td>cell A<td>cell B` (no closing
+// `</td>`) where XHTML requires explicit closure. Existing
+// `validateDraftBody` correctly rejected this. Win #14c repairs the 2
+// patterns we've actually observed BEFORE validation, so the drafter
+// can ship a clean body instead of abstaining on a known fixable issue.
+//
+// Scope discipline: only repairs the 2 named patterns. Unknown
+// malformedness propagates to `validateDraftBody` as `invalid-output`
+// abstain — we add new repair patterns only when we see them.
+//
+// Observability: every repair is logged AND surfaces on
+// `DocUpdateProposal.draftAutoRepairs` so reviewers see what was
+// mutated post-Claude. No silent mutation.
+
+export type AutoRepairPattern = "td-unclosed" | "li-unclosed";
+
+export interface AutoRepair {
+  pattern: AutoRepairPattern;
+  count: number;
+  /** First ~60 chars of context for ONE example occurrence — surfaced
+   *  to the reviewer so they can see what was mutated. */
+  example: string;
+}
+
+export interface AutoRepairResult {
+  repaired: string;
+  repairs: readonly AutoRepair[];
+}
+
+/** Max repair iterations before bailing. Safety cap against infinite
+ *  loops on weird inputs where each insertion creates a new error. */
+const MAX_REPAIR_ITERATIONS = 20;
+
+const REPAIR_WRAPPER_OPEN = "<antatlas-root>";
+const REPAIR_WRAPPER_CLOSE = "</antatlas-root>";
+
+/** Parse the error message from `checkXhtmlWellFormed`. Format from
+ *  fast-xml-parser:
+ *    "Expected closing tag 'td' (opened in line N, col M) instead of
+ *     closing tag 'tr'.:LINE:COL" */
+interface ParserExpectError {
+  expectedTag: string;
+  foundTag: string;
+  openingLine: number;
+  openingCol: number;
+  errorLine: number;
+  errorCol: number;
+}
+
+export function parseExpectClosingTagError(detail: string): ParserExpectError | null {
+  const m = detail.match(
+    /Expected closing tag '([\w:-]+)' \(opened in line (\d+), col (\d+)\) instead of closing tag '([\w:-]+)'\.\s*:(\d+):(\d+)/,
+  );
+  if (m === null) return null;
+  return {
+    expectedTag: m[1]!,
+    openingLine: parseInt(m[2]!, 10),
+    openingCol: parseInt(m[3]!, 10),
+    foundTag: m[4]!,
+    errorLine: parseInt(m[5]!, 10),
+    errorCol: parseInt(m[6]!, 10),
+  };
+}
+
+/** Convert 1-indexed (line, col) to a 0-indexed character offset in `s`.
+ *  Returns a clamped offset on out-of-range inputs (never throws). */
+export function offsetFromLineCol(s: string, line: number, col: number): number {
+  let offset = 0;
+  let currentLine = 1;
+  while (currentLine < line && offset < s.length) {
+    const nl = s.indexOf("\n", offset);
+    if (nl === -1) return s.length;
+    offset = nl + 1;
+    currentLine++;
+  }
+  return Math.min(s.length, offset + Math.max(0, col - 1));
+}
+
+/** Win #14c — auto-repair unclosed `<td>` and `<li>` tags. AST-aware
+ *  via `fast-xml-parser` (the validator), NOT regex on the raw input —
+ *  avoids false positives inside `<code>` / `<pre>` blocks. The repair
+ *  position is computed from the parser's reported "opened at" offset
+ *  and walks forward to find the next same-tag opening. Idempotent. */
+export function autoRepairXhtml(body: string): AutoRepairResult {
+  let wrapped = `${REPAIR_WRAPPER_OPEN}${body}${REPAIR_WRAPPER_CLOSE}`;
+  const repairs: AutoRepair[] = [];
+  for (let i = 0; i < MAX_REPAIR_ITERATIONS; i++) {
+    const validation = tryParseWrapped(wrapped);
+    if (validation.ok) break;
+    const attempt = parseExpectClosingTagError(validation.detail);
+    if (attempt === null) break;
+    const pattern: AutoRepairPattern | null =
+      attempt.expectedTag === "td"
+        ? "td-unclosed"
+        : attempt.expectedTag === "li"
+        ? "li-unclosed"
+        : null;
+    if (pattern === null) break;
+
+    // Find where the OPENING <td> / <li> was reported. Walk forward
+    // looking for the NEXT same-tag opening; that's where the unclosed
+    // tag should have ended semantically. If no next opening exists,
+    // insert just before the error position (where </tr> or </ul> sits).
+    const openingOffset = offsetFromLineCol(wrapped, attempt.openingLine, attempt.openingCol);
+    const errorOffset = offsetFromLineCol(wrapped, attempt.errorLine, attempt.errorCol);
+    const openTagPattern = `<${attempt.expectedTag}`;
+    // Search starts AFTER the first character of the opening tag (so we
+    // don't re-match the same opening).
+    const nextOpenIdx = wrapped.indexOf(openTagPattern, openingOffset + 1);
+    const insertionOffset =
+      nextOpenIdx !== -1 && nextOpenIdx < errorOffset ? nextOpenIdx : errorOffset;
+    const closingTag = `</${attempt.expectedTag}>`;
+    const exampleStart = Math.max(0, insertionOffset - 30);
+    const example = wrapped.slice(exampleStart, insertionOffset + 30);
+    wrapped =
+      wrapped.slice(0, insertionOffset) + closingTag + wrapped.slice(insertionOffset);
+
+    const existing = repairs.find((r) => r.pattern === pattern);
+    if (existing !== undefined) {
+      existing.count += 1;
+    } else {
+      repairs.push({ pattern, count: 1, example: example.slice(0, 60) });
+    }
+  }
+  const unwrapped = wrapped.slice(
+    REPAIR_WRAPPER_OPEN.length,
+    wrapped.length - REPAIR_WRAPPER_CLOSE.length,
+  );
+  return { repaired: unwrapped, repairs };
+}
+
+/** Internal — wraps + parses without leaking the parser construction. */
+function tryParseWrapped(wrapped: string): { ok: true } | { ok: false; detail: string } {
+  try {
+    const parser = new XMLParser({ ignoreAttributes: false, allowBooleanAttributes: true });
+    parser.parse(wrapped, true);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, detail: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+// ────────────────────────────────────────────────────────────────────
+// Win #14d — Structural-validity check (parent-child constraints)
+// ────────────────────────────────────────────────────────────────────
+//
+// `validateDraftBody` checks well-formedness (every open tag has a
+// matching close). It does NOT check structural validity: `<td>` could
+// be well-formed as a child of `<div>` instead of `<tr>`. Win #14d
+// adds that orthogonal check via an AST walker with a small set of
+// principled rules.
+//
+// New abstain reason `structural-invalid` covers this.
+
+export interface StructuralViolation {
+  tag: string;
+  /** Tags that would be valid direct parents. */
+  expectedParents: readonly string[];
+  /** Actual direct parent tag, or null if `tag` is top-level. */
+  actualParent: string | null;
+}
+
+/** Constraint table: tag → list of valid direct parents. Only includes
+ *  tags from the ALLOWED TAGS set in the system prompt (so we never
+ *  fight Confluence-specific tags). */
+const STRUCTURAL_RULES: Record<string, readonly string[]> = {
+  td: ["tr"],
+  th: ["tr"],
+  tr: ["table"],
+  li: ["ul", "ol"],
+};
+
+/** Win #14d — return any direct-parent violations. Empty array = body
+ *  passes structural validity. Caller (`generateDocUpdateDraft`) abstains
+ *  with `structural-invalid` on a non-empty return. */
+export function assertStructuralConstraints(body: string): readonly StructuralViolation[] {
+  const wrapped = `<antatlas-root>${body}</antatlas-root>`;
+  let parsed: unknown;
+  try {
+    const parser = new XMLParser({
+      ignoreAttributes: true,
+      preserveOrder: true,
+      parseTagValue: false,
+    });
+    parsed = parser.parse(wrapped);
+  } catch {
+    // checkXhtmlWellFormed runs before us in the orchestrator; if a
+    // caller hits this directly on malformed input, return no
+    // violations — well-formedness is the right gate to surface first.
+    return [];
+  }
+  const violations: StructuralViolation[] = [];
+  walkForStructuralViolations(parsed, null, violations);
+  return violations;
+}
+
+function walkForStructuralViolations(
+  node: unknown,
+  parentTag: string | null,
+  out: StructuralViolation[],
+): void {
+  if (node === null || node === undefined) return;
+  if (typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const child of node) walkForStructuralViolations(child, parentTag, out);
+    return;
+  }
+  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+    if (key.startsWith("#") || key.startsWith(":")) continue;
+    const normalised = key.toLowerCase();
+    const rule = STRUCTURAL_RULES[normalised];
+    if (rule !== undefined && (parentTag === null || !rule.includes(parentTag))) {
+      out.push({
+        tag: normalised,
+        expectedParents: rule,
+        actualParent: parentTag,
+      });
+    }
+    walkForStructuralViolations(value, normalised, out);
+  }
 }

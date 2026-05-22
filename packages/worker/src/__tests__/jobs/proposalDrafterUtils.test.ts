@@ -25,6 +25,10 @@ import {
   parsePatchOutput,
   applyPatches,
   stripMarkdownFences,
+  autoRepairXhtml,
+  assertStructuralConstraints,
+  offsetFromLineCol,
+  parseExpectClosingTagError,
 } from "../../jobs/proposalDrafterUtils.js";
 import { PROPOSAL_DRAFT_SYSTEM_PROMPT } from "../../integrations/claude.client.js";
 
@@ -891,5 +895,116 @@ describe("applyPatches — Win #14 sequential find/replace", () => {
       expect(result.patchIndex).toBe(1);
       expect(result.reason).toBe("find-not-found");
     }
+  });
+});
+
+// Win #14c — AST-based auto-repair of HTML5 regressions in Claude output.
+describe("autoRepairXhtml — Win #14c bounded auto-repair", () => {
+  it("returns clean body unchanged with empty repairs[]", () => {
+    const clean = "<table><tr><td>x</td></tr></table>";
+    const result = autoRepairXhtml(clean);
+    expect(result.repaired).toBe(clean);
+    expect(result.repairs).toEqual([]);
+  });
+
+  it("repairs `<td>cell A<td>cell B</tr>` → inserts the missing </td>s", () => {
+    const broken = "<table><tr><td>cell A<td>cell B</tr></table>";
+    const result = autoRepairXhtml(broken);
+    expect(result.repaired).toContain("<td>cell A</td>");
+    expect(result.repaired).toContain("<td>cell B</td>");
+    const tdRepair = result.repairs.find((r) => r.pattern === "td-unclosed");
+    expect(tdRepair).toBeDefined();
+    expect(tdRepair!.count).toBeGreaterThanOrEqual(1);
+  });
+
+  it("repairs `<ul><li>one<li>two</ul>` → inserts the missing </li>s", () => {
+    const broken = "<ul><li>one<li>two</ul>";
+    const result = autoRepairXhtml(broken);
+    expect(result.repaired).toContain("<li>one</li>");
+    expect(result.repaired).toContain("<li>two</li>");
+    const liRepair = result.repairs.find((r) => r.pattern === "li-unclosed");
+    expect(liRepair).toBeDefined();
+  });
+
+  it("is idempotent (running twice on repaired body yields no additional repairs)", () => {
+    const broken = "<ul><li>a<li>b</ul>";
+    const first = autoRepairXhtml(broken);
+    const second = autoRepairXhtml(first.repaired);
+    expect(second.repairs).toEqual([]);
+    expect(second.repaired).toBe(first.repaired);
+  });
+
+  it("bails out (no repair) on patterns NOT in the bounded set", () => {
+    // `<p>` not closed before `<h2>` — not a known repair pattern.
+    const broken = "<p>unfinished<h2>heading</h2>";
+    const result = autoRepairXhtml(broken);
+    // No repair attempted; body returned as-is.
+    expect(result.repairs).toEqual([]);
+    expect(result.repaired).toBe(broken);
+  });
+});
+
+// Win #14d — child-relationship structural validity check.
+describe("assertStructuralConstraints — Win #14d structural validity", () => {
+  it("returns no violations for `<table><tr><td>x</td></tr></table>`", () => {
+    expect(assertStructuralConstraints("<table><tr><td>x</td></tr></table>")).toEqual([]);
+  });
+
+  it("flags `<table><td>x</td></table>` — td not inside tr", () => {
+    const violations = assertStructuralConstraints("<table><td>x</td></table>");
+    expect(violations).toHaveLength(1);
+    expect(violations[0]!.tag).toBe("td");
+    expect(violations[0]!.actualParent).toBe("table");
+    expect(violations[0]!.expectedParents).toContain("tr");
+  });
+
+  it("returns no violations for `<ul><li>x</li></ul>`", () => {
+    expect(assertStructuralConstraints("<ul><li>x</li></ul>")).toEqual([]);
+  });
+
+  it("flags `<p><li>x</li></p>` — li outside ul/ol", () => {
+    const violations = assertStructuralConstraints("<p><li>x</li></p>");
+    expect(violations).toHaveLength(1);
+    expect(violations[0]!.tag).toBe("li");
+    expect(violations[0]!.actualParent).toBe("p");
+  });
+
+  it("flags <td> at the document root (no <tr> ancestor) — caught even on partially-parseable input", () => {
+    // fast-xml-parser is lenient enough to parse "<td>x</td>" at root;
+    // structural check correctly catches that it's not inside <tr>.
+    const violations = assertStructuralConstraints("<td>x</td>");
+    expect(violations.length).toBeGreaterThanOrEqual(1);
+    expect(violations[0]!.tag).toBe("td");
+  });
+});
+
+// Internal helpers used by autoRepairXhtml — exposed for direct unit coverage.
+describe("offsetFromLineCol", () => {
+  it("returns 0 for line=1, col=1", () => {
+    expect(offsetFromLineCol("abc\ndef", 1, 1)).toBe(0);
+  });
+  it("maps line=2, col=1 to first char of second line", () => {
+    expect(offsetFromLineCol("abc\ndef", 2, 1)).toBe(4);
+  });
+  it("clamps overshoot to string length", () => {
+    expect(offsetFromLineCol("abc", 5, 5)).toBe(3);
+  });
+});
+
+describe("parseExpectClosingTagError", () => {
+  it("parses the real fast-xml-parser error format with both opening and error positions", () => {
+    const msg = "Expected closing tag 'td' (opened in line 4, col 14668) instead of closing tag 'tr'.:4:14902";
+    const parsed = parseExpectClosingTagError(msg);
+    expect(parsed).toEqual({
+      expectedTag: "td",
+      foundTag: "tr",
+      openingLine: 4,
+      openingCol: 14668,
+      errorLine: 4,
+      errorCol: 14902,
+    });
+  });
+  it("returns null on unrelated errors", () => {
+    expect(parseExpectClosingTagError("unexpected EOF at line 7")).toBeNull();
   });
 });

@@ -354,5 +354,73 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
         return reply.send(updated);
       },
     );
+
+    // Win #14e — GET /api/v1/diagnostics/drafter-outcomes?since=7d
+    //
+    // Returns the abstain-rate distribution over the last `since` window
+    // (default 7d, max 30d). Groups DrafterRunLog rows by outcome +
+    // abstainReason, surfacing the rate per category. Used by operators
+    // and the eval pipeline to decide whether to add more auto-repair
+    // patterns or whether the current pipeline is stable enough.
+    const SINCE_PATTERN = /^(\d+)([hd])$/;
+    app.get<{ Querystring: { since?: string } }>(
+      "/api/v1/diagnostics/drafter-outcomes",
+      async (request, reply) => {
+        const sinceRaw = request.query.since ?? "7d";
+        const m = SINCE_PATTERN.exec(sinceRaw);
+        if (m === null) {
+          return reply.code(400).send({ error: "since must match /^\\d+[hd]$/ (e.g. '7d', '24h')" });
+        }
+        const n = parseInt(m[1]!, 10);
+        const unit = m[2]!;
+        const hours = unit === "h" ? n : n * 24;
+        if (!Number.isFinite(hours) || hours <= 0 || hours > 24 * 30) {
+          return reply.code(400).send({ error: "since must be in (0, 30d]" });
+        }
+        const cutoff = new Date(Date.now() - hours * 3600_000);
+        const rows = await prisma.drafterRunLog.findMany({
+          where: { orgId: request.org.id, createdAt: { gte: cutoff } },
+          select: {
+            outcome: true,
+            abstainReason: true,
+            route: true,
+            model: true,
+            elapsedMs: true,
+            inputBytes: true,
+            outputBytes: true,
+          },
+        });
+        const total = rows.length;
+        const drafted = rows.filter((r) => r.outcome === "drafted").length;
+        const abstained = total - drafted;
+        const abstainByReason: Record<string, number> = {};
+        for (const r of rows) {
+          if (r.outcome === "abstained" && r.abstainReason !== null) {
+            abstainByReason[r.abstainReason] = (abstainByReason[r.abstainReason] ?? 0) + 1;
+          }
+        }
+        const byRoute: Record<string, { drafted: number; abstained: number }> = {};
+        for (const r of rows) {
+          const bucket = byRoute[r.route] ?? { drafted: 0, abstained: 0 };
+          if (r.outcome === "drafted") bucket.drafted += 1;
+          else bucket.abstained += 1;
+          byRoute[r.route] = bucket;
+        }
+        const elapsedSorted = rows.map((r) => r.elapsedMs).sort((a, b) => a - b);
+        const p50 = elapsedSorted[Math.floor(elapsedSorted.length / 2)] ?? null;
+        const p95 = elapsedSorted[Math.floor(elapsedSorted.length * 0.95)] ?? null;
+        return reply.send({
+          since: sinceRaw,
+          windowHours: hours,
+          total,
+          drafted,
+          abstained,
+          abstainRate: total === 0 ? null : abstained / total,
+          abstainByReason,
+          byRoute,
+          elapsedMs: { p50, p95 },
+        });
+      },
+    );
   });
 }

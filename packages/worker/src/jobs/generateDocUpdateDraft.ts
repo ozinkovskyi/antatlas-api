@@ -53,8 +53,12 @@ import {
   chooseDrafterRole,
   parsePatchOutput,
   applyPatches,
+  autoRepairXhtml,
+  assertStructuralConstraints,
   type ExtractedMacro,
   type PatchDocument,
+  type AutoRepair,
+  type StructuralViolation,
 } from "./proposalDrafterUtils.js";
 
 // ────────────────────────────────────────────────────────────────────
@@ -357,6 +361,15 @@ export async function generateDocUpdateDraft(
     "drafter.run: routing decision",
   );
 
+  // Win #14e — track per-run telemetry that lands on DrafterRunLog.
+  // Filled progressively as we move through the pipeline; written
+  // exactly once at the SUCCESS or POST-LLM ABSTAIN exit. Pre-LLM
+  // abstains (consent, low-confidence, evergreen, etc.) are tracked
+  // via the existing draftError column on the proposal.
+  const runStartMs = ctx.now().getTime();
+  let runAutoRepairs: readonly AutoRepair[] = [];
+  let runStructuralIssues: readonly StructuralViolation[] = [];
+
   let llmRawJson: string;
   let estimatedTokens = 0;
   try {
@@ -387,6 +400,12 @@ export async function generateDocUpdateDraft(
     patchDoc = parsePatchOutput(llmRawJson);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
+    await writeRunLog(ctx, loaded, {
+      route, chosenModel, runStartMs, bodyBytes,
+      outputBytes: llmRawJson.length, outcome: "abstained",
+      abstainReason: "patch-malformed",
+      autoRepairs: [], structuralIssues: [],
+    });
     return await abstain(ctx, loaded, "patch-malformed", detail);
   }
 
@@ -395,11 +414,30 @@ export async function generateDocUpdateDraft(
   // failure → abstain without modifying the original body.
   const applied = applyPatches(bodyForLLM, patchDoc.patches);
   if (!applied.ok) {
+    await writeRunLog(ctx, loaded, {
+      route, chosenModel, runStartMs, bodyBytes,
+      outputBytes: llmRawJson.length, outcome: "abstained",
+      abstainReason: "patch-not-applied",
+      autoRepairs: [], structuralIssues: [],
+    });
     return await abstain(
       ctx,
       loaded,
       "patch-not-applied",
       `${applied.reason} on patches[${applied.patchIndex}]: ${applied.find.slice(0, 120)}`,
+    );
+  }
+
+  // Win #14c — Auto-repair common HTML5 regressions (unclosed <td>/<li>)
+  // BEFORE constructing the validation-bound llmRaw. Observable: every
+  // repair lands on DocUpdateProposal.draftAutoRepairs + the DrafterRunLog
+  // row. No silent mutation.
+  const repaired = autoRepairXhtml(applied.body);
+  runAutoRepairs = repaired.repairs;
+  if (repaired.repairs.length > 0) {
+    ctx.logger.info(
+      { proposalId, orgId: loaded.orgId, repairs: repaired.repairs },
+      "drafter.run: auto-repaired XHTML regressions",
     );
   }
 
@@ -410,7 +448,7 @@ export async function generateDocUpdateDraft(
   const sourcesFooter =
     `Sources: events=[${patchDoc.sources.events.join(",")}], ` +
     `signals=[${patchDoc.sources.signals.join(",")}]`;
-  const llmRaw = `${applied.body}\n\n${sourcesFooter}`;
+  const llmRaw = `${repaired.repaired}\n\n${sourcesFooter}`;
 
   // 10. Validate Sources footer + body
   try {
@@ -426,6 +464,12 @@ export async function generateDocUpdateDraft(
     const detail = err instanceof UnknownSourceIdError
       ? `model invented source ids: ${err.unknownIds.join(", ")}`
       : err instanceof Error ? err.message : String(err);
+    await writeRunLog(ctx, loaded, {
+      route, chosenModel, runStartMs, bodyBytes,
+      outputBytes: llmRaw.length, outcome: "abstained",
+      abstainReason: "invalid-output",
+      autoRepairs: runAutoRepairs, structuralIssues: [],
+    });
     return await abstain(ctx, loaded, "invalid-output", detail);
   }
 
@@ -454,12 +498,36 @@ export async function generateDocUpdateDraft(
         "drafter.run: raw Claude response (validator failed)",
       );
     }
+    await writeRunLog(ctx, loaded, {
+      route, chosenModel, runStartMs, bodyBytes,
+      outputBytes: llmRaw.length, outcome: "abstained",
+      abstainReason: abstainReasonForValidation(bodyValidation.reason),
+      autoRepairs: runAutoRepairs, structuralIssues: [],
+    });
     return await abstain(
       ctx,
       loaded,
       abstainReasonForValidation(bodyValidation.reason),
       bodyValidation.detail,
     );
+  }
+
+  // Win #14d — Structural validity check: AST child-relationship
+  // constraints (e.g., <td> must be inside <tr>). Catches a class of
+  // bugs that pass well-formedness but break Confluence rendering.
+  runStructuralIssues = assertStructuralConstraints(bodyOnly);
+  if (runStructuralIssues.length > 0) {
+    const detail = runStructuralIssues
+      .slice(0, 3)
+      .map((v) => `<${v.tag}> must be inside <${v.expectedParents.join("|")}>, found inside ${v.actualParent ?? "<root>"}`)
+      .join("; ");
+    await writeRunLog(ctx, loaded, {
+      route, chosenModel, runStartMs, bodyBytes,
+      outputBytes: llmRaw.length, outcome: "abstained",
+      abstainReason: "structural-invalid",
+      autoRepairs: runAutoRepairs, structuralIssues: runStructuralIssues,
+    });
+    return await abstain(ctx, loaded, "structural-invalid", detail);
   }
 
   // 11. Persist + record token usage.
@@ -492,6 +560,12 @@ export async function generateDocUpdateDraft(
     const detail = err instanceof SentinelMismatchError
       ? err.message
       : err instanceof Error ? err.message : String(err);
+    await writeRunLog(ctx, loaded, {
+      route, chosenModel, runStartMs, bodyBytes,
+      outputBytes: llmRaw.length, outcome: "abstained",
+      abstainReason: "macro-sentinel-mismatch",
+      autoRepairs: runAutoRepairs, structuralIssues: runStructuralIssues,
+    });
     return await abstain(ctx, loaded, "macro-sentinel-mismatch", detail);
   }
   const bodyHash = sha256Hex(bodyWithMacros);
@@ -508,12 +582,22 @@ export async function generateDocUpdateDraft(
       // quality analysis see which model produced each draft.
       draftModel: chosenModel,
       draftError: null,
+      // Win #14c — surface auto-repair operations to reviewers via the
+      // proposal row. Empty array = clean run; non-null = drafter exists
+      // for this proposal; populated = repairs were applied.
+      draftAutoRepairs: runAutoRepairs as unknown as Prisma.InputJsonValue,
       // L1 — propagate the "macros will be stripped" signal to the
       // proposal so the diff view can warn the reviewer.
       draftStrippedMacros: currentBodyHasMacros && loaded.allowMacroStrip,
     },
   });
   await ctx.ledger.recordUsage(loaded.orgId, estimatedTokens, ctx.now());
+  await writeRunLog(ctx, loaded, {
+    route, chosenModel, runStartMs, bodyBytes,
+    outputBytes: Buffer.byteLength(bodyWithMacros, "utf8"),
+    outcome: "drafted",
+    autoRepairs: runAutoRepairs, structuralIssues: runStructuralIssues,
+  });
 
   ctx.logger.info(
     {
@@ -761,6 +845,57 @@ async function abstain(
     "drafter.run: abstained",
   );
   return { outcome: "abstained", proposalId: loaded.proposalId, reason, detail };
+}
+
+/**
+ * Win #14e — persist a structured row per drafter run, drafted OR
+ * abstained. Called exclusively from POST-LLM exit points (i.e., after
+ * `chosenModel` is bound). Pre-LLM abstains (consent, low-confidence,
+ * evergreen, oversized) are tracked via the existing `draftError`
+ * column on the proposal — they don't go through the LLM, so the
+ * route/model fields would be meaningless.
+ *
+ * Failures here are swallowed — telemetry must NEVER fail the drafter.
+ */
+interface RunLogInput {
+  route: string;
+  chosenModel: string;
+  runStartMs: number;
+  bodyBytes: number;
+  outputBytes: number | null;
+  outcome: "drafted" | "abstained";
+  abstainReason?: DrafterAbstainReason;
+  autoRepairs: readonly { pattern: string; count: number; example: string }[];
+  structuralIssues: readonly { tag: string; expectedParents: readonly string[]; actualParent: string | null }[];
+}
+
+async function writeRunLog(
+  ctx: DrafterContext,
+  loaded: LoadedProposal,
+  input: RunLogInput,
+): Promise<void> {
+  try {
+    await (ctx.prisma as PrismaClient).drafterRunLog.create({
+      data: {
+        orgId: loaded.orgId,
+        proposalId: loaded.proposalId,
+        route: input.route,
+        model: input.chosenModel,
+        outcome: input.outcome,
+        abstainReason: input.abstainReason ?? null,
+        inputBytes: input.bodyBytes,
+        outputBytes: input.outputBytes,
+        elapsedMs: ctx.now().getTime() - input.runStartMs,
+        autoRepairs: input.autoRepairs as unknown as Prisma.InputJsonValue,
+        structuralIssues: input.structuralIssues as unknown as Prisma.InputJsonValue,
+      },
+    });
+  } catch (err) {
+    ctx.logger.warn(
+      { err, proposalId: loaded.proposalId },
+      "drafter.run: failed to persist DrafterRunLog (non-fatal)",
+    );
+  }
 }
 
 // ────────────────────────────────────────────────────────────────────

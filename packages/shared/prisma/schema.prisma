@@ -39,6 +39,7 @@ model Organization {
   docFreshnessStates           DocFreshnessState[]
   docFreshnessStateTransitions DocFreshnessStateTransition[]
   docUpdateProposals           DocUpdateProposal[]
+  drafterRunLogs               DrafterRunLog[]
   specs                        Spec[]
   sourceFetchAudits            SourceFetchAudit[]
   repoChangeEvents             RepoChangeEvent[]
@@ -901,6 +902,12 @@ model DocUpdateProposal {
   // draft will be missing N Confluence macros.
   draftStrippedMacros Boolean @default(false)
 
+  // Win #14c — auto-repair surfaces here so reviewers can see what was
+  // mutated post-Claude. JSON array of `{pattern, count, example}` items.
+  // Null = drafter hasn't run yet OR no repairs were needed. Empty array
+  // = drafter produced clean XHTML. Non-empty = repairs were applied.
+  draftAutoRepairs Json?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -908,10 +915,54 @@ model DocUpdateProposal {
   match     DocCodeMatch @relation(fields: [matchId], references: [id], onDelete: Cascade)
   docSource DocSource    @relation(fields: [docSourceId], references: [id], onDelete: Cascade)
 
+  drafterRunLogs DrafterRunLog[]
+
   @@index([orgId, status])
   @@index([matchId, status])
   @@index([docSourceId])
   @@map("doc_update_proposals")
+}
+
+// ============================================================
+// DRAFTER TELEMETRY (Win #14e) — one row per drafter run
+// ============================================================
+// Persisted to give the diagnostics endpoint a real distribution of
+// drafter outcomes (drafted vs abstained, by reason). Separate model
+// from DocUpdateProposal so retries / re-runs land as distinct rows
+// and proposal schema stays narrow.
+model DrafterRunLog {
+  id           String   @id @default(uuid())
+  orgId        String
+  proposalId   String
+  createdAt    DateTime @default(now())
+
+  // Win #16 routing decision recorded for cohort analysis.
+  route        String   // "drafter" | "drafter-fast"
+  model        String   // resolved Anthropic model id at run time
+
+  // Outcome: "drafted" or "abstained". abstainReason is non-null when
+  // outcome="abstained"; matches DrafterAbstainReason union string.
+  outcome        String
+  abstainReason  String?
+
+  // Sizes + wall-time for the cohort breakdown.
+  inputBytes   Int
+  outputBytes  Int?
+  elapsedMs    Int
+
+  // Win #14c — patterns auto-repaired during this run (see
+  // proposal_drafter_utils.autoRepairXhtml). Empty array = no repairs.
+  autoRepairs        Json?
+  // Win #14d — child-relationship violations detected (after repair).
+  // Empty array = no violations.
+  structuralIssues   Json?
+
+  org      Organization      @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  proposal DocUpdateProposal @relation(fields: [proposalId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, createdAt])
+  @@index([proposalId])
+  @@map("drafter_run_logs")
 }
 
 // ============================================================

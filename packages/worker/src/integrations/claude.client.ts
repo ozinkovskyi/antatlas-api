@@ -202,6 +202,15 @@ PATCH RULES — read carefully, mistakes here cause ABSTAIN
        - Attribute names are lowercase.
        - Inside \`<code>\`/\`<pre>\`, escape \`<\` \`>\` \`&\` as \`&lt;\` \`&gt;\` \`&amp;\`.
 
+  COMMON PITFALLS — observed failures, do not repeat:
+    • \`<td>\` MUST close before the next \`<td>\` OR before \`</tr>\`. HTML5
+      auto-closes for you; XHTML does not.
+        BAD:  <tr><td>cell A<td>cell B</tr>
+        GOOD: <tr><td>cell A</td><td>cell B</td></tr>
+    • \`<li>\` MUST close before the next \`<li>\` OR before \`</ul>\`/\`</ol>\`.
+        BAD:  <ul><li>one<li>two</ul>
+        GOOD: <ul><li>one</li><li>two</li></ul>
+
   5. ALLOWED TAGS in \`with\` strings: \`<p>\`, \`<h2>\`, \`<h3>\`, \`<ul>\`,
      \`<li>\`, \`<ol>\`, \`<code>\`, \`<pre>\`, \`<table>\`, \`<tr>\`, \`<th>\`,
      \`<td>\`, \`<strong>\`, \`<em>\`, \`<br/>\`. Never emit \`<ac:*>\` or
