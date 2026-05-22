@@ -20,7 +20,7 @@ import {
   type GenerateDocUpdateDraftPayload,
   type RelevantEventInput,
 } from "@antatlas/shared";
-import { callClaude, SUMMARY_SYSTEM_PROMPT } from "../integrations/claude.client.js";
+import { SUMMARY_SYSTEM_PROMPT, makeRoleCaller } from "../integrations/claude.client.js";
 import {
   produceSummary,
   type EventEvidence,
@@ -460,7 +460,10 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
           signals: signalEvidence,
         },
         {
-          callClaude,
+          // Win #15b — bind summarizer model at the DI edge via the
+          // role-caller helper. produceSummary's DI signature stays
+          // model-agnostic (D/I principles).
+          callClaude: makeRoleCaller("summarizer"),
           systemPrompt: SUMMARY_SYSTEM_PROMPT,
           noLLMMode: cfg.noLLMMode,
           onLLMFailure: (err) =>

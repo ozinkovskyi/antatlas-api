@@ -66,6 +66,20 @@ const envSchema = z.object({
   // URL the watchdog hits for the gitSha check. Defaults to local-host
   // single-process dev; prod sets this to the internal API URL.
   API_HEALTH_URL: z.string().url().default("http://localhost:3001"),
+
+  // Win #15b — LLM model selection per use-case (SOLID, config-driven).
+  // Each LLM caller (drafter / linker / summarizer) declares its role via
+  // `modelForRole()` in claude.client.ts and gets the configured model.
+  // Env-overridable: `LLM_DRAFTER_MODEL=claude-opus-4-7 pnpm dev:worker`
+  // swaps the drafter model without code change.
+  //
+  // Defaults (Claude 4.X family, 2026-05-22):
+  //   drafter    → Sonnet 4.6 (strong reasoning for 35KB XHTML rewrites)
+  //   linker     → Haiku 4.5  (small JSON output, simple inference)
+  //   summarizer → Haiku 4.5  (one-line commit-set summaries)
+  LLM_DRAFTER_MODEL: z.string().min(1).default("claude-sonnet-4-6"),
+  LLM_LINKER_MODEL: z.string().min(1).default("claude-haiku-4-5-20251001"),
+  LLM_SUMMARIZER_MODEL: z.string().min(1).default("claude-haiku-4-5-20251001"),
 });
 
 const result = envSchema.safeParse(process.env);

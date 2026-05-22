@@ -52,9 +52,17 @@ vi.mock("@prisma/client", async (importOriginal) => {
   return { ...actual, PrismaClient: vi.fn(() => mockPrisma) };
 });
 
+// Win #15b — `makeRoleCaller(role)` returns a `(system, user) => …` with
+// the model pre-bound. In tests we wire it to return the SAME `callClaude`
+// mock so existing `expect(callClaude).toHaveBeenCalled` assertions keep
+// working regardless of whether the caller uses callClaude directly or
+// goes through the role-caller helper.
+const callClaudeMock = vi.hoisted(() => vi.fn());
 vi.mock("../../integrations/claude.client.js", () => ({
-  callClaude: vi.fn(),
+  callClaude: callClaudeMock,
   SUMMARY_SYSTEM_PROMPT: "summarize",
+  modelForRole: vi.fn(() => "test-model"),
+  makeRoleCaller: vi.fn(() => callClaudeMock),
 }));
 
 vi.mock("bullmq", () => ({

@@ -8,7 +8,7 @@ import {
   stripCodeFences,
   type LinkDocsToCodePayload,
 } from "@antatlas/shared";
-import { callClaude, LINKING_SYSTEM_PROMPT } from "../integrations/claude.client.js";
+import { callClaude, LINKING_SYSTEM_PROMPT, modelForRole } from "../integrations/claude.client.js";
 import { getValidToken, getPageContent } from "../integrations/confluence.client.js";
 import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
 import { collectDeterministicSignals, collectSpecSignals, llmLinksToSignalsWithDrops, type LLMLink, type SignalForPersistence, type SpecForCollect } from "../matching/collectSignals.js";
@@ -214,7 +214,7 @@ ${content.substring(0, 3000)}
 REPOSITORIES AND THEIR TOP-LEVEL STRUCTURE:
 ${repoSummary.map((r) => `- ${r.name}: ${r.topLevelDirs.join(", ")}`).join("\n")}
 `;
-        const llmResponse = await callClaude(LINKING_SYSTEM_PROMPT, userMessage);
+        const llmResponse = await callClaude(LINKING_SYSTEM_PROMPT, userMessage, modelForRole("linker"));
         // J2 — Claude sometimes wraps JSON in markdown fences (```json ... ```)
         // even when the system prompt asks for raw JSON. JSON.parse on the
         // wrapper throws and the page is silently skipped. Strip defensively.

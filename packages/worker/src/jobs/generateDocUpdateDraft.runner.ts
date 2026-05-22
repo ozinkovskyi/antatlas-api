@@ -25,6 +25,7 @@ import { JOBS, type GenerateDocUpdateDraftPayload } from "@antatlas/shared";
 import { config } from "../config.js";
 import {
   callClaudeExtended as callClaudeExtendedReal,
+  modelForRole,
 } from "../integrations/claude.client.js";
 import {
   getValidToken,
@@ -82,10 +83,17 @@ export async function processProposalDraft(
 ): Promise<void> {
   const { proposalId } = job.data;
   const ledger = new RedisTokenLedger(asLedgerRedis(getLedgerRedis()));
+  // Win #15b — bind the drafter model at the runner edge. The
+  // orchestrator's CallClaudeFn signature is `(system, user, maxTokens?)`
+  // so model selection stays out of the drafter logic (D/I principles).
+  // Reads config via `modelForRole("drafter")` each call, so an env
+  // override applies without a worker restart of the orchestrator.
+  const drafterModel = modelForRole("drafter");
   const ctx = makeDrafterContext({
     prisma,
     fetcher: productionFetcher,
-    callClaude: callClaudeExtendedReal,
+    callClaude: (system, user, maxTokens) =>
+      callClaudeExtendedReal(system, user, maxTokens ?? 4096, drafterModel),
     ledger,
     now: () => new Date(),
     logger,

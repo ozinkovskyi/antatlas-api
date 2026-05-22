@@ -26,6 +26,12 @@ vi.mock("../../integrations/claude.client.js", () => ({
   }),
   LINKING_SYSTEM_PROMPT: "link",
   SUMMARY_SYSTEM_PROMPT: "summary",
+  modelForRole: vi.fn(() => "test-model"),
+  makeRoleCaller: vi.fn(() =>
+    vi.fn().mockResolvedValue(
+      "Doc may be stale because the matched code moved.\n\nSources: events=[], signals=[]",
+    ),
+  ),
 }));
 
 vi.mock("bullmq", async () => {

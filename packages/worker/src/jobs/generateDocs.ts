@@ -17,6 +17,7 @@ import {
   callClaudeExtended,
   DOC_GENERATION_SYSTEM_PROMPT,
   DOC_SECTION_PROMPTS,
+  modelForRole,
 } from "../integrations/claude.client.js";
 import { persistMatchDecision } from "../matching/persistMatchDecision.js";
 
@@ -252,7 +253,14 @@ ${sourceMaterial}
 ## Task
 ${sectionPrompt}`;
 
-        const content = await callClaudeExtended(DOC_GENERATION_SYSTEM_PROMPT, userMessage, 4096);
+        // Win #15b — doc-section generation is a "drafter"-class task (long
+        // structured XHTML output), so it reuses the drafter model.
+        const content = await callClaudeExtended(
+          DOC_GENERATION_SYSTEM_PROMPT,
+          userMessage,
+          4096,
+          modelForRole("drafter"),
+        );
         sections.push(`<h1>${SECTION_TITLES[sectionKey]}</h1>\n${content}`);
 
         // Update progress after each section (reserve last 10% for page creation)

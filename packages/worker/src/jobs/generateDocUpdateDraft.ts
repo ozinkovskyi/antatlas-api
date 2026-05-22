@@ -31,7 +31,7 @@
 import type { Prisma, PrismaClient } from "@prisma/client";
 import { createHash } from "node:crypto";
 
-import { PROPOSAL_DRAFT_SYSTEM_PROMPT } from "../integrations/claude.client.js";
+import { PROPOSAL_DRAFT_SYSTEM_PROMPT, modelForRole } from "../integrations/claude.client.js";
 import {
   DrafterAbstainReason,
   InMemoryTokenLedger,
@@ -70,7 +70,10 @@ export const DEFAULT_DRAFTER_POLICY: DrafterPolicy = {
   tokenBudgetPerHour: 10_000,
   tokenBudgetWindowMs: 60 * 60 * 1000,
   draftMaxBytes: MAX_DRAFT_BODY_BYTES,
-  draftModel: "claude-sonnet-4-20250514",
+  // Win #15b — model selection delegated to config via the role-resolver.
+  // `modelForRole("drafter")` reads `config.LLM_DRAFTER_MODEL` at call time,
+  // so env overrides apply. Default: claude-sonnet-4-6.
+  draftModel: modelForRole("drafter"),
 };
 
 /** The page-content fetcher abstraction. The production wrapper passes a

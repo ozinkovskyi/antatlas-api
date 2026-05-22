@@ -2,7 +2,48 @@ import { Agent } from "undici";
 import { config } from "../config.js";
 
 const CLAUDE_API_URL = "https://api.anthropic.com/v1/messages";
-const MODEL = "claude-sonnet-4-20250514";
+
+// Win #15b — LLM model selection per use-case (SOLID, config-driven).
+//
+// Callers declare INTENT (their role) via `modelForRole(role)` and never
+// touch model strings directly. The resolver reads from `config` which is
+// env-overridable — operators can swap a model per role without code
+// change (e.g. `LLM_DRAFTER_MODEL=claude-opus-4-7 pnpm dev:worker`).
+//
+// SOLID:
+//   • S — config owns the model selection; client owns the HTTP I/O;
+//         callers own the role intent. Three separate concerns.
+//   • O — adding a 4th role = +1 field in config + 1 line below.
+//         Zero changes in `streamClaude` / `callClaude` / callsites.
+//   • I — callers see only `modelForRole(role)`. They never see env
+//         vars, fallbacks, or model strings.
+//   • D — high-level callers depend on the `modelForRole` abstraction;
+//         low-level config can change without touching them.
+export type LlmRole = "drafter" | "linker" | "summarizer";
+
+const MODEL_RESOLVERS: Record<LlmRole, () => string> = {
+  drafter: () => config.LLM_DRAFTER_MODEL,
+  linker: () => config.LLM_LINKER_MODEL,
+  summarizer: () => config.LLM_SUMMARIZER_MODEL,
+};
+
+/** Resolve the Anthropic model ID for a given LLM role. Reads from
+ *  `config` so env-overrides apply at boot. */
+export function modelForRole(role: LlmRole): string {
+  return MODEL_RESOLVERS[role]();
+}
+
+/** Partial-application helper: returns a `(system, user) => Promise<string>`
+ *  with the model pre-bound for the given role. For DI sites whose injected
+ *  signature is intentionally model-agnostic (e.g. produceSummary in
+ *  freshnessSummary.ts), this lets the caller bind a role at the edge
+ *  without introducing a new Claude call site outside this module. */
+export function makeRoleCaller(
+  role: LlmRole,
+): (systemPrompt: string, userMessage: string) => Promise<string> {
+  return (systemPrompt, userMessage) =>
+    callClaude(systemPrompt, userMessage, modelForRole(role));
+}
 
 /**
  * Drafter-grade undici timeouts. Anthropic returns the full response in one
@@ -24,7 +65,11 @@ const extendedDispatcher = new Agent({
   bodyTimeout: EXTENDED_CLAUDE_TIMEOUT_MS,
 });
 
-export async function callClaude(systemPrompt: string, userMessage: string): Promise<string> {
+export async function callClaude(
+  systemPrompt: string,
+  userMessage: string,
+  model: string,
+): Promise<string> {
   const resp = await fetch(CLAUDE_API_URL, {
     method: "POST",
     headers: {
@@ -33,7 +78,7 @@ export async function callClaude(systemPrompt: string, userMessage: string): Pro
       "anthropic-version": "2023-06-01",
     },
     body: JSON.stringify({
-      model: MODEL,
+      model,
       max_tokens: 2000,
       system: systemPrompt,
       messages: [{ role: "user", content: userMessage }],
@@ -182,7 +227,8 @@ export interface ClaudeStreamChunk {
 export async function* streamClaude(
   systemPrompt: string,
   userMessage: string,
-  maxTokens = 4096,
+  maxTokens: number,
+  model: string,
 ): AsyncGenerator<ClaudeStreamChunk, void, void> {
   const resp = await fetch(CLAUDE_API_URL, {
     method: "POST",
@@ -193,7 +239,7 @@ export async function* streamClaude(
       accept: "text/event-stream",
     },
     body: JSON.stringify({
-      model: MODEL,
+      model,
       max_tokens: maxTokens,
       stream: true,
       system: systemPrompt,
@@ -281,10 +327,11 @@ export async function* streamClaude(
 export async function callClaudeExtended(
   systemPrompt: string,
   userMessage: string,
-  maxTokens = 4096,
+  maxTokens: number,
+  model: string,
 ): Promise<string> {
   let accumulated = "";
-  for await (const chunk of streamClaude(systemPrompt, userMessage, maxTokens)) {
+  for await (const chunk of streamClaude(systemPrompt, userMessage, maxTokens, model)) {
     accumulated += chunk.delta;
   }
   return accumulated;

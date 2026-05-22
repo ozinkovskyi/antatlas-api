@@ -23,6 +23,8 @@ vi.mock("../../integrations/claude.client.js", () => ({
   callClaude: vi.fn().mockResolvedValue(JSON.stringify({ links: [] })),
   LINKING_SYSTEM_PROMPT: "link",
   SUMMARY_SYSTEM_PROMPT: "summary",
+  modelForRole: vi.fn(() => "test-model"),
+  makeRoleCaller: vi.fn(() => vi.fn().mockResolvedValue("")),
 }));
 
 vi.mock("bullmq", async () => {

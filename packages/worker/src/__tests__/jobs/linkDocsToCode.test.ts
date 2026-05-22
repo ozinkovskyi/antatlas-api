@@ -30,6 +30,7 @@ vi.mock("@prisma/client", () => {
 vi.mock("../../integrations/claude.client.js", () => ({
   callClaude: vi.fn(),
   LINKING_SYSTEM_PROMPT: "link docs to code",
+  modelForRole: vi.fn(() => "test-model"),
 }));
 
 vi.mock("../../integrations/confluence.client.js", () => ({

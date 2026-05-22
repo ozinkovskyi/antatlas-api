@@ -57,6 +57,7 @@ vi.mock("../../integrations/claude.client.js", () => ({
     observability: "describe observability",
     known_limitations: "describe known limitations",
   },
+  modelForRole: vi.fn(() => "test-model"),
 }));
 
 vi.mock("../../matching/persistMatchDecision.js", () => ({
