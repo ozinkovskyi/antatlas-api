@@ -129,6 +129,49 @@ export async function backfillRepoChangeEvents(
   // intentionally excluded — a removed file can't reference a doc.
   const touchedPaths = new Set<string>();
 
+  // GitHub-sync speedup #4 — bulk-dedup BEFORE the per-commit loop so we
+  // skip N sequential findUnique calls. The per-row create stays (the
+  // event.id is needed for the classify-change enqueue downstream).
+  // Heal pass for existing rows with null authorLogin/authorName runs in
+  // a single $transaction at the end of this block instead of N inline
+  // updates. listCommits already carries the author payload, so no
+  // extra GitHub API call is spent on the heal.
+  const existingRows = commits.length > 0
+    ? await prisma.repoChangeEvent.findMany({
+        where: {
+          orgId: repo.orgId,
+          repoId: repo.id,
+          commitSha: { in: commits.map((c) => c.sha) },
+        },
+        select: { id: true, commitSha: true, authorLogin: true, authorName: true },
+      })
+    : [];
+  const existingBySha = new Map(existingRows.map((r) => [r.commitSha, r]));
+
+  const healOps: Array<ReturnType<typeof prisma.repoChangeEvent.update>> = [];
+  for (const commit of commits) {
+    const row = existingBySha.get(commit.sha);
+    if (!row) continue;
+    const nextAuthorName = row.authorName ?? commit.commit?.author?.name ?? null;
+    // Never overwrite a non-null login (webhook-resolved usernames can
+    // be present even when the REST API can't resolve the email mapping
+    // — preserving the richer source).
+    const nextAuthorLogin = row.authorLogin ?? commit.author?.login ?? null;
+    if (nextAuthorName !== row.authorName || nextAuthorLogin !== row.authorLogin) {
+      healOps.push(
+        prisma.repoChangeEvent.update({
+          where: { id: row.id },
+          data: { authorName: nextAuthorName, authorLogin: nextAuthorLogin },
+        }),
+      );
+    }
+  }
+  if (healOps.length > 0) {
+    await prisma.$transaction(healOps);
+    enriched += healOps.length;
+  }
+  alreadyPresent = existingRows.length - healOps.length;
+
   // Throttle progress callbacks: only fire when the fraction has advanced
   // by at least PROGRESS_STEP (or on first/last commit). 50 commits * 5%
   // step → ~10 callbacks per backfill instead of 50 DB writes.
@@ -155,39 +198,8 @@ export async function backfillRepoChangeEvents(
       const authoredAt = new Date(authoredRaw);
       if (Number.isNaN(authoredAt.getTime())) continue;
 
-      // Detect whether this commit is already in the event log; we want to
-      // skip the per-commit detail fetch if so, to save GitHub API budget.
-      // We also fetch the author fields so we can heal rows that predate
-      // authorName capture (or where the webhook payload didn't resolve
-      // the login) — listCommits already carries the data we need, so the
-      // heal path costs zero extra API calls.
-      const existing = await prisma.repoChangeEvent.findUnique({
-        where: {
-          orgId_repoId_commitSha: {
-            orgId: repo.orgId,
-            repoId: repo.id,
-            commitSha: commit.sha,
-          },
-        },
-        select: { id: true, authorLogin: true, authorName: true },
-      });
-      if (existing) {
-        const nextAuthorName = existing.authorName ?? commit.commit?.author?.name ?? null;
-        // Never overwrite a non-null login (webhook-resolved usernames
-        // can be present even when the REST API can't resolve the email
-        // mapping — preserving the richer source).
-        const nextAuthorLogin = existing.authorLogin ?? commit.author?.login ?? null;
-        const needsUpdate =
-          nextAuthorName !== existing.authorName || nextAuthorLogin !== existing.authorLogin;
-        if (needsUpdate) {
-          await prisma.repoChangeEvent.update({
-            where: { id: existing.id },
-            data: { authorName: nextAuthorName, authorLogin: nextAuthorLogin },
-          });
-          enriched++;
-        } else {
-          alreadyPresent++;
-        }
+      // Speedup #4: skip existing rows (already dedup'd + healed above).
+      if (existingBySha.has(commit.sha)) {
         continue;
       }
 

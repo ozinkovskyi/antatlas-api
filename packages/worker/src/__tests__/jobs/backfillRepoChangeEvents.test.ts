@@ -8,11 +8,18 @@ const mockPrisma = vi.hoisted(() => ({
       Promise.resolve({ id: `evt-${data.commitSha}` }),
     ),
     update: vi.fn().mockResolvedValue({}),
-    // Legacy enrichment pass: default to empty result so existing tests
-    // stay no-op'd. Specific enrichment tests override per-call.
+    // findMany now serves TWO call sites (in this order):
+    //   1) Win #4 bulk-dedup at the START of the main walk (when commits.length > 0)
+    //   2) Legacy enrichment pass at the END
+    // Default empty so tests that don't care still no-op. Per-test override
+    // via mockResolvedValueOnce respects the call order.
     findMany: vi.fn().mockResolvedValue([]),
     count: vi.fn().mockResolvedValue(0),
   },
+  // Win #4 — heal pass executes accumulated update ops in one $transaction.
+  // Mock implementation eagerly resolves all the ops so assertions on
+  // repoChangeEvent.update still fire.
+  $transaction: vi.fn().mockImplementation((ops: Array<Promise<unknown>>) => Promise.all(ops)),
   // S1.5 — affectedPagesForCommit walks File → DocCodeRef → page id.
   // Default: empty results (no file→doc linkage), so the new
   // COMPUTE_FRESHNESS enqueue branch stays dormant in baseline tests.
@@ -125,12 +132,12 @@ describe("backfillRepoChangeEvents (P1.2d)", () => {
       commit("c1", "2026-04-29T00:00:00Z"),
       commit("c2", "2026-04-30T00:00:00Z"),
     ]);
-    // c1 already exists with the same author info listCommits would yield,
-    // so the heal path is a no-op and the row counts as alreadyPresent.
-    // c2 is new.
-    mockPrisma.repoChangeEvent.findUnique
-      .mockImplementationOnce(() => Promise.resolve({ id: "old-evt", authorLogin: "alice", authorName: "Alice" })) // c1
-      .mockImplementationOnce(() => Promise.resolve(null));                                                          // c2
+    // Win #4: existing rows now come from a single upfront findMany.
+    // c1 already exists with the same author info → no heal needed (alreadyPresent).
+    // c2 is new → goes through getCommitDetail + create.
+    mockPrisma.repoChangeEvent.findMany.mockResolvedValueOnce([
+      { id: "old-evt", commitSha: "c1", authorLogin: "alice", authorName: "Alice" },
+    ]);
     mockGetCommitDetail.mockResolvedValue(detail("c2", []));
 
     const result = await backfillRepoChangeEvents("ghs_token", REPO);
@@ -139,6 +146,8 @@ describe("backfillRepoChangeEvents (P1.2d)", () => {
     expect(result.alreadyPresent).toBe(1);
     expect(result.enriched).toBe(0);
     expect(mockPrisma.repoChangeEvent.update).not.toHaveBeenCalled();
+    // No $transaction call when there's nothing to heal.
+    expect(mockPrisma.$transaction).not.toHaveBeenCalled();
     expect(mockGetCommitDetail).toHaveBeenCalledTimes(1); // only for c2 — c1's detail not fetched
     expect(mockGetCommitDetail).toHaveBeenCalledWith(expect.anything(), "acme", "api-service", "c2");
   });
@@ -146,11 +155,9 @@ describe("backfillRepoChangeEvents (P1.2d)", () => {
   it("enriches existing rows whose authorName/authorLogin predate authorName capture", async () => {
     mockListCommits.mockResolvedValue([commit("c1", "2026-04-29T00:00:00Z", [], "alice")]);
     // Existing row was ingested before authorName capture — both fields null.
-    mockPrisma.repoChangeEvent.findUnique.mockResolvedValueOnce({
-      id: "old-evt",
-      authorLogin: null,
-      authorName: null,
-    });
+    mockPrisma.repoChangeEvent.findMany.mockResolvedValueOnce([
+      { id: "old-evt", commitSha: "c1", authorLogin: null, authorName: null },
+    ]);
 
     const result = await backfillRepoChangeEvents("ghs_token", REPO);
 
@@ -159,6 +166,8 @@ describe("backfillRepoChangeEvents (P1.2d)", () => {
     expect(result.inserted).toBe(0);
     // No extra detail API call: listCommits already carries the author data.
     expect(mockGetCommitDetail).not.toHaveBeenCalled();
+    // Win #4: heal goes through a single $transaction wrapping the update ops.
+    expect(mockPrisma.$transaction).toHaveBeenCalledTimes(1);
     expect(mockPrisma.repoChangeEvent.update).toHaveBeenCalledWith({
       where: { id: "old-evt" },
       data: { authorName: "Alice", authorLogin: "alice" },
@@ -177,11 +186,14 @@ describe("backfillRepoChangeEvents (P1.2d)", () => {
         author: null,
       },
     ]);
-    mockPrisma.repoChangeEvent.findUnique.mockResolvedValueOnce({
-      id: "old-evt",
-      authorLogin: "ozinkovskyi", // resolved by webhook earlier
-      authorName: null,            // not captured at the time
-    });
+    mockPrisma.repoChangeEvent.findMany.mockResolvedValueOnce([
+      {
+        id: "old-evt",
+        commitSha: "c1",
+        authorLogin: "ozinkovskyi", // resolved by webhook earlier
+        authorName: null,            // not captured at the time
+      },
+    ]);
 
     const result = await backfillRepoChangeEvents("ghs_token", REPO);
 
@@ -189,6 +201,31 @@ describe("backfillRepoChangeEvents (P1.2d)", () => {
     expect(mockPrisma.repoChangeEvent.update).toHaveBeenCalledWith({
       where: { id: "old-evt" },
       data: { authorName: "ozinkovskyi", authorLogin: "ozinkovskyi" },
+    });
+  });
+
+  // ─── GitHub-sync speedup #4: bulk-dedup vs per-row findUnique ─────────
+  it("Win #4 — bulk-loads existing SHAs in one findMany (not N findUnique) with commitSha:in clause", async () => {
+    mockListCommits.mockResolvedValue([
+      commit("c1", "2026-04-29T00:00:00Z"),
+      commit("c2", "2026-04-30T00:00:00Z"),
+      commit("c3", "2026-05-01T00:00:00Z"),
+    ]);
+    // All three commits are new → no heal needed but findMany still fires.
+    mockGetCommitDetail.mockImplementation((_t, _o, _r, sha: string) =>
+      Promise.resolve(detail(sha, [])),
+    );
+
+    await backfillRepoChangeEvents("ghs_token", REPO);
+
+    // No per-row findUnique call from the bulk path (used to be 3).
+    expect(mockPrisma.repoChangeEvent.findUnique).not.toHaveBeenCalled();
+    // First findMany call is the bulk-dedup with all three SHAs.
+    const firstFindMany = mockPrisma.repoChangeEvent.findMany.mock.calls[0]![0];
+    expect(firstFindMany.where).toMatchObject({
+      orgId: "org-1",
+      repoId: "repo-1",
+      commitSha: { in: ["c1", "c2", "c3"] },
     });
   });
 
