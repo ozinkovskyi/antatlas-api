@@ -190,6 +190,41 @@ export async function backfillRepoChangeEvents(
     }
   }
 
+  // GitHub-sync speedup #5 — parallel-fetch getCommitDetail for all new
+  // commits with concurrency cap. The previous sequential loop was 150ms ×
+  // N (= ~7.5s for 50 commits). Pre-fetching in batches of 5 yields
+  // ~ceil(N/5) × 150ms (= ~1.5s for 50). DB writes remain sequential
+  // below to preserve event-create ordering + touchedPaths accumulation.
+  // 5000/hr GitHub API budget easily absorbs the parallelism.
+  const DETAIL_CONCURRENCY = 5;
+  const detailBySha = new Map<string, Awaited<ReturnType<typeof getCommitDetail>> | null>();
+  const commitsNeedingDetail = commits.filter((c) => {
+    if (existingBySha.has(c.sha)) return false;
+    const raw = c.commit.author?.date;
+    if (!raw) return false;
+    // Skip unparseable timestamps too — the per-commit loop below would
+    // skip them anyway, so don't waste an API call here.
+    return !Number.isNaN(new Date(raw).getTime());
+  });
+  for (let i = 0; i < commitsNeedingDetail.length; i += DETAIL_CONCURRENCY) {
+    const batch = commitsNeedingDetail.slice(i, i + DETAIL_CONCURRENCY);
+    const results = await Promise.all(
+      batch.map(async (c) => {
+        try {
+          const d = await getCommitDetail(token, owner, repo.name, c.sha);
+          return [c.sha, d] as const;
+        } catch (err) {
+          logger.warn(
+            { err: err instanceof Error ? err.message : String(err), sha: c.sha },
+            "getCommitDetail failed — skipping commit",
+          );
+          return [c.sha, null] as const;
+        }
+      }),
+    );
+    for (const [sha, d] of results) detailBySha.set(sha, d);
+  }
+
   for (let i = 0; i < commits.length; i++) {
     const commit = commits[i]!;
     try {
@@ -203,14 +238,10 @@ export async function backfillRepoChangeEvents(
         continue;
       }
 
-      let detail;
-      try {
-        detail = await getCommitDetail(token, owner, repo.name, commit.sha);
-      } catch (err) {
-        logger.warn(
-          { err: err instanceof Error ? err.message : String(err), sha: commit.sha },
-          "getCommitDetail failed — skipping commit",
-        );
+      // Speedup #5: detail was pre-fetched in parallel above. `null`
+      // means the parallel fetch failed for this commit — already logged.
+      const detail = detailBySha.get(commit.sha);
+      if (!detail) {
         continue;
       }
 

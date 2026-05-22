@@ -229,6 +229,40 @@ describe("backfillRepoChangeEvents (P1.2d)", () => {
     });
   });
 
+  // ─── GitHub-sync speedup #5: parallel-fetch getCommitDetail ────────────
+  //
+  // The naive sequential `for (commit of commits) { await getCommitDetail(…) }`
+  // would take N × ~150ms wall-time. Post-fix the fetch runs in batches of
+  // CONCURRENCY=5, so 20 commits should finish in ~ceil(20/5) × delay ≈ 4
+  // delay-windows, not 20.
+  it("Win #5 — getCommitDetail runs in parallel batches (wall-time scales by ceil(N/5))", async () => {
+    const DELAY_MS = 50;
+    const N = 20;
+    // Generate 20 distinct commit SHAs.
+    const fakeCommits = Array.from({ length: N }, (_, i) =>
+      commit(`sha-${i}`, `2026-05-0${(i % 9) + 1}T00:00:00Z`),
+    );
+    mockListCommits.mockResolvedValue(fakeCommits);
+    // Each getCommitDetail call sleeps DELAY_MS before resolving.
+    mockGetCommitDetail.mockImplementation(
+      (_t, _o, _r, sha: string) =>
+        new Promise((resolve) =>
+          setTimeout(() => resolve(detail(sha, [])), DELAY_MS),
+        ),
+    );
+
+    const start = Date.now();
+    await backfillRepoChangeEvents("ghs_token", REPO);
+    const elapsed = Date.now() - start;
+
+    // Sequential would be N × DELAY_MS = 1000ms; parallel-with-concurrency-5
+    // is ceil(20/5) × DELAY_MS = 200ms. Allow generous slack for CI noise but
+    // assert we're closer to parallel than sequential — half-way is plenty.
+    const sequentialBaseline = N * DELAY_MS;
+    expect(elapsed).toBeLessThan(sequentialBaseline / 2);
+    expect(mockGetCommitDetail).toHaveBeenCalledTimes(N);
+  });
+
   it("maps every GitHub commit-detail status onto a ChangePathKind (or skips unchanged)", async () => {
     mockListCommits.mockResolvedValue([commit("c1", "2026-04-29T00:00:00Z")]);
     mockGetCommitDetail.mockResolvedValue(
