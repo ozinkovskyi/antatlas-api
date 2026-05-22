@@ -661,13 +661,29 @@ export interface PatchDocument {
   };
 }
 
+/** Strip a balanced leading/trailing markdown code-fence pair if present.
+ *  Claude regresses to wrapping JSON output in ```json ... ``` despite
+ *  explicit "no markdown fences" prompt instructions. Idempotent on
+ *  already-clean output. Does NOT strip unbalanced fences or prose
+ *  around the JSON — those are real malformedness signals. */
+export function stripMarkdownFences(raw: string): string {
+  const trimmed = raw.trim();
+  const fenceStart = /^```(?:json|JSON)?\s*\n/;
+  const fenceEnd = /\n```\s*$/;
+  if (fenceStart.test(trimmed) && fenceEnd.test(trimmed)) {
+    return trimmed.replace(fenceStart, "").replace(fenceEnd, "");
+  }
+  return trimmed;
+}
+
 /** Parse + schema-validate the drafter's JSON output. Throws with a
  *  human-readable message on any malformedness — caller catches and
  *  abstains with `patch-malformed`. */
 export function parsePatchOutput(raw: string): PatchDocument {
+  const cleaned = stripMarkdownFences(raw);
   let json: unknown;
   try {
-    json = JSON.parse(raw);
+    json = JSON.parse(cleaned);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     throw new Error(`JSON parse failed: ${detail}`);

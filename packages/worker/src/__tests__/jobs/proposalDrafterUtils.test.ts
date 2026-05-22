@@ -24,6 +24,7 @@ import {
   DRAFTER_FAST_MIN_MATCH_SCORE,
   parsePatchOutput,
   applyPatches,
+  stripMarkdownFences,
 } from "../../jobs/proposalDrafterUtils.js";
 import { PROPOSAL_DRAFT_SYSTEM_PROMPT } from "../../integrations/claude.client.js";
 
@@ -743,6 +744,39 @@ describe("parsePatchOutput — Win #14 JSON patch parser", () => {
 
   it("throws on malformed JSON", () => {
     expect(() => parsePatchOutput("not json at all")).toThrow(/JSON parse failed/);
+  });
+
+  // Win #14 follow-up — Claude often wraps JSON output in ```json ... ```
+  // despite the prompt's "no markdown fences" instruction. Parser strips
+  // balanced fences as a defensive cleanup.
+  it("parses JSON wrapped in ```json ... ``` markdown fences (real Claude regression)", () => {
+    const inner = JSON.stringify({
+      patches: [{ op: "replace", find: "<p>x</p>", with: "<p>y</p>" }],
+      sources: { events: ["e1"], signals: [] },
+    });
+    const fenced = "```json\n" + inner + "\n```";
+    const doc = parsePatchOutput(fenced);
+    expect(doc.patches).toHaveLength(1);
+    expect(doc.patches[0]!.find).toBe("<p>x</p>");
+  });
+
+  it("parses JSON wrapped in plain ``` ... ``` fences too", () => {
+    const inner = JSON.stringify({ patches: [], sources: { events: [], signals: [] } });
+    const fenced = "```\n" + inner + "\n```";
+    const doc = parsePatchOutput(fenced);
+    expect(doc.patches).toEqual([]);
+  });
+
+  it("still rejects fenced output with prose preamble (unbalanced)", () => {
+    const inner = JSON.stringify({ patches: [], sources: { events: [], signals: [] } });
+    const malformed = "Here is the result:\n```json\n" + inner + "\n```";
+    // Leading prose means the fence is not at the start → strip is skipped → parse fails.
+    expect(() => parsePatchOutput(malformed)).toThrow(/JSON parse failed/);
+  });
+
+  it("stripMarkdownFences is idempotent on already-clean output", () => {
+    const clean = '{"patches":[],"sources":{"events":[],"signals":[]}}';
+    expect(stripMarkdownFences(clean)).toBe(clean);
   });
 
   it("throws when the top-level is not an object (e.g. an array)", () => {
