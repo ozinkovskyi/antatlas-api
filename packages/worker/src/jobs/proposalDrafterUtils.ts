@@ -928,13 +928,15 @@ export interface StructuralViolation {
   actualParent: string | null;
 }
 
-/** Constraint table: tag → list of valid direct parents. Only includes
- *  tags from the ALLOWED TAGS set in the system prompt (so we never
- *  fight Confluence-specific tags). */
+/** Constraint table: tag → list of valid direct parents. `<tbody>`,
+ *  `<thead>`, and `<tfoot>` are NOT in the system-prompt allowed-tags
+ *  set, but Confluence's renderer inserts them around `<tr>`, so the
+ *  drafter sees them in real-world bodies. Allow them as parents
+ *  rather than flag them as violations on every table-bearing doc. */
 const STRUCTURAL_RULES: Record<string, readonly string[]> = {
   td: ["tr"],
   th: ["tr"],
-  tr: ["table"],
+  tr: ["table", "tbody", "thead", "tfoot"],
   li: ["ul", "ol"],
 };
 

@@ -969,6 +969,18 @@ describe("assertStructuralConstraints — Win #14d structural validity", () => {
     expect(violations[0]!.actualParent).toBe("p");
   });
 
+  it("accepts <tr> inside <tbody> (Confluence renderer inserts tbody around tr)", () => {
+    expect(
+      assertStructuralConstraints("<table><tbody><tr><td>x</td></tr></tbody></table>"),
+    ).toEqual([]);
+  });
+
+  it("accepts <tr> inside <thead> too", () => {
+    expect(
+      assertStructuralConstraints("<table><thead><tr><th>h</th></tr></thead></table>"),
+    ).toEqual([]);
+  });
+
   it("flags <td> at the document root (no <tr> ancestor) — caught even on partially-parseable input", () => {
     // fast-xml-parser is lenient enough to parse "<td>x</td>" at root;
     // structural check correctly catches that it's not inside <tr>.
