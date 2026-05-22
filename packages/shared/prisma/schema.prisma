@@ -238,6 +238,14 @@ model Repository {
   // getFileCommits + backfill entirely. Written only after the ingest
   // for this repo succeeds, so a mid-sync crash retries cleanly.
   lastSyncedHeadSha String?
+  // GitHub-sync speedup #11 — HEAD sha of defaultBranch at the END of the
+  // last successful extractDependencies run. Mirrors the Win #1 pattern
+  // for the post-ingest stage: when this equals lastSyncedHeadSha, the
+  // dependency graph is already current and the per-file content fetch
+  // + parse loop can be skipped entirely. ~84% of the "Analyzing changes…"
+  // pill duration lives in extractDependencies — this skip closes the
+  // re-run case where some repos didn't move but the chain still re-fired.
+  lastDepsExtractedHeadSha String?
   fileCount     Int       @default(0)
   createdAt     DateTime  @default(now())
   updatedAt     DateTime  @updatedAt

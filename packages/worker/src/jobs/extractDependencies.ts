@@ -44,6 +44,26 @@ export async function processExtractDependencies(job: Job<ExtractDependenciesPay
     const connection = repo.org.githubConnection;
     if (!connection) continue;
 
+    // GitHub-sync speedup #11 — skip repos whose dependency graph is
+    // already current. ingestRepos (Win #1) writes lastSyncedHeadSha
+    // moments earlier in the same chain; if this stage already ran for
+    // that exact HEAD (lastDepsExtractedHeadSha === lastSyncedHeadSha),
+    // every file in the tree is byte-identical and the per-file content
+    // fetch + parse loop would just re-derive the same edges. Skip the
+    // whole repo. ~84% of the "Analyzing changes…" pill duration lives
+    // in this stage's sequential per-file fetches; this skip closes the
+    // re-run case where some repos didn't move.
+    if (
+      repo.lastSyncedHeadSha !== null &&
+      repo.lastSyncedHeadSha === repo.lastDepsExtractedHeadSha
+    ) {
+      logger.info(
+        { repoId: repo.id, fullName: repo.fullName, head: repo.lastSyncedHeadSha.slice(0, 7) },
+        "Dependency graph already current for this HEAD — skipping extraction",
+      );
+      continue;
+    }
+
     const token = await getInstallationToken(Number(connection.installationId));
     const [owner] = repo.fullName.split("/");
 
@@ -136,6 +156,17 @@ export async function processExtractDependencies(job: Job<ExtractDependenciesPay
           // Ignore unique constraint violations
         }
       }
+    }
+
+    // Win #11 — record the HEAD we just extracted deps for. Written at
+    // the END so a mid-run crash leaves the prior value intact and the
+    // next attempt re-extracts. `lastSyncedHeadSha` is null in tests that
+    // bypass the ingestRepos write, so guard that case.
+    if (repo.lastSyncedHeadSha) {
+      await prisma.repository.update({
+        where: { id: repo.id },
+        data: { lastDepsExtractedHeadSha: repo.lastSyncedHeadSha },
+      });
     }
 
     logger.info({ repoId: repo.id }, "Dependency extraction complete for repo");
