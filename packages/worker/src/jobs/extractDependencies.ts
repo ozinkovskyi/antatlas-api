@@ -83,9 +83,21 @@ export async function processExtractDependencies(job: Job<ExtractDependenciesPay
       pathToId.set(f.path, f.id);
     }
 
-    for (const file of files) {
+    // GitHub-sync speedup #12 — parallel per-file fetch+parse+upsert.
+    // Pre-fix: sequential `for (file of files) { await fetch + parse + upsert }`
+    // bottlenecked on ~100-200ms GitHub round-trips per file. For a
+    // 200-file repo this was ~30s/repo of pure I/O wait. Post-fix: chunks
+    // of CONCURRENCY=8 process in parallel — wall-time drops to
+    // ~ceil(N/8) × ~150ms. Parser stays per-file (CPU-bound), DB upserts
+    // stay per-dep within a file (different sourceFileIds → no PG
+    // contention).
+    //
+    // Rate-limit budget: 7 repos × ~200 files = 1400 calls per ingest,
+    // well under GitHub's 5000/hour installation cap.
+    const FILE_CONCURRENCY = 8;
+    const processFile = async (file: typeof files[number]): Promise<void> => {
       const parser = await getParserForExtension(file.extension ?? "");
-      if (!parser) continue;
+      if (!parser) return;
 
       let imports: ReturnType<typeof parser>;
       try {
@@ -101,7 +113,7 @@ export async function processExtractDependencies(job: Job<ExtractDependenciesPay
           (content) => parser(content),
         );
       } catch {
-        continue;
+        return;
       }
       const deps: Array<{ sourceFileId: string; targetFileId: string; dependencyType: string; rawImportPath: string }> = [];
 
@@ -156,6 +168,11 @@ export async function processExtractDependencies(job: Job<ExtractDependenciesPay
           // Ignore unique constraint violations
         }
       }
+    };
+
+    for (let i = 0; i < files.length; i += FILE_CONCURRENCY) {
+      const batch = files.slice(i, i + FILE_CONCURRENCY);
+      await Promise.all(batch.map(processFile));
     }
 
     // Win #11 — record the HEAD we just extracted deps for. Written at

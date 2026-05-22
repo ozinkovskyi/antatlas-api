@@ -158,6 +158,43 @@ describe("extractDependencies — Win #11 skip-already-extracted", () => {
     expect(prisma.repository.update).not.toHaveBeenCalled();
   });
 
+  // GitHub-sync speedup #12 — per-file fetch+parse+upsert runs in
+  // concurrent batches of FILE_CONCURRENCY=8 instead of sequentially.
+  // Wall-time for N files should scale by ~ceil(N/8) × delay, not N × delay.
+  it("Win #12 — getFileContent runs in parallel batches per repo", async () => {
+    const DELAY_MS = 50;
+    const N = 24;  // 3 full batches of 8
+    (prisma.repository.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        ...baseRepoRow,
+        lastSyncedHeadSha: "fresh-head",
+        lastDepsExtractedHeadSha: null,
+      },
+    ]);
+    (prisma.file.findMany as ReturnType<typeof vi.fn>).mockResolvedValue(
+      Array.from({ length: N }, (_, i) => ({
+        id: `file-${i}`,
+        path: `src/f${i}.ts`,
+        extension: ".ts",
+      })),
+    );
+    // Each getFileContent sleeps DELAY_MS before resolving.
+    (getFileContent as ReturnType<typeof vi.fn>).mockImplementation(
+      () => new Promise((resolve) => setTimeout(() => resolve(""), DELAY_MS)),
+    );
+
+    const start = Date.now();
+    await processExtractDependencies(makeJob({ orgId: "org-1" }));
+    const elapsed = Date.now() - start;
+
+    expect(getFileContent).toHaveBeenCalledTimes(N);
+    // Sequential would be N × DELAY_MS = 1200ms. Parallel-with-concurrency-8
+    // is ceil(24/8) × DELAY_MS = 150ms. Allow slack for CI noise — half
+    // the sequential baseline is plenty.
+    const sequentialBaseline = N * DELAY_MS;
+    expect(elapsed).toBeLessThan(sequentialBaseline / 2);
+  });
+
   it("processes multiple repos: skips current ones, processes stale ones", async () => {
     (prisma.repository.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       // Repo A: current — skip
