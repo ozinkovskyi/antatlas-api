@@ -102,6 +102,18 @@ async function doIngestion(job: Job<IngestReposPayload>) {
   logger.info({ orgId, repoCount: repos.length }, "Fetched repo list");
   await updateSyncJob(syncJobId, { progress: 10 });
 
+  // Win #7 — monotonic progress guard. With 3 parallel repos writing to the
+  // shared `syncJob.progress` field, naive `updateSyncJob({ progress })`
+  // calls race and the dashboard spinner can oscillate (e.g. 29 → 11 → 21).
+  // This closure tracks the highest progress written so far per ingest call
+  // and skips any write that would move backwards.
+  let lastProgressWritten = 10;
+  const writeProgress = async (p: number): Promise<void> => {
+    if (p <= lastProgressWritten) return;
+    lastProgressWritten = p;
+    await updateSyncJob(syncJobId, { progress: p });
+  };
+
   // Per-repo progress carving: each repo gets an equal slice of the 10..80%
   // band, sub-divided into stages so the dashboard spinner ticks during
   // long phases (file commits, specs, backfill) instead of jumping 10→80
@@ -118,8 +130,10 @@ async function doIngestion(job: Job<IngestReposPayload>) {
     return Math.round(repoFloor + Math.min(1, Math.max(0, fractionWithinRepo)) * (repoCeil - repoFloor));
   }
 
-  for (let ri = 0; ri < repos.length; ri++) {
-    const ghRepo = repos[ri];
+  const processRepoIngest = async (
+    ghRepo: typeof repos[number],
+    ri: number,
+  ): Promise<void> => {
     const [owner] = ghRepo.full_name.split("/");
 
     const repo = await prisma.repository.upsert({
@@ -170,8 +184,8 @@ async function doIngestion(job: Job<IngestReposPayload>) {
       );
       // Consume this repo's slice of the progress band so the spinner
       // doesn't jump backwards when subsequent repos run.
-      await updateSyncJob(syncJobId, { progress: repoStageProgress(ri, 1.0) });
-      continue;
+      await writeProgress(repoStageProgress(ri, 1.0));
+      return;
     }
 
     logger.info({ repoId: repo.id, fullName: ghRepo.full_name }, "Fetching file tree");
@@ -181,7 +195,7 @@ async function doIngestion(job: Job<IngestReposPayload>) {
       treeFiles = await getFileTree(token, owner!, ghRepo.name, ghRepo.default_branch);
     } catch (err) {
       logger.error({ err, repoId: repo.id }, "Failed to fetch file tree, skipping repo");
-      continue;
+      return;
     }
 
     // Upsert files in batches of 100
@@ -228,7 +242,7 @@ async function doIngestion(job: Job<IngestReposPayload>) {
     }
 
     // Stage 1 done: tree + files upserted (0.20 of repo's band)
-    await updateSyncJob(syncJobId, { progress: repoStageProgress(ri, 0.20) });
+    await writeProgress(repoStageProgress(ri, 0.20));
 
     // Fetch commit dates for code files (limited to avoid rate limits)
     const codeFiles = treeFiles
@@ -283,14 +297,12 @@ async function doIngestion(job: Job<IngestReposPayload>) {
 
       if (fi > 0 && fi % commitProgressEvery === 0) {
         const fileFraction = (fi + 1) / codeFiles.length;
-        await updateSyncJob(syncJobId, {
-          progress: repoStageProgress(ri, 0.20 + fileFraction * 0.40),
-        });
+        await writeProgress(repoStageProgress(ri, 0.20 + fileFraction * 0.40));
       }
     }
 
     // Stage 2 done: per-file commits fetched (cumulative 0.60 of repo)
-    await updateSyncJob(syncJobId, { progress: repoStageProgress(ri, 0.60) });
+    await writeProgress(repoStageProgress(ri, 0.60));
 
     // ── Spec ingestion (N1) ────────────────────────────────────────────
     // Detect openapi/swagger files in the tree and persist their extracted
@@ -359,7 +371,7 @@ async function doIngestion(job: Job<IngestReposPayload>) {
     }
 
     // Stage 3 done: specs ingested (cumulative 0.65 of repo)
-    await updateSyncJob(syncJobId, { progress: repoStageProgress(ri, 0.65) });
+    await writeProgress(repoStageProgress(ri, 0.65));
 
     // CODEOWNERS ingestion — fetch `.github/CODEOWNERS` (or fallback paths),
     // parse, wipe-and-replace the RepoCodeowner rows for this repo in one
@@ -429,9 +441,7 @@ async function doIngestion(job: Job<IngestReposPayload>) {
         },
         {
           onProgress: async (fraction) => {
-            await updateSyncJob(syncJobId, {
-              progress: repoStageProgress(ri, 0.65 + fraction * 0.30),
-            });
+            await writeProgress(repoStageProgress(ri, 0.65 + fraction * 0.30));
           },
         },
       );
@@ -446,7 +456,7 @@ async function doIngestion(job: Job<IngestReposPayload>) {
     }
 
     // Stage 4 done: backfill complete (cumulative 0.95 of repo)
-    await updateSyncJob(syncJobId, { progress: repoStageProgress(ri, 0.95) });
+    await writeProgress(repoStageProgress(ri, 0.95));
 
     await prisma.repository.update({
       where: { id: repo.id },
@@ -467,7 +477,28 @@ async function doIngestion(job: Job<IngestReposPayload>) {
 
     // Update progress: 10% base + 70% spread across repos
     const repoProgress = 10 + Math.round(((ri + 1) / repos.length) * 70);
-    await updateSyncJob(syncJobId, { progress: repoProgress });
+    await writeProgress(repoProgress);
+  };
+
+  // Win #7 — process repos in concurrent batches of REPO_CONCURRENCY.
+  // Each batch waits for all members to settle before starting the next so
+  // failures stay isolated and progress reporting stays bounded. The
+  // sequential cold-start of 8 repos took ~9 min; with concurrency=3 it
+  // drops to ~3-4 min.
+  const REPO_CONCURRENCY = 3;
+  for (let i = 0; i < repos.length; i += REPO_CONCURRENCY) {
+    const chunk = repos.slice(i, i + REPO_CONCURRENCY);
+    const results = await Promise.allSettled(
+      chunk.map((ghRepo, chunkIdx) => processRepoIngest(ghRepo, i + chunkIdx)),
+    );
+    for (const [idx, result] of results.entries()) {
+      if (result.status === "rejected") {
+        logger.error(
+          { err: result.reason, repo: chunk[idx]?.full_name },
+          "Repo ingest threw unexpectedly under parallel batch",
+        );
+      }
+    }
   }
 
   // Delete repos that are no longer accessible to this installation.

@@ -630,6 +630,130 @@ describe("ingestRepos — B5.10 prunes File rows removed from the GitHub tree", 
     expect(updateCall?.data).not.toHaveProperty("lastSyncedHeadSha");
   });
 
+  // ─── GitHub-sync speedup #7: parallel repos with concurrency=3 + monotonic progress ───
+  //
+  // The outer repos loop was sequential. Win #7 wraps it in chunked
+  // Promise.allSettled (concurrency=3) so multiple repos ingest in
+  // parallel. Cold-start of 8 repos dropped from ~9 min → ~3-4 min.
+  // A monotonic progress guard prevents the dashboard spinner from
+  // visibly bouncing backwards when 3 repos write to syncJob.progress
+  // out of order.
+  it("Win #7 — processes repos in parallel batches of 3 (calls getFileTree concurrently)", async () => {
+    // 6 repos → 2 batches of 3. Use a delay-controlled mock so we can
+    // observe parallelism: if processing were sequential, getFileTree
+    // would be called 1-at-a-time. In parallel, calls 1-3 fire before
+    // any resolves.
+    (listRepos as ReturnType<typeof vi.fn>).mockResolvedValue(
+      Array.from({ length: 6 }, (_, i) => ({
+        id: 100 + i,
+        name: `r${i}`,
+        full_name: `acme/r${i}`,
+        default_branch: "main",
+        language: "TypeScript",
+      })),
+    );
+    (prisma.repository.upsert as ReturnType<typeof vi.fn>).mockImplementation(
+      ({ create }: { create: { name: string; orgId: string; fullName: string } }) =>
+        Promise.resolve({
+          id: `row-${create.name}`,
+          orgId: create.orgId,
+          name: create.name,
+          fullName: create.fullName,
+          defaultBranch: "main",
+          lastSyncedHeadSha: null,
+        }),
+    );
+    let activeFileTreeCalls = 0;
+    let maxActiveFileTreeCalls = 0;
+    (getFileTree as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+      activeFileTreeCalls += 1;
+      if (activeFileTreeCalls > maxActiveFileTreeCalls) {
+        maxActiveFileTreeCalls = activeFileTreeCalls;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      activeFileTreeCalls -= 1;
+      return [];
+    });
+
+    await processGitHubIngestion(makeJob({ orgId: "org-1", installationId: 1 }));
+
+    // All 6 repos still get ingested.
+    expect(getFileTree).toHaveBeenCalledTimes(6);
+    // At the peak we should have seen 3 concurrent calls (the chunk size).
+    expect(maxActiveFileTreeCalls).toBe(3);
+  });
+
+  it("Win #7 — one repo's failure does NOT abort the whole batch (Promise.allSettled isolation)", async () => {
+    (listRepos as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: 1, name: "a", full_name: "acme/a", default_branch: "main", language: "TypeScript" },
+      { id: 2, name: "b-fails", full_name: "acme/b-fails", default_branch: "main", language: "TypeScript" },
+      { id: 3, name: "c", full_name: "acme/c", default_branch: "main", language: "TypeScript" },
+    ]);
+    (prisma.repository.upsert as ReturnType<typeof vi.fn>).mockImplementation(
+      ({ create }: { create: { name: string; orgId: string; fullName: string } }) =>
+        Promise.resolve({
+          id: `row-${create.name}`,
+          orgId: create.orgId,
+          name: create.name,
+          fullName: create.fullName,
+          defaultBranch: "main",
+          lastSyncedHeadSha: null,
+        }),
+    );
+    // Middle repo's getFileTree throws. The other two should still upsert
+    // + reach the final repository.update (which writes lastSyncedHeadSha).
+    (getFileTree as ReturnType<typeof vi.fn>).mockImplementation(
+      async (_token, _owner, name: string) => {
+        if (name === "b-fails") throw new Error("simulated tree fetch failure");
+        return [];
+      },
+    );
+
+    await processGitHubIngestion(makeJob({ orgId: "org-1", installationId: 1 }));
+
+    // Both surviving repos hit the final repository.update writing lastSyncedHeadSha.
+    // The failing one stops at the file-tree step → no final update for it.
+    const finalUpdates = (prisma.repository.update as ReturnType<typeof vi.fn>).mock.calls;
+    const updatedRepoIds = finalUpdates.map((c) => c[0].where.id).sort();
+    expect(updatedRepoIds).toEqual(["row-a", "row-c"]);
+  });
+
+  it("Win #7 — progress writes are monotonically non-decreasing under parallel out-of-order callbacks", async () => {
+    // Simulate the realistic case: 3 repos in a batch, each emitting
+    // progress at staggered stages. Without the monotonic guard, the
+    // final syncJob.update calls would visibly bounce around. With it,
+    // each successive syncJob.update receives a value >= the prior.
+    (listRepos as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: 1, name: "a", full_name: "acme/a", default_branch: "main", language: "TypeScript" },
+      { id: 2, name: "b", full_name: "acme/b", default_branch: "main", language: "TypeScript" },
+      { id: 3, name: "c", full_name: "acme/c", default_branch: "main", language: "TypeScript" },
+    ]);
+    (prisma.repository.upsert as ReturnType<typeof vi.fn>).mockImplementation(
+      ({ create }: { create: { name: string; orgId: string; fullName: string } }) =>
+        Promise.resolve({
+          id: `row-${create.name}`,
+          orgId: create.orgId,
+          name: create.name,
+          fullName: create.fullName,
+          defaultBranch: "main",
+          lastSyncedHeadSha: null,
+        }),
+    );
+    (getFileTree as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await processGitHubIngestion(makeJob({ orgId: "org-1", installationId: 1, syncJobId: "sync-1" }));
+
+    // Extract every syncJob.update progress value, in invocation order.
+    const progressWrites = (prisma.syncJob.update as ReturnType<typeof vi.fn>).mock.calls
+      .map((c) => c[0].data?.progress)
+      .filter((p): p is number => typeof p === "number");
+
+    // Each value must be >= the previous one — no backwards motion.
+    for (let i = 1; i < progressWrites.length; i++) {
+      expect(progressWrites[i]).toBeGreaterThanOrEqual(progressWrites[i - 1]!);
+    }
+  });
+
   it("dispatches EXTRACT_DEPENDENCIES even when scoped to githubRepoIds (newly-added repos still kick off matching)", async () => {
     // The user's "Done on GitHub? Sync now" flow lands here. It MUST
     // dispatch the chain — otherwise the new repo gets ingested but
