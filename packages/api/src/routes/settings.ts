@@ -58,8 +58,15 @@ const championSchema = z.object({
 // is bounded to keep accidental "10x your bill" misclicks rare. Trust note:
 // `docBodyToLLM` is a NEW outbound data class, NOT folded into noLLMMode —
 // see schema comment at OrganizationSettings.docBodyToLLM.
+//
+// Win #23 — the UI surfaces an "Unlimited" toggle for operators who
+// explicitly want no drafter cap (e.g. pilot orgs, internal dogfooding).
+// The sentinel value `BUDGET_UNLIMITED_SENTINEL` is what the API stores
+// when the toggle is on. The MAX is set just above the sentinel so a
+// typo in a regular limit (1_000_001) is still rejected.
 const LLM_FEATURES_BUDGET_MIN = 0;
-const LLM_FEATURES_BUDGET_MAX = 1_000_000;
+export const BUDGET_UNLIMITED_SENTINEL = 2_000_000_000;
+const LLM_FEATURES_BUDGET_MAX = BUDGET_UNLIMITED_SENTINEL;
 // K3 — body-cap guardrails. Floor at 10KB so a typo of "100" doesn't
 // silently abstain every drafter run. Ceiling at 500KB to keep Claude
 // prompt costs bounded — beyond this, per-paragraph drafter mode (L3)

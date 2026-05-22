@@ -280,12 +280,26 @@ describe("PUT /api/v1/settings/llm-features (D1)", () => {
     await app.close();
   });
 
-  it("rejects a wildly oversized drafterTokenBudgetPerHour (Zod bound)", async () => {
+  // Win #23 — the budget cap was raised to BUDGET_UNLIMITED_SENTINEL
+  // (2_000_000_000) to support the "Unlimited" UI toggle. Anything
+  // OVER the sentinel is still rejected; values at-or-below pass.
+  it("accepts the BUDGET_UNLIMITED_SENTINEL (2_000_000_000) — Win #23 'Unlimited' toggle", async () => {
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({
       method: "PUT",
       url: "/api/v1/settings/llm-features",
-      payload: { drafterTokenBudgetPerHour: 999_999_999 },
+      payload: { drafterTokenBudgetPerHour: 2_000_000_000 },
+    });
+    expect(res.statusCode).toBe(200);
+    await app.close();
+  });
+
+  it("rejects a budget above the sentinel cap (Zod bound)", async () => {
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "PUT",
+      url: "/api/v1/settings/llm-features",
+      payload: { drafterTokenBudgetPerHour: 2_000_000_001 },
     });
     expect(res.statusCode).toBe(400);
     await app.close();
