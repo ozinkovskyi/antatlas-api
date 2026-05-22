@@ -314,4 +314,28 @@ describe("stripTrailingSourcesFooters — Win #28", () => {
     const body = "<p>x</p>\n\nSources: events=[], signals=[]";
     expect(stripTrailingSourcesFooters(body)).toBe("<p>x</p>");
   });
+
+  // Win #28 follow-up — Confluence storage format wraps plain text in
+  // <p> tags. When we publish `...\n\nSources: ...`, Confluence stores it
+  // as `<p>Sources: ...</p>`. The next fetch returns the wrapped form
+  // and the original strip regex (anchored on \s*$) missed it.
+  it("strips <p>-wrapped Sources footers (Confluence storage format)", () => {
+    const body = "<p>Body content.</p><p>Sources: events=[d0a6cd32-1050-4181-95a9-8a3affc1d4fa], signals=[]</p>";
+    expect(stripTrailingSourcesFooters(body)).toBe("<p>Body content.</p>");
+  });
+
+  it("strips multiple <p>-wrapped Sources footers stacked at the end", () => {
+    const body = "<p>Body.</p><p>Sources: events=[e1], signals=[]</p><p>Sources: events=[e2], signals=[s1]</p>";
+    expect(stripTrailingSourcesFooters(body)).toBe("<p>Body.</p>");
+  });
+
+  it("strips mixed bare + <p>-wrapped Sources footers", () => {
+    const body = "<p>Body.</p>\n\nSources: events=[e1], signals=[]<p>Sources: events=[e2], signals=[]</p>";
+    expect(stripTrailingSourcesFooters(body)).toBe("<p>Body.</p>");
+  });
+
+  it("strips <p>-wrapped Sources with attributes (Confluence may add data-… attrs)", () => {
+    const body = '<p>Body.</p><p data-foo="bar">Sources: events=[e1], signals=[]</p>';
+    expect(stripTrailingSourcesFooters(body)).toBe("<p>Body.</p>");
+  });
 });

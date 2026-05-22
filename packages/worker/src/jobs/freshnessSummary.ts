@@ -139,11 +139,19 @@ export function appendSourcesFooter(body: string, input: SummaryInput): string {
  *
  *  Why we need this even though `appendSourcesFooter` already strips one
  *  line: when previous publishes leaked footers (legacy data), there can
- *  be N accumulated lines. Loop until idempotent. */
+ *  be N accumulated lines. Loop until idempotent.
+ *
+ *  Win #28 follow-up: the regex must also handle Confluence's `<p>` wrap.
+ *  When we write a body ending in plain-text `\n\nSources: …`, Confluence
+ *  storage format wraps it as `<p>Sources: …</p>` on persist. The next
+ *  fetch returns the wrapped form. Without the `<p>` allowance the
+ *  trailing strip missed it, the new drafter run preserved the wrapped
+ *  line, and another Sources line appeared in the published page. */
 export function stripTrailingSourcesFooters(body: string): string {
+  const trailingSourcesRe = /\n*(?:<p[^>]*>\s*)?Sources:\s*events=\[[^\]]*\],\s*signals=\[[^\]]*\]\s*(?:<\/p>)?\s*$/i;
   let prev = body;
   while (true) {
-    const next = prev.replace(/\n*Sources:\s*events=\[[^\]]*\],\s*signals=\[[^\]]*\]\s*$/i, "").trimEnd();
+    const next = prev.replace(trailingSourcesRe, "").trimEnd();
     if (next === prev) return prev;
     prev = next;
   }
