@@ -302,6 +302,22 @@ async function runIngest(job: Job<IngestConfluencePayload>, partialErrors: Parti
           // after the upsert succeeds so we don't reference a DB id that
           // doesn't exist.
           const pageIsChanged = isNew || digest !== null;
+          // 2026-05-21 — monotonic lastUpdatedAt update. Previously
+          // unconditional, which let Confluence's `version.createdAt`
+          // walk backwards over a recently-bumped local value (from a
+          // mark-updated click or a writeback's after-publish bump
+          // that landed BEFORE Confluence's ingest of the new version).
+          // Now: only write lastUpdatedAt when Confluence's value is
+          // strictly newer than what we have. `versionChanged` (line
+          // ~252) already encodes exactly this condition.
+          //
+          // Side-effect: admin reverts in Confluence still propagate
+          // because Confluence stamps the revert as a NEW revision
+          // (newer version.createdAt). The only thing this guard
+          // prevents is regression to a value we already know is
+          // stale relative to local state.
+          const lastUpdatedAtUpdate =
+            versionChanged && lastUpdatedAt ? { lastUpdatedAt } : {};
           const dbPage = await prisma.confluencePage.upsert({
             where: { spaceId_confluencePageId: { spaceId: dbSpace.id, confluencePageId: page.id } },
             create: {
@@ -316,7 +332,7 @@ async function runIngest(job: Job<IngestConfluencePayload>, partialErrors: Parti
             },
             update: {
               title: page.title,
-              lastUpdatedAt,
+              ...lastUpdatedAtUpdate,
               parentPageId: page.parentId,
               status: page.status,
               ...(digest

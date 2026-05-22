@@ -109,6 +109,8 @@ export type WriteProposalDraftOutcome =
         | "version-conflict"
         | "auth-failed"
         | "rate-limited"
+        | "publish-did-not-advance"
+        | "verify-failed"
         | `validation-failed:${number}`
         | `target-state-blocked:${"draft" | "archived" | "trashed"}`;
     }
@@ -217,6 +219,68 @@ export async function writeProposalDraftToConfluence(
 
   // 7. Branch on outcome.
   if (writeResult.kind === "ok") {
+    // 2026-05-21 — post-publish version-advance verification.
+    //
+    // Confluence's HTTP 200 on the PUT does NOT guarantee that the
+    // published page actually advanced. Observed failure modes:
+    //   1. Worker process holding stale `updatePage` code that sends
+    //      `status: "draft"` → Confluence stores a draft revision on
+    //      top of the published page, version.when is unchanged.
+    //   2. An existing draft revision routes our `status: "current"`
+    //      PUT to the draft anyway (Confluence's documented behavior).
+    //   3. Future Confluence regressions where the API silently
+    //      downgrades a publish for compliance / page-state / etc.
+    //
+    // Single GET right after the PUT and compare versions. Cost is one
+    // round-trip (~50ms). Without this, the prior bug class can recur
+    // any time the writeback path drifts from "status: current" or any
+    // time Confluence routes elsewhere.
+    const verification = await ctx.confluence.getCurrentPageVersion(
+      auth.cloudId,
+      proposal.docSource.externalId,
+      auth.token,
+    );
+    const advanced =
+      verification.ok && verification.version > writeResult.versionBeforePut;
+    if (!advanced) {
+      const reason = verification.ok
+        ? `publish-did-not-advance:from-${writeResult.versionBeforePut}-to-${verification.version}`
+        : `verify-failed:${verification.status}`;
+      await ctx.prisma.docUpdateProposal.update({
+        where: { id: proposalId },
+        data: {
+          status: "open",
+          applyingAt: null,
+          applyError: verification.ok ? "publish-did-not-advance" : "verify-failed",
+          applyErrorDetail:
+            "Confluence accepted the request but the published version did not advance — likely a draft revision was created instead of publishing live. Open the page in Confluence and resolve any existing draft, then try Approve again.",
+        },
+      });
+      await writeAuditRow(ctx, {
+        orgId: proposal.orgId,
+        proposalId,
+        resource: proposal.docSource.externalId,
+        bytes: proposal.draftBody.length,
+        durationMs: Date.now() - start,
+        result: "error",
+        errorMessage: reason,
+      });
+      ctx.logger.error(
+        {
+          proposalId,
+          versionBeforePut: writeResult.versionBeforePut,
+          versionAfterPut: verification.ok ? verification.version : null,
+          verifyStatus: verification.ok ? null : verification.status,
+        },
+        "writeback.publish-did-not-advance",
+      );
+      return {
+        kind: "open",
+        proposalId,
+        reason: verification.ok ? "publish-did-not-advance" : "verify-failed",
+      };
+    }
+
     const webuiPath = writeResult.response.body?._links.webui ?? "";
     const link = webuiPath ? `${auth.siteUrl}/wiki${webuiPath}` : "";
     await ctx.prisma.docUpdateProposal.update({
@@ -451,7 +515,17 @@ export async function writeProposalDraftToConfluence(
 // ──────────────────────────────────────────────────────────────────────
 
 type AttemptOutcome =
-  | { kind: "ok"; response: { status: number; body: { id: string; title: string; _links: { webui: string } } | null } }
+  | {
+      kind: "ok";
+      response: { status: number; body: { id: string; title: string; _links: { webui: string } } | null };
+      // 2026-05-21 — captured for the post-publish version-advance
+      // verification. The published page's `version.number` BEFORE the
+      // PUT — the writeback should observe this advance to N+1 after a
+      // successful publish. If not, Confluence accepted the PUT but
+      // didn't actually publish (e.g. worker writing drafts on stale
+      // code, Confluence quietly routing to a draft, etc.).
+      versionBeforePut: number;
+    }
   | { kind: "deleted"; status: number; errorBody: string | null }
   | { kind: "version-conflict"; status: number; errorBody: string | null }
   | { kind: "auth-failed"; status: number; errorBody: string | null }
@@ -524,7 +598,11 @@ async function attemptWrite(params: {
   );
 
   if (writeResult.ok) {
-    return { kind: "ok", response: { status: writeResult.status, body: writeResult.body } };
+    return {
+      kind: "ok",
+      response: { status: writeResult.status, body: writeResult.body },
+      versionBeforePut: versionResult.version,
+    };
   }
 
   // Concurrent edit raced us — refetch once and retry.

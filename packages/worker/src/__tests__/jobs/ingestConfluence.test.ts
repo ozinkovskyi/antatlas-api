@@ -318,6 +318,281 @@ describe("ingestConfluence — version-changed short-circuit (bug #1)", () => {
     expect(lastCallData.syncError).toBe("ingest failed");
   });
 
+  // 2026-05-21 — monotonic lastUpdatedAt update. Without this, an ingest
+  // run that finds Confluence reporting an OLDER version.createdAt than
+  // we have locally (e.g. after a mark-updated bump or an after-publish
+  // bump that landed BEFORE Confluence's view caught up) would walk the
+  // dashboard backwards into stale. The guard: only include
+  // `lastUpdatedAt` in the upsert UPDATE payload when Confluence's
+  // value is strictly newer.
+  describe("monotonic lastUpdatedAt update (2026-05-21)", () => {
+    it("UPDATE: includes lastUpdatedAt when Confluence's version.createdAt > local", async () => {
+      // Local = Apr 20, upstream = Apr 22 → newer → write through.
+      (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+        {
+          id: "p-1",
+          title: "Onboarding",
+          status: "current",
+          version: { number: 3, createdAt: "2026-04-22T00:00:00.000Z" },
+          _links: { webui: "/spaces/ENG/pages/p-1/Onboarding" },
+        },
+      ]);
+      (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+        {
+          confluencePageId: "p-1",
+          contentHash: "stale-hash",
+          lastUpdatedAt: new Date("2026-04-20T00:00:00.000Z"),
+        },
+      ]);
+
+      await process(makeJob({ orgId: "org-1" }));
+
+      const upsertCall = (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0] as {
+        update: { lastUpdatedAt?: Date };
+      };
+      expect(upsertCall.update.lastUpdatedAt).toEqual(new Date("2026-04-22T00:00:00.000Z"));
+    });
+
+    it("UPDATE: OMITS lastUpdatedAt when Confluence's version.createdAt < local (would walk backwards)", async () => {
+      // Local = Apr 22 (recently bumped), upstream = Apr 20 (stale view).
+      // The whole point of the guard: don't overwrite a fresher local
+      // value with stale upstream data.
+      (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+        {
+          id: "p-1",
+          title: "Onboarding",
+          status: "current",
+          version: { number: 3, createdAt: "2026-04-20T00:00:00.000Z" },
+          _links: { webui: "/spaces/ENG/pages/p-1/Onboarding" },
+        },
+      ]);
+      (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+        {
+          confluencePageId: "p-1",
+          contentHash: "hash-1",
+          lastUpdatedAt: new Date("2026-04-22T00:00:00.000Z"),
+        },
+      ]);
+
+      await process(makeJob({ orgId: "org-1" }));
+
+      const upsertCall = (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0] as {
+        update: { lastUpdatedAt?: Date; title?: string };
+      };
+      // lastUpdatedAt NOT in update payload → DB keeps the existing local
+      // value. Other fields (title) still flow through.
+      expect(upsertCall.update.lastUpdatedAt).toBeUndefined();
+      expect(upsertCall.update.title).toBe("Onboarding");
+    });
+
+    it("UPDATE: OMITS lastUpdatedAt when Confluence's value EQUALS local (idempotent re-ingest)", async () => {
+      const SAME = "2026-04-22T00:00:00.000Z";
+      (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+        {
+          id: "p-1",
+          title: "Onboarding",
+          status: "current",
+          version: { number: 3, createdAt: SAME },
+          _links: { webui: "/spaces/ENG/pages/p-1/Onboarding" },
+        },
+      ]);
+      (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+        {
+          confluencePageId: "p-1",
+          contentHash: "hash-1",
+          lastUpdatedAt: new Date(SAME),
+        },
+      ]);
+
+      await process(makeJob({ orgId: "org-1" }));
+
+      const upsertCall = (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0] as {
+        update: { lastUpdatedAt?: Date };
+      };
+      // versionChanged is strictly `>`, so equal values DO omit the
+      // update — the row was already at this timestamp, the write is
+      // redundant.
+      expect(upsertCall.update.lastUpdatedAt).toBeUndefined();
+    });
+
+    it("CREATE: brand-new page (no existing row) ALWAYS sets lastUpdatedAt", async () => {
+      // No monotonicity to evaluate when there's nothing to compare
+      // against. The create branch is unchanged.
+      (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+        {
+          id: "p-new",
+          title: "Onboarding",
+          status: "current",
+          version: { number: 1, createdAt: "2026-04-20T00:00:00.000Z" },
+          _links: { webui: "/spaces/ENG/pages/p-new/Onboarding" },
+        },
+      ]);
+      (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+      (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+      await process(makeJob({ orgId: "org-1" }));
+
+      const upsertCall = (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0] as {
+        create: { lastUpdatedAt?: Date };
+      };
+      expect(upsertCall.create.lastUpdatedAt).toEqual(new Date("2026-04-20T00:00:00.000Z"));
+    });
+
+    it("UPDATE: even when content hash changed, lastUpdatedAt is still gated by monotonicity", async () => {
+      // Defense-in-depth: a content change is independent of timestamp
+      // direction. If Confluence reports an older version.createdAt but
+      // a different body (unusual but possible mid-republish), we still
+      // refuse to walk the timestamp backwards. Content fields update;
+      // lastUpdatedAt does not.
+      (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+        {
+          id: "p-1",
+          title: "Onboarding",
+          status: "current",
+          version: { number: 3, createdAt: "2026-04-20T00:00:00.000Z" },
+          _links: { webui: "/spaces/ENG/pages/p-1/Onboarding" },
+        },
+      ]);
+      // Stale local hash so versionChanged is FALSE (timestamps equal/older)
+      // but content might still differ. We expect lastUpdatedAt to be
+      // omitted from update regardless of contentHash flow.
+      (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+        {
+          confluencePageId: "p-1",
+          contentHash: "old-hash",
+          lastUpdatedAt: new Date("2026-05-21T00:00:00.000Z"), // way newer
+        },
+      ]);
+
+      await process(makeJob({ orgId: "org-1" }));
+
+      const upsertCall = (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0] as {
+        update: { lastUpdatedAt?: Date };
+      };
+      expect(upsertCall.update.lastUpdatedAt).toBeUndefined();
+    });
+
+    it("UPDATE: title, parentPageId, status still update even when lastUpdatedAt is gated", async () => {
+      // Defense-in-depth: a future refactor might accidentally put
+      // EVERYTHING behind versionChanged. Confluence reports older
+      // timestamp + new title → we must still update the title.
+      (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+        {
+          id: "p-1",
+          title: "RENAMED Onboarding",
+          status: "current",
+          version: { number: 3, createdAt: "2026-04-20T00:00:00.000Z" },
+          parentId: "parent-new",
+          _links: { webui: "/spaces/ENG/pages/p-1/Onboarding" },
+        },
+      ]);
+      (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+        {
+          confluencePageId: "p-1",
+          contentHash: "hash-1",
+          lastUpdatedAt: new Date("2026-05-01T00:00:00.000Z"), // newer than upstream
+        },
+      ]);
+
+      await process(makeJob({ orgId: "org-1" }));
+
+      const upsertCall = (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0] as {
+        update: {
+          title?: string;
+          parentPageId?: string | null;
+          status?: string;
+          lastUpdatedAt?: Date;
+        };
+      };
+      // Timestamp gated.
+      expect(upsertCall.update.lastUpdatedAt).toBeUndefined();
+      // Other fields flow through.
+      expect(upsertCall.update.title).toBe("RENAMED Onboarding");
+      expect(upsertCall.update.parentPageId).toBe("parent-new");
+      expect(upsertCall.update.status).toBe("current");
+    });
+
+    it("MIXED BATCH: each page is evaluated independently — forward + backward in same chunk", async () => {
+      // Two pages in one chunk. p-forward has older local → upstream
+      // wins. p-backward has newer local → guard blocks. The guard
+      // must NOT leak state across pages.
+      (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+        {
+          id: "p-forward",
+          title: "Forward",
+          status: "current",
+          version: { number: 2, createdAt: "2026-04-22T00:00:00.000Z" },
+          _links: { webui: "/spaces/ENG/pages/p-forward/Forward" },
+        },
+        {
+          id: "p-backward",
+          title: "Backward",
+          status: "current",
+          version: { number: 5, createdAt: "2026-04-20T00:00:00.000Z" },
+          _links: { webui: "/spaces/ENG/pages/p-backward/Backward" },
+        },
+      ]);
+      (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+        {
+          confluencePageId: "p-forward",
+          contentHash: "h",
+          lastUpdatedAt: new Date("2026-04-20T00:00:00.000Z"), // older — should update
+        },
+        {
+          confluencePageId: "p-backward",
+          contentHash: "h",
+          lastUpdatedAt: new Date("2026-05-01T00:00:00.000Z"), // newer — should NOT update
+        },
+      ]);
+
+      await process(makeJob({ orgId: "org-1" }));
+
+      const calls = (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mock.calls as Array<
+        [{ where: { spaceId_confluencePageId: { confluencePageId: string } }; update: { lastUpdatedAt?: Date } }]
+      >;
+      const forwardCall = calls.find((c) => c[0].where.spaceId_confluencePageId.confluencePageId === "p-forward");
+      const backwardCall = calls.find((c) => c[0].where.spaceId_confluencePageId.confluencePageId === "p-backward");
+
+      expect(forwardCall).toBeDefined();
+      expect(backwardCall).toBeDefined();
+      // Forward: newer upstream → write through.
+      expect(forwardCall![0].update.lastUpdatedAt).toEqual(new Date("2026-04-22T00:00:00.000Z"));
+      // Backward: older upstream → omitted.
+      expect(backwardCall![0].update.lastUpdatedAt).toBeUndefined();
+    });
+
+    it("UPDATE: missing upstream version.createdAt → lastUpdatedAt omitted (defensive)", async () => {
+      // Pathological Confluence response without version.createdAt
+      // (older API, malformed mock, etc.). Without `lastUpdatedAt` to
+      // compare, we can't even construct the comparison — the guard
+      // must omit safely rather than writing `undefined` (which would
+      // null the DB column or throw).
+      (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+        {
+          id: "p-1",
+          title: "Onboarding",
+          status: "current",
+          version: { number: 3 }, // no createdAt
+          _links: { webui: "/spaces/ENG/pages/p-1/Onboarding" },
+        },
+      ]);
+      (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+        {
+          confluencePageId: "p-1",
+          contentHash: "h",
+          lastUpdatedAt: new Date("2026-04-20T00:00:00.000Z"),
+        },
+      ]);
+
+      await process(makeJob({ orgId: "org-1" }));
+
+      const upsertCall = (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mock.calls[0]![0] as {
+        update: { lastUpdatedAt?: Date };
+      };
+      expect(upsertCall.update.lastUpdatedAt).toBeUndefined();
+    });
+  });
+
   it("content-hash short-circuit: same hash after fetch suppresses contentHash + structuralFingerprint columns from upsert", async () => {
     // Version DID change upstream, so we DO fetch — but the body turns out
     // identical. The fetched contentHash matches stored, so the upsert payload

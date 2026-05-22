@@ -81,6 +81,15 @@ class FakePrisma {
 }
 
 class FakeConfluence implements ConfluenceWriter {
+  // The fake models real Confluence semantics: `version` is shared state
+  // — a successful updatePage increments it, and subsequent
+  // getCurrentPageVersion calls observe the new value. This makes the
+  // 2026-05-21 post-publish version-advance verification work naturally
+  // in the default happy-path tests. Specific tests that want to
+  // simulate "publish didn't advance" override updatePage to NOT
+  // increment, or override getCurrentPageVersion directly.
+  publishedVersion = 5;
+
   getValidToken = vi.fn(async (_orgId: string) => ({
     token: "tok",
     cloudId: "cloud-1",
@@ -88,7 +97,12 @@ class FakeConfluence implements ConfluenceWriter {
   }));
 
   getCurrentPageVersion = vi.fn(async (_cloudId: string, _pageId: string, _token: string) => {
-    return { ok: true as const, version: 5, title: "API Reference", pageStatus: "current" as const };
+    return {
+      ok: true as const,
+      version: this.publishedVersion,
+      title: "API Reference",
+      pageStatus: "current" as const,
+    };
   });
 
   // A2.b — default: no existing draft revision. Individual tests
@@ -107,6 +121,9 @@ class FakeConfluence implements ConfluenceWriter {
     _token: string,
     _options?: { versionMessage?: string; throwOnError?: boolean },
   ) => {
+    // Successful publish: advance the version. Mirrors real Confluence
+    // behavior where a `status: "current"` PUT bumps version.number.
+    this.publishedVersion += 1;
     return {
       ok: true,
       status: 200,
@@ -346,11 +363,18 @@ describe("writeProposalDraftToConfluence — error branches (F1)", () => {
     const cf = new FakeConfluence();
     cf.updatePage
       .mockResolvedValueOnce({ ok: false, status: 409, body: null, errorBody: "conflict" })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        body: { id: "page-1", title: "T", _links: { webui: "/spaces/X/pages/page-1" } },
-        errorBody: null,
+      .mockImplementationOnce(async () => {
+        // Simulate the real-Confluence side effect of the second PUT
+        // (which Confluence treats as the actual publish): version
+        // advances. Without this, the post-publish verification would
+        // see no advance and flip the proposal back to open.
+        cf.publishedVersion += 1;
+        return {
+          ok: true,
+          status: 200,
+          body: { id: "page-1", title: "T", _links: { webui: "/spaces/X/pages/page-1" } },
+          errorBody: null,
+        };
       });
     prisma.proposalsById.set("prop-1", makeProposal());
 
@@ -836,5 +860,339 @@ describe("writeProposalDraftToConfluence — after-publish freshness recompute",
       new Date("2026-05-13T12:00:00Z"),
     );
     expect(enqueueComputeFreshness).toHaveBeenCalledTimes(1);
+  });
+});
+
+// 2026-05-21 — post-publish version-advance verification. The writeback
+// MUST NOT trust Confluence's 200 alone — observed failure modes include
+// worker on stale code writing drafts, Confluence routing PUTs to an
+// existing draft, etc. After the PUT, we re-fetch the page and compare
+// version.number. If it didn't advance, flip the proposal back to open.
+describe("writeProposalDraftToConfluence — post-publish version-advance verification", () => {
+  function seedReady(prisma: FakePrisma): void {
+    prisma.proposalsById.set("prop-1", makeProposal());
+    prisma.pagesByDocSourceId.set("ds-1", {
+      id: "page-internal-1",
+      docSourceId: "ds-1",
+      lastUpdatedAt: new Date("2026-04-07T11:00:00Z"),
+    });
+  }
+
+  it("happy path: version advanced AFTER the PUT → proposal applied normally", async () => {
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    seedReady(prisma);
+
+    const out = await writeProposalDraftToConfluence(makeCtx(prisma, cf), "prop-1");
+
+    expect(out.kind).toBe("applied");
+    // updatePage was called once → publishedVersion incremented 5→6.
+    expect(cf.publishedVersion).toBe(6);
+    // getCurrentPageVersion called TWICE: once pre-PUT inside
+    // attemptWrite, once post-PUT for verification.
+    expect(cf.getCurrentPageVersion).toHaveBeenCalledTimes(2);
+    // Proposal was marked applied.
+    expect(prisma.proposalsById.get("prop-1")?.status).toBe("applied");
+    // Page lastUpdatedAt bumped (the after-publish optimization fires).
+    expect(prisma.pageUpdates.length).toBe(1);
+  });
+
+  it("publish-did-not-advance: version is SAME after PUT → flips proposal back to open + no bump", async () => {
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    seedReady(prisma);
+    // Simulate "Confluence accepted the PUT but didn't actually publish"
+    // — e.g. worker on stale code wrote a draft, or Confluence routed
+    // the PUT to an existing draft. updatePage returns 200 but does NOT
+    // advance publishedVersion.
+    cf.updatePage.mockImplementationOnce(async (_cloudId, pageId, title) => {
+      // NO publishedVersion bump.
+      return {
+        ok: true,
+        status: 200,
+        body: { id: pageId, title, _links: { webui: `/pages/resumedraft.action?draftId=${pageId}` } },
+        errorBody: null,
+      };
+    });
+
+    const out = await writeProposalDraftToConfluence(makeCtx(prisma, cf), "prop-1");
+
+    expect(out.kind).toBe("open");
+    if (out.kind === "open") expect(out.reason).toBe("publish-did-not-advance");
+
+    // Proposal must NOT be marked applied.
+    const final = prisma.proposalsById.get("prop-1");
+    expect(final?.status).toBe("open");
+    expect(final?.applyError).toBe("publish-did-not-advance");
+    expect(final?.applyErrorDetail).toMatch(/draft revision/);
+
+    // Page lastUpdatedAt must NOT be bumped — the publish didn't happen.
+    expect(prisma.pageUpdates.length).toBe(0);
+
+    // Audit row recorded with error result + descriptive errorMessage.
+    expect(prisma.audits).toHaveLength(1);
+    expect(prisma.audits[0]?.result).toBe("error");
+    expect(String(prisma.audits[0]?.errorMessage)).toContain("publish-did-not-advance");
+  });
+
+  it("publish-did-not-advance: version went BACKWARDS (defensive) → same behavior as same-version", async () => {
+    // Pathological: Confluence reports a smaller version after the PUT.
+    // Should never happen, but `version > before` strictly catches it.
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    seedReady(prisma);
+    cf.updatePage.mockImplementationOnce(async (_cloudId, pageId, title) => {
+      // Push the published version BACKWARDS to 4 (was 5 going in).
+      cf.publishedVersion = 4;
+      return {
+        ok: true,
+        status: 200,
+        body: { id: pageId, title, _links: { webui: "/x" } },
+        errorBody: null,
+      };
+    });
+
+    const out = await writeProposalDraftToConfluence(makeCtx(prisma, cf), "prop-1");
+
+    expect(out.kind).toBe("open");
+    if (out.kind === "open") expect(out.reason).toBe("publish-did-not-advance");
+    expect(prisma.pageUpdates.length).toBe(0);
+  });
+
+  it("verify-failed: post-PUT GET fails (network) → flips proposal to open with verify-failed error", async () => {
+    // Ambiguous case: we don't know if the publish landed because we
+    // can't read its current state. Treat as "didn't apply" — safer
+    // to require the user to retry than to mark a maybe-failed publish
+    // as applied.
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    seedReady(prisma);
+    // First call: pre-PUT version. Second call: simulate failure.
+    cf.getCurrentPageVersion
+      .mockResolvedValueOnce({ ok: true, version: 5, title: "T", pageStatus: "current" })
+      .mockResolvedValueOnce({ ok: false, status: 503 });
+
+    const out = await writeProposalDraftToConfluence(makeCtx(prisma, cf), "prop-1");
+
+    expect(out.kind).toBe("open");
+    if (out.kind === "open") expect(out.reason).toBe("verify-failed");
+
+    const final = prisma.proposalsById.get("prop-1");
+    expect(final?.applyError).toBe("verify-failed");
+    expect(prisma.pageUpdates.length).toBe(0);
+
+    expect(prisma.audits).toHaveLength(1);
+    expect(prisma.audits[0]?.result).toBe("error");
+    expect(String(prisma.audits[0]?.errorMessage)).toContain("verify-failed:503");
+  });
+
+  it("audit row captures BOTH versions in the errorMessage for ops debugging", async () => {
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    seedReady(prisma);
+    cf.updatePage.mockImplementationOnce(async (_cloudId, pageId, title) => ({
+      ok: true,
+      status: 200,
+      body: { id: pageId, title, _links: { webui: "/x" } },
+      errorBody: null,
+    }));
+
+    await writeProposalDraftToConfluence(makeCtx(prisma, cf), "prop-1");
+
+    // Format: "publish-did-not-advance:from-5-to-5"
+    expect(String(prisma.audits[0]?.errorMessage)).toMatch(/from-5-to-5/);
+  });
+
+  it("does NOT call enqueueComputeFreshness when the publish didn't advance", async () => {
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    seedReady(prisma);
+    cf.updatePage.mockImplementationOnce(async (_cloudId, pageId, title) => ({
+      ok: true,
+      status: 200,
+      body: { id: pageId, title, _links: { webui: "/x" } },
+      errorBody: null,
+    }));
+    const enqueueComputeFreshness = vi.fn().mockResolvedValue(undefined);
+
+    await writeProposalDraftToConfluence(
+      makeCtx(prisma, cf, { enqueueComputeFreshness }),
+      "prop-1",
+    );
+
+    expect(enqueueComputeFreshness).not.toHaveBeenCalled();
+  });
+
+  it("error branches (auth-failed / 4xx / 5xx) do NOT trigger a verification GET (existing paths untouched)", async () => {
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    seedReady(prisma);
+    cf.updatePage.mockResolvedValueOnce({
+      ok: false,
+      status: 401,
+      body: null,
+      errorBody: "no",
+    });
+
+    await writeProposalDraftToConfluence(makeCtx(prisma, cf), "prop-1");
+
+    // getCurrentPageVersion called ONCE (the pre-PUT one inside
+    // attemptWrite). No verification GET — the PUT failed, nothing to
+    // verify.
+    expect(cf.getCurrentPageVersion).toHaveBeenCalledTimes(1);
+  });
+});
+
+// Deeper assertions on the open branch — pinning every field the user
+// (and the dashboard) will observe after a publish-did-not-advance or
+// verify-failed event. These are the contract surfaces that other code
+// reads (Review queue UI's error chip + retry button, audit downstream
+// analytics, etc.).
+describe("writeProposalDraftToConfluence — open-branch state contract", () => {
+  function seedReady(prisma: FakePrisma): void {
+    prisma.proposalsById.set("prop-1", makeProposal({ status: "applying" }));
+    prisma.pagesByDocSourceId.set("ds-1", {
+      id: "page-internal-1",
+      docSourceId: "ds-1",
+      lastUpdatedAt: new Date("2026-04-07T11:00:00Z"),
+    });
+  }
+
+  it("publish-did-not-advance: full DB state — status=open, applyingAt=null, applyError set, applyErrorDetail set", async () => {
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    seedReady(prisma);
+    cf.updatePage.mockImplementationOnce(async (_cloudId, pageId, title) => ({
+      ok: true,
+      status: 200,
+      body: { id: pageId, title, _links: { webui: "/x" } },
+      errorBody: null,
+    }));
+
+    await writeProposalDraftToConfluence(makeCtx(prisma, cf), "prop-1");
+
+    const final = prisma.proposalsById.get("prop-1");
+    expect(final?.status).toBe("open");
+    expect((final as Record<string, unknown>).applyingAt).toBeNull();
+    expect((final as Record<string, unknown>).applyError).toBe("publish-did-not-advance");
+    expect((final as Record<string, unknown>).applyErrorDetail).toMatch(/draft revision/i);
+    // No appliedAt or confluenceDraftLink — the publish didn't happen.
+    expect((final as Record<string, unknown>).appliedAt).toBeUndefined();
+    expect((final as Record<string, unknown>).confluenceDraftLink).toBeUndefined();
+  });
+
+  it("verify-failed: applyError='verify-failed' (NOT 'publish-did-not-advance') so the UI message differs", async () => {
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    seedReady(prisma);
+    cf.getCurrentPageVersion
+      .mockResolvedValueOnce({ ok: true, version: 5, title: "T", pageStatus: "current" })
+      .mockResolvedValueOnce({ ok: false, status: 503 });
+
+    const out = await writeProposalDraftToConfluence(makeCtx(prisma, cf), "prop-1");
+
+    // Outcome differentiates the two failure modes at the type level
+    // so the runner can log + monitoring can alert on the right one.
+    expect(out.kind).toBe("open");
+    if (out.kind === "open") expect(out.reason).toBe("verify-failed");
+    // applyError matches.
+    expect(prisma.proposalsById.get("prop-1")?.applyError).toBe("verify-failed");
+  });
+
+  it("outcome.reason at the type level distinguishes the two failure modes for callers/runner", async () => {
+    // Run BOTH scenarios in a single test and assert their outcomes
+    // differ. Catches a regression where someone "unifies" the two
+    // branches and loses the discriminant.
+    const cases = [
+      {
+        label: "publish-did-not-advance",
+        setupCf: (cf: FakeConfluence) => {
+          cf.updatePage.mockImplementationOnce(async (_c, pageId, title) => ({
+            ok: true,
+            status: 200,
+            body: { id: pageId, title, _links: { webui: "/x" } },
+            errorBody: null,
+          }));
+        },
+        expectedReason: "publish-did-not-advance" as const,
+      },
+      {
+        label: "verify-failed",
+        setupCf: (cf: FakeConfluence) => {
+          cf.getCurrentPageVersion
+            .mockResolvedValueOnce({ ok: true, version: 5, title: "T", pageStatus: "current" })
+            .mockResolvedValueOnce({ ok: false, status: 503 });
+        },
+        expectedReason: "verify-failed" as const,
+      },
+    ];
+    for (const c of cases) {
+      const prisma = new FakePrisma();
+      const cf = new FakeConfluence();
+      seedReady(prisma);
+      c.setupCf(cf);
+      const out = await writeProposalDraftToConfluence(makeCtx(prisma, cf), "prop-1");
+      expect(out.kind, c.label).toBe("open");
+      if (out.kind === "open") expect(out.reason, c.label).toBe(c.expectedReason);
+    }
+  });
+
+  it("publish-did-not-advance leaves the existing applyErrorDetail surface ON (so the chip renders)", async () => {
+    // The applyErrorDetail string is what the UI shows in the Review
+    // queue's expandable error chip. It must be a complete, actionable
+    // sentence — not a code identifier, not empty.
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    seedReady(prisma);
+    cf.updatePage.mockImplementationOnce(async (_c, pageId, title) => ({
+      ok: true,
+      status: 200,
+      body: { id: pageId, title, _links: { webui: "/x" } },
+      errorBody: null,
+    }));
+
+    await writeProposalDraftToConfluence(makeCtx(prisma, cf), "prop-1");
+
+    const detail = (prisma.proposalsById.get("prop-1") as Record<string, unknown>).applyErrorDetail;
+    expect(typeof detail).toBe("string");
+    expect(String(detail).length).toBeGreaterThan(20);
+    // Must NOT be a code identifier like "publish-did-not-advance".
+    expect(String(detail)).not.toMatch(/^[a-z-]+$/);
+    // Must guide the user to action.
+    expect(String(detail)).toMatch(/(try|approve|resolve|draft)/i);
+  });
+});
+
+// L2 retry contract: a previously-failed publish-did-not-advance
+// proposal that's retried by the user should fully clear its error
+// state on success. Otherwise the chip would persist and the user
+// would think the retry didn't take.
+describe("writeProposalDraftToConfluence — retry clears applyError on success", () => {
+  it("a successful publish CLEARS applyError (so the Review-queue chip disappears)", async () => {
+    const prisma = new FakePrisma();
+    const cf = new FakeConfluence();
+    // Seed a proposal that previously failed verification.
+    prisma.proposalsById.set("prop-1", {
+      ...makeProposal({ status: "applying" }),
+      // The fake proposal row doesn't carry applyError/applyErrorDetail
+      // in its type — but the prisma update IS what we observe. Pinning
+      // the data shape after the second pass: applyError must be null.
+    });
+    prisma.pagesByDocSourceId.set("ds-1", {
+      id: "page-internal-1",
+      docSourceId: "ds-1",
+      lastUpdatedAt: new Date("2026-04-07T11:00:00Z"),
+    });
+
+    // updatePage uses the default fake → publishedVersion advances.
+    await writeProposalDraftToConfluence(makeCtx(prisma, cf), "prop-1");
+
+    // Find the prisma update call that flips status:applied — its data
+    // payload must explicitly null applyError.
+    const appliedUpdate = prisma.updates.find(
+      (u) => (u.data as Record<string, unknown>).status === "applied",
+    );
+    expect(appliedUpdate).toBeDefined();
+    expect((appliedUpdate!.data as Record<string, unknown>).applyError).toBeNull();
   });
 });
