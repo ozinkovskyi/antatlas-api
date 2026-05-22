@@ -131,14 +131,37 @@ function buildCtx(state: MockPrismaState, opts: {
     fetcher: {
       fetchPageBody: opts.fetchPageBody ?? vi.fn(async () => "<p>current body</p>"),
     },
+    // Win #14: Claude now returns a JSON patch document, not a free-text
+    // body. Default mock: a single replace patch that turns "current body"
+    // into "updated body" + the Sources object.
     callClaude: opts.callClaude ?? vi.fn(async () =>
-      "<p>updated body</p>\n\nSources: events=[evt-1], signals=[sig-1]"),
+      JSON.stringify({
+        patches: [{ op: "replace", find: "<p>current body</p>", with: "<p>updated body</p>" }],
+        sources: { events: ["evt-1"], signals: ["sig-1"] },
+      })),
     ledger: opts.ledger ?? new InMemoryTokenLedger(),
     policy: DEFAULT_DRAFTER_POLICY,
     now: opts.now ?? (() => new Date("2026-05-13T12:00:00Z")),
     logger,
   };
   return { ctx, prismaMock, logger };
+}
+
+/** Win #14 — helper to build the JSON patch document mock callClaude returns. */
+function mockPatchOutput(opts: {
+  patches?: { op: "replace"; find: string; with: string }[];
+  sourceEventIds?: string[];
+  sourceSignalIds?: string[];
+} = {}): string {
+  return JSON.stringify({
+    patches: opts.patches ?? [
+      { op: "replace", find: "<p>current body</p>", with: "<p>updated body</p>" },
+    ],
+    sources: {
+      events: opts.sourceEventIds ?? ["evt-1"],
+      signals: opts.sourceSignalIds ?? ["sig-1"],
+    },
+  });
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -197,9 +220,7 @@ describe("generateDocUpdateDraft — happy path", () => {
 describe("generateDocUpdateDraft — Claude max_tokens cap", () => {
   it("passes a max_tokens derived from consent.maxBodyBytes to ctx.callClaude", async () => {
     const state = baseState();
-    const callClaude = vi.fn(async () =>
-      "<p>updated body</p>\n\nSources: events=[evt-1], signals=[sig-1]",
-    );
+    const callClaude = vi.fn(async () => mockPatchOutput());
     const { ctx } = buildCtx(state, { callClaude });
 
     await generateDocUpdateDraft(ctx, PROPOSAL_ID);
@@ -222,9 +243,7 @@ describe("generateDocUpdateDraft — Claude max_tokens cap", () => {
         drafterMaxBodyBytes: overrideBytes,
       },
     });
-    const callClaude = vi.fn(async () =>
-      "<p>updated body</p>\n\nSources: events=[evt-1], signals=[sig-1]",
-    );
+    const callClaude = vi.fn(async () => mockPatchOutput());
     const { ctx } = buildCtx(state, { callClaude });
 
     await generateDocUpdateDraft(ctx, PROPOSAL_ID);
@@ -237,9 +256,7 @@ describe("generateDocUpdateDraft — Claude max_tokens cap", () => {
 
   it("always passes a cap above the pre-fix 2000 cliff (regression guard)", async () => {
     const state = baseState();
-    const callClaude = vi.fn(async () =>
-      "<p>updated body</p>\n\nSources: events=[evt-1], signals=[sig-1]",
-    );
+    const callClaude = vi.fn(async () => mockPatchOutput());
     const { ctx } = buildCtx(state, { callClaude });
 
     await generateDocUpdateDraft(ctx, PROPOSAL_ID);
@@ -371,6 +388,19 @@ describe("generateDocUpdateDraft — abstain gates", () => {
       fetchPageBody: vi.fn(async () =>
         `<p>doc body</p><ac:structured-macro ac:name="info"/>`,
       ),
+      // L1 path: bodyForLLM is the raw body with macros. Patches replace
+      // the whole content (stripping the macro).
+      callClaude: vi.fn(async () =>
+        mockPatchOutput({
+          patches: [
+            {
+              op: "replace",
+              find: `<p>doc body</p><ac:structured-macro ac:name="info"/>`,
+              with: `<p>rewritten without macro</p>`,
+            },
+          ],
+        }),
+      ),
     });
     const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
     expect(result.outcome).toBe("drafted");
@@ -394,6 +424,11 @@ describe("generateDocUpdateDraft — abstain gates", () => {
     });
     const { ctx } = buildCtx(state, {
       fetchPageBody: vi.fn(async () => "<p>just prose</p>"),
+      callClaude: vi.fn(async () =>
+        mockPatchOutput({
+          patches: [{ op: "replace", find: "<p>just prose</p>", with: "<p>refined</p>" }],
+        }),
+      ),
     });
     const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
     expect(result.outcome).toBe("drafted");
@@ -422,11 +457,17 @@ describe("generateDocUpdateDraft — abstain gates", () => {
         // and MUST NOT contain the original macro text (we sanitized).
         expect(user).toContain("ANTATLAS-MACRO-0");
         expect(user).not.toContain('ac:name="info"');
-        return [
-          `<p>updated before</p><!--ANTATLAS-MACRO-0--><p>updated after</p>`,
-          ``,
-          `Sources: events=[evt-1], signals=[sig-1]`,
-        ].join("\n");
+        // Patches transform the sanitized body
+        // `<p>before</p><!--ANTATLAS-MACRO-0--><p>after</p>`
+        // into `<p>updated before</p><!--ANTATLAS-MACRO-0--><p>updated after</p>`
+        // by replacing each paragraph independently — leaves the sentinel
+        // intact in between.
+        return mockPatchOutput({
+          patches: [
+            { op: "replace", find: "<p>before</p>", with: "<p>updated before</p>" },
+            { op: "replace", find: "<p>after</p>", with: "<p>updated after</p>" },
+          ],
+        });
       }),
     });
 
@@ -451,11 +492,22 @@ describe("generateDocUpdateDraft — abstain gates", () => {
       fetchPageBody: vi.fn(async () =>
         `<p>x</p><ac:structured-macro ac:name="info"/><p>y</p>`,
       ),
-      // Claude returns a body WITHOUT the sentinel — i.e. it dropped
-      // the macro. Drafter must abstain rather than silently lose the
-      // macro on publish.
+      // Claude's patches REMOVE the sentinel — i.e. it dropped the macro.
+      // After applying the patches, the body has no sentinel; reinjectMacros
+      // detects the missing sentinel → abstain macro-sentinel-mismatch.
+      // The sanitized body sent to Claude:
+      //   <p>x</p><!--ANTATLAS-MACRO-0--><p>y</p>
+      // Patch wipes everything including the sentinel.
       callClaude: vi.fn(async () =>
-        `<p>updated</p>\n\nSources: events=[evt-1], signals=[sig-1]`,
+        mockPatchOutput({
+          patches: [
+            {
+              op: "replace",
+              find: "<p>x</p><!--ANTATLAS-MACRO-0--><p>y</p>",
+              with: "<p>updated</p>",
+            },
+          ],
+        }),
       ),
     });
     const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
@@ -471,9 +523,19 @@ describe("generateDocUpdateDraft — abstain gates", () => {
       fetchPageBody: vi.fn(async () =>
         `<p>x</p><ac:structured-macro ac:name="info"/><p>y</p>`,
       ),
+      // Patches insert a sentinel with an invented id (42) that doesn't
+      // match the input macros. reinjectMacros detects the unknown id and
+      // abstains macro-sentinel-mismatch.
       callClaude: vi.fn(async () =>
-        // Claude invented id=42 which doesn't exist in the input macros.
-        `<p>z</p><!--ANTATLAS-MACRO-42--><p>w</p>\n\nSources: events=[evt-1], signals=[sig-1]`,
+        mockPatchOutput({
+          patches: [
+            {
+              op: "replace",
+              find: "<p>x</p><!--ANTATLAS-MACRO-0--><p>y</p>",
+              with: "<p>z</p><!--ANTATLAS-MACRO-42--><p>w</p>",
+            },
+          ],
+        }),
       ),
     });
     const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
@@ -503,7 +565,17 @@ describe("generateDocUpdateDraft — abstain gates", () => {
       callClaude: vi.fn(async (_system: string, user: string) => {
         expect(user).not.toContain("ANTATLAS-MACRO");
         expect(user).toContain('ac:name="info"');
-        return `<p>rewritten</p>\n\nSources: events=[evt-1], signals=[sig-1]`;
+        // L1 path: bodyForLLM is the raw macro-bearing body (no sentinels).
+        // Patches strip the macro by replacing the whole body.
+        return mockPatchOutput({
+          patches: [
+            {
+              op: "replace",
+              find: `<p>x</p><ac:structured-macro ac:name="info"/><p>y</p>`,
+              with: `<p>rewritten</p>`,
+            },
+          ],
+        });
       }),
     });
     const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
@@ -591,19 +663,33 @@ describe("generateDocUpdateDraft — abstain gates", () => {
     if (result.outcome === "abstained") expect(result.reason).toBe("oversized");
   });
 
-  it("abstains with 'invalid-output' when Claude returns malformed XHTML", async () => {
+  it("abstains with 'invalid-output' when patches produce malformed XHTML", async () => {
+    // Patches replace the original body with content that won't parse as XHTML.
     const { ctx } = buildCtx(baseState(), {
-      callClaude: vi.fn(async () => "<p>unclosed\n\nSources: events=[evt-1], signals=[sig-1]"),
+      callClaude: vi.fn(async () =>
+        mockPatchOutput({
+          patches: [
+            { op: "replace", find: "<p>current body</p>", with: "<p>unclosed" },
+          ],
+        }),
+      ),
     });
     const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
     expect(result.outcome).toBe("abstained");
     if (result.outcome === "abstained") expect(result.reason).toBe("invalid-output");
   });
 
-  it("abstains with 'invalid-output' when Claude returns output with <ac:*>", async () => {
+  it("abstains with 'macro-bearing' when patches inject <ac:*> macros", async () => {
+    // Patches add a Confluence macro tag — the post-apply body is rejected by
+    // the forbidden-tag validator.
     const { ctx } = buildCtx(baseState(), {
       callClaude: vi.fn(async () =>
-        `<p>fine</p><ac:macro/>\n\nSources: events=[evt-1], signals=[sig-1]`),
+        mockPatchOutput({
+          patches: [
+            { op: "replace", find: "<p>current body</p>", with: "<p>fine</p><ac:macro/>" },
+          ],
+        }),
+      ),
     });
     const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
     expect(result.outcome).toBe("abstained");
@@ -613,7 +699,12 @@ describe("generateDocUpdateDraft — abstain gates", () => {
   it("abstains with 'invalid-output' when Claude invents source ids (traceability gate)", async () => {
     const { ctx } = buildCtx(baseState(), {
       callClaude: vi.fn(async () =>
-        `<p>updated</p>\n\nSources: events=[evt-INVENTED], signals=[sig-1]`),
+        mockPatchOutput({
+          patches: [{ op: "replace", find: "<p>current body</p>", with: "<p>updated</p>" }],
+          sourceEventIds: ["evt-INVENTED"],
+          sourceSignalIds: ["sig-1"],
+        }),
+      ),
     });
     const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
     expect(result.outcome).toBe("abstained");
@@ -652,9 +743,13 @@ describe("generateDocUpdateDraft — abstain gates", () => {
         drafterDebugLogRawOnFailure: true,
       },
     });
-    const malformed = "<p>unclosed\n\nSources: events=[evt-1], signals=[sig-1]";
+    // Patch that produces unclosed XHTML when applied. Post-apply the body
+    // is `<p>unclosed` + Sources footer — fails validateDraftBody.
+    const malformedRaw = mockPatchOutput({
+      patches: [{ op: "replace", find: "<p>current body</p>", with: "<p>unclosed" }],
+    });
     const { ctx, logger } = buildCtx(state, {
-      callClaude: vi.fn(async () => malformed),
+      callClaude: vi.fn(async () => malformedRaw),
     });
     const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
     expect(result.outcome).toBe("abstained");
@@ -664,11 +759,15 @@ describe("generateDocUpdateDraft — abstain gates", () => {
     );
     expect(rawLogCalls).toHaveLength(1);
     const [meta] = rawLogCalls[0]!;
+    // T1 log surfaces the post-apply body+footer string the validator
+    // rejected (NOT the raw JSON from Claude). Length-based assertion: it
+    // must reflect the post-apply length, not the original JSON length.
     expect(meta).toMatchObject({
       proposalId: PROPOSAL_ID,
       orgId: ORG_ID,
-      rawLength: malformed.length,
     });
+    expect(typeof (meta as { rawLength: unknown }).rawLength).toBe("number");
+    expect((meta as { rawLength: number }).rawLength).toBeGreaterThan(0);
     // Slice is bounded; for short input we may get the whole string.
     const typedMeta = meta as { slice: unknown; parserDetail: unknown };
     expect(typeof typedMeta.slice).toBe("string");
@@ -681,7 +780,11 @@ describe("generateDocUpdateDraft — abstain gates", () => {
 
   it("T1 — does NOT emit raw-response warn when drafterDebugLogRawOnFailure=false (default)", async () => {
     const { ctx, logger } = buildCtx(baseState(), {
-      callClaude: vi.fn(async () => "<p>unclosed\n\nSources: events=[evt-1], signals=[sig-1]"),
+      callClaude: vi.fn(async () =>
+        mockPatchOutput({
+          patches: [{ op: "replace", find: "<p>current body</p>", with: "<p>unclosed" }],
+        }),
+      ),
     });
     const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
     expect(result.outcome).toBe("abstained");
@@ -727,7 +830,10 @@ describe("generateDocUpdateDraft — idempotency", () => {
     // current freshness evidence is different
     state.freshness = { evidenceEventIds: ["evt-1"], evidenceSignalIds: ["sig-1"] };
     const callClaude = vi.fn(async () =>
-      "<p>new draft</p>\n\nSources: events=[evt-1], signals=[sig-1]");
+      mockPatchOutput({
+        patches: [{ op: "replace", find: "<p>current body</p>", with: "<p>new draft</p>" }],
+      }),
+    );
     const { ctx } = buildCtx(state, { callClaude });
 
     const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
@@ -741,25 +847,36 @@ describe("generateDocUpdateDraft — idempotency", () => {
 // ────────────────────────────────────────────────────────────────────
 
 describe("generateDocUpdateDraft — Sources-footer handling", () => {
-  it("strips the Sources line before validating the body but persists it back", async () => {
+  it("reconstructs the Sources footer from JSON sources and persists it on the body", async () => {
     const state = baseState();
     const { ctx, prismaMock } = buildCtx(state, {
       callClaude: vi.fn(async () =>
-        "<h2>Endpoints</h2><p>GET /items</p>\n\nSources: events=[evt-1], signals=[sig-1]"),
+        mockPatchOutput({
+          patches: [
+            { op: "replace", find: "<p>current body</p>", with: "<h2>Endpoints</h2><p>GET /items</p>" },
+          ],
+        }),
+      ),
     });
     await generateDocUpdateDraft(ctx, PROPOSAL_ID);
     const updateArgs = prismaMock.docUpdateProposal.update.mock.calls[0]![0];
     const persisted = updateArgs.data.draftBody as string;
     // Body part should include the heading.
     expect(persisted).toMatch(/<h2>Endpoints<\/h2>/);
-    // Footer should also be present (either echoed by the model or appended).
+    // Footer reconstructed from JSON sources is always present.
     expect(persisted).toMatch(/Sources: events=\[evt-1\], signals=\[sig-1\]/);
   });
 
-  it("appends a Sources footer when the model omits it (defensive)", async () => {
+  it("Sources footer is ALWAYS present on a successful patch run (reconstructed from JSON sources field)", async () => {
     const state = baseState();
     const { ctx, prismaMock } = buildCtx(state, {
-      callClaude: vi.fn(async () => "<p>no footer here</p>"),
+      callClaude: vi.fn(async () =>
+        mockPatchOutput({
+          patches: [
+            { op: "replace", find: "<p>current body</p>", with: "<p>updated</p>" },
+          ],
+        }),
+      ),
     });
     await generateDocUpdateDraft(ctx, PROPOSAL_ID);
     const updateArgs = prismaMock.docUpdateProposal.update.mock.calls[0]![0];
@@ -802,8 +919,15 @@ describe("generateDocUpdateDraft — trust-gate invariants", () => {
   // Claude must NEVER receive the raw `<ac:*>` tag in the prompt;
   // it sees only the sentinel comment.
   it("never sends raw <ac:*> macros to Claude (L2 sanitizes to sentinels first)", async () => {
+    // L2 path: bodyForLLM is the sentinel-sanitized body — the macro is
+    // replaced with `<!--ANTATLAS-MACRO-0-->`. Patch rewrites the
+    // surrounding prose, preserving the sentinel.
     const callClaude = vi.fn(async () =>
-      `<p>updated</p><!--ANTATLAS-MACRO-0--><p>more</p>\n\nSources: events=[evt-1], signals=[sig-1]`,
+      mockPatchOutput({
+        patches: [
+          { op: "replace", find: "<p>x</p>", with: "<p>updated x</p>" },
+        ],
+      }),
     );
     const { ctx } = buildCtx(baseState(), {
       callClaude,
@@ -930,7 +1054,9 @@ describe("generateDocUpdateDraft — Win #16 adaptive routing", () => {
       fetchPageBody: async () => "<p>tiny body</p>",
       callClaude: async (_s, _u, _mt, model) => {
         recordedCalls.push({ model });
-        return "<p>updated body</p>\n\nSources: events=[evt-1], signals=[sig-1]";
+        return mockPatchOutput({
+          patches: [{ op: "replace", find: "<p>tiny body</p>", with: "<p>updated body</p>" }],
+        });
       },
     });
 
@@ -949,7 +1075,7 @@ describe("generateDocUpdateDraft — Win #16 adaptive routing", () => {
     const { ctx } = buildCtx(state, {
       callClaude: async (_s, _u, _mt, model) => {
         recordedCalls.push({ model });
-        return "<p>updated body</p>\n\nSources: events=[evt-1], signals=[sig-1]";
+        return mockPatchOutput();
       },
     });
 
@@ -968,6 +1094,10 @@ describe("generateDocUpdateDraft — Win #16 adaptive routing", () => {
     });
     const { ctx, prismaMock } = buildCtx(state, {
       fetchPageBody: async () => "<p>tiny body</p>",
+      callClaude: async () =>
+        mockPatchOutput({
+          patches: [{ op: "replace", find: "<p>tiny body</p>", with: "<p>updated body</p>" }],
+        }),
     });
 
     await generateDocUpdateDraft(ctx, PROPOSAL_ID);
@@ -975,5 +1105,71 @@ describe("generateDocUpdateDraft — Win #16 adaptive routing", () => {
     const updateArgs = prismaMock.docUpdateProposal.update.mock.calls[0]![0];
     // Should reflect the Haiku model (route=drafter-fast), NOT the Sonnet default.
     expect(updateArgs.data.draftModel).toBe("claude-haiku-4-5-20251001");
+  });
+});
+
+// Win #14 — JSON patch output integration tests
+describe("generateDocUpdateDraft — Win #14 patch-output integration", () => {
+  it("happy path: applies a replace patch and persists the patched body", async () => {
+    const state = baseState();
+    const { ctx, prismaMock } = buildCtx(state, {
+      callClaude: async () =>
+        mockPatchOutput({
+          patches: [
+            { op: "replace", find: "<p>current body</p>", with: "<p>after patch</p>" },
+          ],
+        }),
+    });
+
+    const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+
+    expect(result.outcome).toBe("drafted");
+    const updateArgs = prismaMock.docUpdateProposal.update.mock.calls[0]![0];
+    expect(updateArgs.data.draftBody).toMatch(/<p>after patch<\/p>/);
+    expect(updateArgs.data.draftBody).toMatch(/Sources: events=\[evt-1\], signals=\[sig-1\]/);
+  });
+
+  it("abstains with `patch-malformed` when Claude returns invalid JSON", async () => {
+    const state = baseState();
+    const { ctx, prismaMock } = buildCtx(state, {
+      callClaude: async () => "not json — this is free text",
+    });
+
+    const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+
+    expect(result.outcome).toBe("abstained");
+    const updateArgs = prismaMock.docUpdateProposal.update.mock.calls[0]![0];
+    expect(updateArgs.data.draftError).toBe("patch-malformed");
+  });
+
+  it("abstains with `patch-not-applied` when a patch.find is missing from the body", async () => {
+    const state = baseState();
+    const { ctx, prismaMock } = buildCtx(state, {
+      callClaude: async () =>
+        mockPatchOutput({
+          patches: [{ op: "replace", find: "<p>NOT IN BODY</p>", with: "<p>x</p>" }],
+        }),
+    });
+
+    const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+
+    expect(result.outcome).toBe("abstained");
+    const updateArgs = prismaMock.docUpdateProposal.update.mock.calls[0]![0];
+    expect(updateArgs.data.draftError).toBe("patch-not-applied");
+  });
+
+  it("empty patches array = no-edit is a valid 'drafted' outcome", async () => {
+    const state = baseState();
+    const { ctx, prismaMock } = buildCtx(state, {
+      callClaude: async () => mockPatchOutput({ patches: [] }),
+    });
+
+    const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+
+    expect(result.outcome).toBe("drafted");
+    const updateArgs = prismaMock.docUpdateProposal.update.mock.calls[0]![0];
+    // Body stays as the fetched content, just with the Sources footer appended.
+    expect(updateArgs.data.draftBody).toMatch(/<p>current body<\/p>/);
+    expect(updateArgs.data.draftBody).toMatch(/Sources: events=\[evt-1\]/);
   });
 });

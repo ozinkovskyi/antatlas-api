@@ -521,7 +521,9 @@ export type DrafterAbstainReason =
   | "budget-exhausted"    // org's hourly token budget reached
   | "invalid-output"      // Claude returned malformed XHTML or invented an id
   | "missing-target"      // proposal's match has no target repo/spec
-  | "fetch-failed";       // Confluence read failed (network, 4xx, 5xx)
+  | "fetch-failed"        // Confluence read failed (network, 4xx, 5xx)
+  | "patch-malformed"     // Win #14: drafter JSON output failed parse / schema
+  | "patch-not-applied";  // Win #14: at least one find had 0 or >1 matches
 
 /** Map the validator's failure reason to the drafter's abstain reason
  *  vocabulary. Keeps the two layers' types coupled in one place. */
@@ -619,4 +621,123 @@ export function chooseDrafterRole(
     (f.matchScore ?? 0) >= DRAFTER_FAST_MIN_MATCH_SCORE &&
     f.eventCount <= DRAFTER_FAST_MAX_EVENTS;
   return safeForHaiku ? "drafter-fast" : "drafter";
+}
+
+// ────────────────────────────────────────────────────────────────────
+// Win #14 — Diff-only output: content-anchored JSON patches
+// ────────────────────────────────────────────────────────────────────
+//
+// The drafter previously returned a FULL UPDATED BODY (~9K output tokens
+// for a 36KB body, dominated by unchanged content). Win #14 switches the
+// output to structured patches: each patch has a `find` snippet (must
+// match the current body exactly once) and a `with` replacement. Output
+// shrinks 5-10× → generation drops 259s → ~30-90s.
+//
+// Two strict invariants:
+//   1. `find` must appear EXACTLY ONCE in the body at the time the patch
+//      is applied. Zero matches OR multiple matches → abstain.
+//   2. Patches apply IN ORDER. Each patch sees the result of all
+//      previous patches.
+//
+// No partial application: if any patch fails, the whole drafter run
+// abstains. The original body is never modified.
+
+/** A single content-anchored patch operation. MVP: `replace` only.
+ *  Insertions and deletions express as replace (insertion: include a
+ *  nearby anchor in both find and with; deletion: with = ""). */
+export interface Patch {
+  op: "replace";
+  find: string;
+  with: string;
+}
+
+/** The full drafter output document. Replaces the previous free-text
+ *  XHTML + Sources-footer output. */
+export interface PatchDocument {
+  patches: readonly Patch[];
+  sources: {
+    events: readonly string[];
+    signals: readonly string[];
+  };
+}
+
+/** Parse + schema-validate the drafter's JSON output. Throws with a
+ *  human-readable message on any malformedness — caller catches and
+ *  abstains with `patch-malformed`. */
+export function parsePatchOutput(raw: string): PatchDocument {
+  let json: unknown;
+  try {
+    json = JSON.parse(raw);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`JSON parse failed: ${detail}`);
+  }
+  if (json === null || typeof json !== "object" || Array.isArray(json)) {
+    throw new Error("output must be a JSON object");
+  }
+  const doc = json as Record<string, unknown>;
+  if (!Array.isArray(doc.patches)) {
+    throw new Error("`patches` must be an array");
+  }
+  const patches: Patch[] = doc.patches.map((p, i) => {
+    if (p === null || typeof p !== "object" || Array.isArray(p)) {
+      throw new Error(`patches[${i}] must be an object`);
+    }
+    const patch = p as Record<string, unknown>;
+    if (patch.op !== "replace") {
+      throw new Error(`patches[${i}].op must be "replace" (got ${JSON.stringify(patch.op)})`);
+    }
+    if (typeof patch.find !== "string") {
+      throw new Error(`patches[${i}].find must be a string`);
+    }
+    if (typeof patch.with !== "string") {
+      throw new Error(`patches[${i}].with must be a string`);
+    }
+    if (patch.find.length === 0) {
+      throw new Error(`patches[${i}].find must be non-empty`);
+    }
+    return { op: "replace", find: patch.find, with: patch.with };
+  });
+  if (doc.sources === null || typeof doc.sources !== "object" || Array.isArray(doc.sources)) {
+    throw new Error("`sources` must be an object with events[] and signals[]");
+  }
+  const sourcesObj = doc.sources as Record<string, unknown>;
+  if (!Array.isArray(sourcesObj.events) || !sourcesObj.events.every((id) => typeof id === "string")) {
+    throw new Error("`sources.events` must be an array of strings");
+  }
+  if (!Array.isArray(sourcesObj.signals) || !sourcesObj.signals.every((id) => typeof id === "string")) {
+    throw new Error("`sources.signals` must be an array of strings");
+  }
+  return {
+    patches,
+    sources: {
+      events: sourcesObj.events as string[],
+      signals: sourcesObj.signals as string[],
+    },
+  };
+}
+
+/** Result of applying a patch set. On failure includes the index of the
+ *  failing patch + a machine-readable reason for telemetry. */
+export type ApplyPatchesResult =
+  | { ok: true; body: string }
+  | { ok: false; reason: "find-not-found" | "find-ambiguous"; patchIndex: number; find: string };
+
+/** Apply patches in order. Each patch's `find` must appear exactly once
+ *  in the current state (post-previous-patches). All-or-nothing: on any
+ *  failure the original body is returned untouched alongside `ok: false`. */
+export function applyPatches(body: string, patches: readonly Patch[]): ApplyPatchesResult {
+  let current = body;
+  for (let i = 0; i < patches.length; i++) {
+    const { find, with: replacement } = patches[i]!;
+    const idx = current.indexOf(find);
+    if (idx === -1) {
+      return { ok: false, reason: "find-not-found", patchIndex: i, find };
+    }
+    if (current.indexOf(find, idx + 1) !== -1) {
+      return { ok: false, reason: "find-ambiguous", patchIndex: i, find };
+    }
+    current = current.slice(0, idx) + replacement + current.slice(idx + find.length);
+  }
+  return { ok: true, body: current };
 }

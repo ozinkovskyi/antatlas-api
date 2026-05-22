@@ -51,7 +51,10 @@ import {
   SentinelMismatchError,
   sliceAroundError,
   chooseDrafterRole,
+  parsePatchOutput,
+  applyPatches,
   type ExtractedMacro,
+  type PatchDocument,
 } from "./proposalDrafterUtils.js";
 
 // ────────────────────────────────────────────────────────────────────
@@ -354,31 +357,60 @@ export async function generateDocUpdateDraft(
     "drafter.run: routing decision",
   );
 
-  let llmRaw: string;
+  let llmRawJson: string;
   let estimatedTokens = 0;
   try {
-    // Cap the Claude response at enough tokens to safely return any body
-    // the abstain gate just admitted. The gate enforces input body ≤
-    // `consent.maxBodyBytes`; the drafter is instructed to edit minimum
-    // lines so output ≈ input size. Use 3 chars/token (conservative; the
-    // tokenizer averages closer to 4) plus headroom for the Sources
-    // footer and small expansions. Avoids the `max_tokens=2000` cliff
-    // that was producing mid-attribute XHTML truncations on long pages.
+    // Cap the Claude response at enough tokens to return the patch
+    // document. Patches are dramatically smaller than full bodies
+    // (Win #14), but we keep the body-derived cap for safety headroom —
+    // the model returns when its output is complete; extra room doesn't
+    // slow generation.
     const maxOutputTokens = computeMaxOutputTokens(consent.maxBodyBytes);
-    llmRaw = await ctx.callClaude(
+    llmRawJson = await ctx.callClaude(
       PROPOSAL_DRAFT_SYSTEM_PROMPT,
       userMessage,
       maxOutputTokens,
       chosenModel,
     );
-    // Conservative token estimate: 1 token ≈ 4 chars (English). This is the
-    // upper-bound the ledger records; B3 can refine when the Claude client
-    // exposes the actual `usage.input_tokens + usage.output_tokens`.
-    estimatedTokens = Math.ceil((userMessage.length + llmRaw.length) / 4);
+    // Conservative token estimate: 1 token ≈ 4 chars (English). The patch
+    // output is much smaller than the legacy full-body output, so this
+    // estimate is dominated by the input.
+    estimatedTokens = Math.ceil((userMessage.length + llmRawJson.length) / 4);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     return await abstain(ctx, loaded, "invalid-output", `Claude call failed: ${detail}`);
   }
+
+  // Win #14 — Parse the JSON patch document.
+  let patchDoc: PatchDocument;
+  try {
+    patchDoc = parsePatchOutput(llmRawJson);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return await abstain(ctx, loaded, "patch-malformed", detail);
+  }
+
+  // Win #14 — Apply patches to the body Claude was given (which may be
+  // the sentinel-sanitized form for L2). All-or-nothing: any patch
+  // failure → abstain without modifying the original body.
+  const applied = applyPatches(bodyForLLM, patchDoc.patches);
+  if (!applied.ok) {
+    return await abstain(
+      ctx,
+      loaded,
+      "patch-not-applied",
+      `${applied.reason} on patches[${applied.patchIndex}]: ${applied.find.slice(0, 120)}`,
+    );
+  }
+
+  // Reconstruct a legacy-compatible string (body + Sources footer) so the
+  // downstream validators (assertSourcesAreSubset, validateDraftBody,
+  // reinjectMacros) keep working without modification. The Sources line
+  // is reconstructed from patchDoc.sources — same format as before.
+  const sourcesFooter =
+    `Sources: events=[${patchDoc.sources.events.join(",")}], ` +
+    `signals=[${patchDoc.sources.signals.join(",")}]`;
+  const llmRaw = `${applied.body}\n\n${sourcesFooter}`;
 
   // 10. Validate Sources footer + body
   try {

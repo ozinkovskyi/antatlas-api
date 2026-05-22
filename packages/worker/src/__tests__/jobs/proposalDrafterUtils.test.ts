@@ -22,6 +22,8 @@ import {
   DRAFTER_FAST_MAX_BODY_BYTES,
   DRAFTER_FAST_MAX_EVENTS,
   DRAFTER_FAST_MIN_MATCH_SCORE,
+  parsePatchOutput,
+  applyPatches,
 } from "../../jobs/proposalDrafterUtils.js";
 import { PROPOSAL_DRAFT_SYSTEM_PROMPT } from "../../integrations/claude.client.js";
 
@@ -275,52 +277,62 @@ describe("validateDraftBody", () => {
 
 describe("PROPOSAL_DRAFT_SYSTEM_PROMPT", () => {
   // We don't test the LLM's behaviour, but we DO pin invariants in the
-  // prompt text. A regression that drops the macro ban or the Sources
-  // contract would be caught here at lint-time.
+  // prompt text. After Win #14 the prompt asks for JSON patches, so the
+  // invariants shifted: schema shape, uniqueness, ordering, macro
+  // protection, strict XHTML inside `with` strings, sources traceability.
 
-  it("explicitly forbids <ac:*> and <ri:*> tags", () => {
-    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/NEVER emit <ac:\*>/);
+  it("Win #14 — instructs the model to return a SINGLE JSON object (no prose / no markdown fences)", () => {
+    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/SINGLE JSON object/);
+    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/No prose, no markdown fences/);
+  });
+
+  it("Win #14 — documents the patches[] + sources{} schema", () => {
+    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/"patches":/);
+    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/"sources":/);
+    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/"op": "replace"/);
+    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/"find":/);
+    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/"with":/);
+  });
+
+  it("Win #14 — UNIQUENESS rule: each `find` must appear exactly once", () => {
+    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/UNIQUENESS/);
+    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/EXACTLY ONCE/);
+  });
+
+  it("Win #14 — ORDER MATTERS rule: patches apply sequentially", () => {
+    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/ORDER MATTERS/);
+  });
+
+  it("forbids <ac:*> and <ri:*> tags in patch content", () => {
+    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/<ac:\*>/);
     expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/<ri:\*>/);
+    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/[Nn]ever emit/);
   });
 
-  it("requires the Sources footer in the exact verifiable format", () => {
-    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(
-      /Sources: events=\[<comma-separated event-ids>\], signals=\[<comma-separated signal-ids>\]/,
-    );
+  it("forbids touching macro sentinels (ANTATLAS-MACRO comments)", () => {
+    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/ANTATLAS-MACRO/);
   });
 
-  it("requires the model to use ONLY ids from the input (the traceability invariant)", () => {
-    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/only ids from the inputs/i);
-    // "Inventing an id is a critical failure" — the words can be separated
-    // by a newline in the source prompt; match both halves independently.
+  it("requires sources to reference only input ids (the traceability invariant)", () => {
+    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/MUST match an id from evidence_events/);
     expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/Inventing an id/);
     expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/critical failure/);
   });
 
-  it("instructs the model to preserve unchanged sections (not gratuitous rewrites)", () => {
-    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/PRESERVE every section/);
-    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/[Dd]o NOT rewrite paragraphs gratuitously/);
+  it("permits abstain via empty patches array", () => {
+    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/"patches": \[\]/);
+    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/ABSTAIN/);
   });
 
-  it("permits the model to abstain by returning the body unchanged with empty Sources", () => {
-    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/Sources: events=\[\], signals=\[\]/);
-  });
-
-  // T2 (Post-F3 follow-up) — pin the strict-XHTML guidance so a future
-  // prompt edit can't silently drop it. Claude defaults to HTML5
-  // conventions (HTML5-style boolean attributes, unclosed <br>) which
-  // our XHTML validator correctly rejects — the prompt MUST tell the
-  // model the output parses as XHTML.
-  it("T2 — pins the STRICT XHTML section header", () => {
+  // T2 (Post-F3 follow-up) — pin the strict-XHTML guidance for patch `with`
+  // strings. The post-apply body must still parse as XHTML; Claude must
+  // not regress to HTML5 conventions inside replacement content.
+  it("T2 — pins the STRICT XHTML guidance for patch content", () => {
     expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/STRICT XHTML/);
   });
 
   it("T2 — pins the explicit <br/> guidance (most-likely Claude regression)", () => {
-    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/<br\/>` not `<br>/);
-  });
-
-  it("T2 — pins the no-boolean-attribute rule (the cc_api failure mode)", () => {
-    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/boolean attributes/i);
+    expect(PROPOSAL_DRAFT_SYSTEM_PROMPT).toMatch(/<br\/>/);
   });
 });
 
@@ -702,5 +714,138 @@ describe("chooseDrafterRole — Win #16 adaptive routing", () => {
     expect(
       chooseDrafterRole(safeFeatures({ eventCount: DRAFTER_FAST_MAX_EVENTS })),
     ).toBe("drafter-fast");
+  });
+});
+
+// Win #14 — content-anchored JSON patch document parser.
+describe("parsePatchOutput — Win #14 JSON patch parser", () => {
+  it("parses a valid patch document with one replace patch", () => {
+    const raw = JSON.stringify({
+      patches: [{ op: "replace", find: "<p>old</p>", with: "<p>new</p>" }],
+      sources: { events: ["evt-1"], signals: ["sig-1"] },
+    });
+    const doc = parsePatchOutput(raw);
+    expect(doc.patches).toHaveLength(1);
+    expect(doc.patches[0]).toEqual({ op: "replace", find: "<p>old</p>", with: "<p>new</p>" });
+    expect(doc.sources.events).toEqual(["evt-1"]);
+    expect(doc.sources.signals).toEqual(["sig-1"]);
+  });
+
+  it("parses an empty-edit document (no patches, empty sources)", () => {
+    const raw = JSON.stringify({
+      patches: [],
+      sources: { events: [], signals: [] },
+    });
+    const doc = parsePatchOutput(raw);
+    expect(doc.patches).toEqual([]);
+    expect(doc.sources.events).toEqual([]);
+  });
+
+  it("throws on malformed JSON", () => {
+    expect(() => parsePatchOutput("not json at all")).toThrow(/JSON parse failed/);
+  });
+
+  it("throws when the top-level is not an object (e.g. an array)", () => {
+    expect(() => parsePatchOutput(JSON.stringify([1, 2, 3]))).toThrow(/must be a JSON object/);
+  });
+
+  it("throws when `patches` field is missing", () => {
+    expect(() => parsePatchOutput(JSON.stringify({ sources: { events: [], signals: [] } }))).toThrow(
+      /patches.*must be an array/,
+    );
+  });
+
+  it("throws when `sources` field is missing", () => {
+    expect(() => parsePatchOutput(JSON.stringify({ patches: [] }))).toThrow(
+      /sources.*must be an object/,
+    );
+  });
+
+  it("throws when a patch.op is not 'replace'", () => {
+    const raw = JSON.stringify({
+      patches: [{ op: "insert", find: "x", with: "y" }],
+      sources: { events: [], signals: [] },
+    });
+    expect(() => parsePatchOutput(raw)).toThrow(/op must be "replace"/);
+  });
+
+  it("throws when a patch.find is empty", () => {
+    const raw = JSON.stringify({
+      patches: [{ op: "replace", find: "", with: "y" }],
+      sources: { events: [], signals: [] },
+    });
+    expect(() => parsePatchOutput(raw)).toThrow(/find must be non-empty/);
+  });
+});
+
+// Win #14 — content-anchored find/replace patch applier.
+describe("applyPatches — Win #14 sequential find/replace", () => {
+  it("applies a single replace patch when find matches uniquely", () => {
+    const result = applyPatches("hello world", [
+      { op: "replace", find: "world", with: "patches" },
+    ]);
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.body).toBe("hello patches");
+  });
+
+  it("applies multiple patches in order; patch N sees the result of patches 0..N-1", () => {
+    const result = applyPatches("alpha beta gamma", [
+      { op: "replace", find: "alpha", with: "ALPHA" },
+      { op: "replace", find: "ALPHA beta", with: "<<one two>>" },
+    ]);
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.body).toBe("<<one two>> gamma");
+  });
+
+  it("returns find-not-found with index when a patch.find isn't in the body", () => {
+    const result = applyPatches("hello world", [
+      { op: "replace", find: "missing", with: "x" },
+    ]);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toBe("find-not-found");
+      expect(result.patchIndex).toBe(0);
+    }
+  });
+
+  it("returns find-ambiguous when a patch.find matches more than once", () => {
+    const result = applyPatches("foo bar foo", [
+      { op: "replace", find: "foo", with: "X" },
+    ]);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toBe("find-ambiguous");
+      expect(result.patchIndex).toBe(0);
+    }
+  });
+
+  it("treats empty `with` as deletion", () => {
+    const result = applyPatches("<p>a</p><p>delete me</p><p>b</p>", [
+      { op: "replace", find: "<p>delete me</p>", with: "" },
+    ]);
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.body).toBe("<p>a</p><p>b</p>");
+  });
+
+  it("applies zero patches as no-op (returns body unchanged)", () => {
+    const result = applyPatches("unchanged", []);
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.body).toBe("unchanged");
+  });
+
+  it("reports the failing patch's index when patch[1] fails after patch[0] succeeded", () => {
+    const result = applyPatches("hello world goodbye world", [
+      // patch 0: find "hello world" — unique, applies, body becomes "X goodbye world"
+      { op: "replace", find: "hello world", with: "X" },
+      // patch 1: find "world" — now unique (only in "goodbye world"), applies, body becomes "X goodbye X2"
+      // wait — we want this to fail. Let me set up so patch 1 fails:
+      // After patch 0, body = "X goodbye world". Now patch 1 finds "X X X" — not present.
+      { op: "replace", find: "X X X", with: "y" },
+    ]);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.patchIndex).toBe(1);
+      expect(result.reason).toBe("find-not-found");
+    }
   });
 });

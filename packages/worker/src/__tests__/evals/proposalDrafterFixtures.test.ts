@@ -152,8 +152,19 @@ describe("Drafter eval fixtures (G1)", () => {
     const { ctx } = buildCtx(state, {
       pageBody:
         "<h2>Widgets API</h2><p>List widgets with <code>GET /widgets</code>.</p>",
-      claudeOutput:
-        "<h2>Items API</h2><p>List items with <code>GET /items</code>.</p>\n\nSources: events=[evt-rename], signals=[sig-rename]",
+      // Win #14 — Claude returns JSON patches now. Patches rename "Widgets"
+      // → "Items" and update the endpoint path.
+      claudeOutput: JSON.stringify({
+        patches: [
+          { op: "replace", find: "<h2>Widgets API</h2>", with: "<h2>Items API</h2>" },
+          {
+            op: "replace",
+            find: "<p>List widgets with <code>GET /widgets</code>.</p>",
+            with: "<p>List items with <code>GET /items</code>.</p>",
+          },
+        ],
+        sources: { events: ["evt-rename"], signals: ["sig-rename"] },
+      }),
     });
 
     const outcome = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
@@ -194,8 +205,16 @@ describe("Drafter eval fixtures (G1)", () => {
     const { ctx } = buildCtx(state, {
       pageBody:
         "<h2>Items API</h2><p>Delete items with <code>DELETE /v1/items</code>.</p>",
-      claudeOutput:
-        "<h2>Items API</h2><p>The DELETE endpoint has been removed; items now archive on update instead.</p>\n\nSources: events=[evt-spec], signals=[sig-break]",
+      claudeOutput: JSON.stringify({
+        patches: [
+          {
+            op: "replace",
+            find: "<p>Delete items with <code>DELETE /v1/items</code>.</p>",
+            with: "<p>The DELETE endpoint has been removed; items now archive on update instead.</p>",
+          },
+        ],
+        sources: { events: ["evt-spec"], signals: ["sig-break"] },
+      }),
     });
 
     const outcome = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
@@ -261,8 +280,18 @@ describe("Drafter eval fixtures (G1)", () => {
 
     const { ctx } = buildCtx(state, {
       pageBody: `<h2>API</h2>${macro}<p>Some text.</p>`,
-      // Claude preserves the sentinel verbatim (the system prompt asks).
-      claudeOutput: `<h2>API rewritten</h2><!--ANTATLAS-MACRO-0--><p>New text.</p>\n\nSources: events=[evt-1], signals=[]`,
+      // Win #14 — Claude returns patches operating on the SANITIZED body,
+      // where the macro is replaced with `<!--ANTATLAS-MACRO-0-->`. Patch
+      // rewrites the heading + the trailing paragraph; the sentinel
+      // between them is left untouched and reinjectMacros restores the
+      // original macro after patches apply.
+      claudeOutput: JSON.stringify({
+        patches: [
+          { op: "replace", find: "<h2>API</h2>", with: "<h2>API rewritten</h2>" },
+          { op: "replace", find: "<p>Some text.</p>", with: "<p>New text.</p>" },
+        ],
+        sources: { events: ["evt-1"], signals: [] },
+      }),
     });
 
     const outcome = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
