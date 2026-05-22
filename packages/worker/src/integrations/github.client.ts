@@ -108,6 +108,18 @@ export async function getFileTree(
   }
 
   const data = (await resp.json()) as { tree: GitHubTreeFile[]; truncated: boolean };
+  // GitHub caps recursive tree responses at ~100K entries / ~7MB. When the
+  // repo exceeds that, `truncated=true` and we get a partial tree. Silently
+  // ingesting a half-tree corrupts the freshness picture for giant repos
+  // (Linux-kernel scale) — surface as an error instead so the caller's
+  // try/catch records the skip explicitly. Per-directory pagination is the
+  // proper fix for genuine giant-repo support; not implemented yet.
+  if (data.truncated) {
+    throw new Error(
+      `getFileTree truncated for ${owner}/${repo}: GitHub returned ${data.tree.length} entries with truncated=true. ` +
+        `Repo exceeds GitHub's ~100K-file recursive-tree cap. Per-directory pagination not yet implemented.`,
+    );
+  }
   return data.tree.filter((item) => item.type === "blob");
 }
 
