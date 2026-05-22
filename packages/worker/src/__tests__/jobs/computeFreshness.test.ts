@@ -21,9 +21,12 @@ vi.mock("@prisma/client", async (importOriginal) => {
     // S2.1 — transition writer used inside persistDocFreshnessFromDecision.
     docFreshnessStateTransition: { create: vi.fn().mockResolvedValue({}) },
     // P1.4b — auto-close path adds updateMany to the mock surface.
+    // F3 (B2) escalation — `update` used to escalate drifting→stale on an
+    // already-open proposal.
     docUpdateProposal: {
       findFirst: vi.fn().mockResolvedValue(null),
       create: vi.fn(),
+      update: vi.fn().mockResolvedValue({}),
       updateMany: vi.fn().mockResolvedValue({ count: 0 }),
     },
     spec: { findUnique: vi.fn().mockResolvedValue(null) },
@@ -1365,6 +1368,84 @@ describe("computeFreshness — Phase 2 integration (settings + downweights)", ()
     expect(stateCall.create.state).toBe("fresh");
   });
 
+  // Post-Apply alignment fix — FreshnessScore.score is now derived from
+  // DocFreshnessState.state, not from the calendar-bucket scoreFromStaleDays.
+  // Pre-fix, an Apply on a prior proposal bumped confluencePage.lastUpdatedAt
+  // to ~now. A new commit landing minutes later produced staleDays=0 → legacy
+  // score="fresh", while the signal-aware new state correctly said drifting.
+  // The dashboard read the legacy score and lied. These tests pin the new
+  // single-source-of-truth contract: legacy score === new state.
+  it("score mirrors new state when state=drifting even if staleDays would be 0 (post-Apply scenario)", async () => {
+    const docDate = new Date("2026-05-21T22:00:00Z");
+    // Code change very close to doc update — calendar says staleDays=0
+    // (would have produced score="fresh" before the alignment fix).
+    const codeDate = new Date("2026-05-21T22:30:00Z");
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: "page-post-apply", lastUpdatedAt: docDate, codeDate }),
+    ]);
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "evt-post-apply",
+        authoredAt: codeDate,
+        commitKind: "feat",
+        commitHeadline: "feat: priority field",
+        authorLogin: "alice",
+        fileSignals: [{ weight: 1.0, category: "api" }],
+      },
+    ]);
+    // Override the default echo: simulate the signal-aware decision
+    // returning drifting despite the same-day calendar.
+    (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      id: "dfs-post-apply",
+      state: "drifting",
+      evidenceEventIds: ["evt-post-apply"],
+      evidenceSignalIds: [],
+    });
+    setMatchStatus(prisma, "auto_linked");
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const scoreCall = (prisma.freshnessScore.create as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(scoreCall.data.score).toBe("drifting");
+    // staleDays stays calendar-derived for tooltip-style "X days behind"
+    // surfaces — only `score` (the severity bucket) moves to the new state.
+    expect(scoreCall.data.staleDays).toBe(0);
+  });
+
+  it("score mirrors new state when state=stale (even if calendar-bucket would say drifting)", async () => {
+    const docDate = new Date("2026-04-01T00:00:00Z");
+    // 45 days drift → calendar bucket would put this at "stale" anyway,
+    // but we force the new state to "stale" via the upsert override and
+    // assert the score follows the new state, not the calendar.
+    const codeDate = new Date("2026-05-16T00:00:00Z");
+    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      makePage({ id: "page-stale-mirror", lastUpdatedAt: docDate, codeDate }),
+    ]);
+    (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        id: "evt-stale-mirror",
+        authoredAt: codeDate,
+        commitKind: "feat",
+        commitHeadline: "feat: big",
+        authorLogin: "alice",
+        fileSignals: [{ weight: 1.0, category: "api" }],
+      },
+    ]);
+    (prisma.docFreshnessState.upsert as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      id: "dfs-stale-mirror",
+      state: "stale",
+      evidenceEventIds: ["evt-stale-mirror"],
+      evidenceSignalIds: [],
+    });
+    setMatchStatus(prisma, "auto_linked");
+    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue("summary");
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    const scoreCall = (prisma.freshnessScore.create as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(scoreCall.data.score).toBe("stale");
+  });
+
   it("K1 — evergreen=false (default) preserves stale score (no regression on non-evergreen docs)", async () => {
     (prisma.repoChangeEvent.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       {
@@ -1441,8 +1522,9 @@ describe("computeFreshness — Phase 2 integration (settings + downweights)", ()
 });
 
 // F3 (B2) — drafter trigger wire-up. computeFreshness enqueues a drafter
-// job onto llmQueue when a proposal is created on a → stale transition.
-// Drifting transitions and "already_open" repeats must NOT enqueue.
+// job onto llmQueue on ANY new drift transition (drifting OR stale), and
+// re-enqueues on drifting→stale escalation of an already-open proposal.
+// already_open repeats at the same drift level must NOT enqueue.
 describe("computeFreshness — F3 drafter trigger (B2)", () => {
   let prisma: ReturnType<typeof makePrisma>;
 
@@ -1510,7 +1592,7 @@ describe("computeFreshness — F3 drafter trigger (B2)", () => {
     );
   });
 
-  it("does NOT enqueue the drafter on a → drifting transition (system-design §3 — drifting is too noisy)", async () => {
+  it("enqueues GENERATE_DOC_UPDATE_DRAFT when a proposal is created on a → drifting transition", async () => {
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       makePage({
         id: "page-drifting",
@@ -1549,6 +1631,73 @@ describe("computeFreshness — F3 drafter trigger (B2)", () => {
 
     await process(makeJob({ orgId: "org-1" }));
 
+    expect(mockLlmQueueAdd).toHaveBeenCalledWith(
+      "generate-doc-update-draft",
+      expect.objectContaining({
+        orgId: "org-1",
+        proposalId: "prop-drift-1",
+      }),
+    );
+  });
+
+  it("escalates drifting→stale on an already-open proposal: clears draft, updates triggeringState, re-fires drafter", async () => {
+    seedStaleTransition();
+    // Override: existing open proposal at triggeringState=drifting with a
+    // previously-written drafting-tier draft. maybeCreateProposal returns
+    // reason="already_open" with this row as `existing`.
+    (prisma.docUpdateProposal.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "prop-drift-existing",
+      status: "open",
+      triggeringState: "drifting",
+      draftedAt: new Date("2026-05-21T20:00:00Z"),
+      draftBody: "old drifting-tier body",
+      draftBodyHash: "hash-old",
+      draftError: null,
+      relatedCommits: null,
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    // 1) Proposal escalation update: triggeringState bumped + draft cleared.
+    expect(prisma.docUpdateProposal.update).toHaveBeenCalledWith({
+      where: { id: "prop-drift-existing" },
+      data: {
+        triggeringState: "stale",
+        draftBody: null,
+        draftBodyHash: null,
+        draftedAt: null,
+        draftError: null,
+        draftSignalIds: [],
+        draftEventIds: [],
+        draftModel: null,
+      },
+    });
+    // 2) Drafter re-enqueued for the same proposal id.
+    expect(mockLlmQueueAdd).toHaveBeenCalledWith(
+      "generate-doc-update-draft",
+      expect.objectContaining({
+        orgId: "org-1",
+        proposalId: "prop-drift-existing",
+      }),
+    );
+    // 3) No new proposal was created.
+    expect(prisma.docUpdateProposal.create).not.toHaveBeenCalled();
+  });
+
+  it("does NOT escalate stale→stale on an already-open stale proposal (idempotent)", async () => {
+    seedStaleTransition();
+    // Same drift level — already_open dedup, no escalation.
+    (prisma.docUpdateProposal.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "prop-stale-existing",
+      status: "open",
+      triggeringState: "stale",
+      draftedAt: new Date("2026-05-21T20:00:00Z"),
+      relatedCommits: null,
+    });
+
+    await process(makeJob({ orgId: "org-1" }));
+
+    expect(prisma.docUpdateProposal.update).not.toHaveBeenCalled();
     const drafterCalls = mockLlmQueueAdd.mock.calls.filter(
       (c) => c[0] === "generate-doc-update-draft",
     );

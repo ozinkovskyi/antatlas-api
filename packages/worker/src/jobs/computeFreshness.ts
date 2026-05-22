@@ -31,6 +31,28 @@ import { llmQueue } from "../queues.js";
 const prisma = new PrismaClient();
 const logger = pino({ name: "computeFreshness" });
 
+// Severity rank for FreshnessScore. Used to take the worst of the two
+// freshness tracks (legacy calendar bucket vs new signal-aware state) so
+// neither one can hide the other.
+const SCORE_SEVERITY: Record<FreshnessScore, number> = {
+  fresh: 0,
+  drifting: 1,
+  stale: 2,
+  dead: 3,
+};
+
+/** Coerce the new-track FreshnessState (which has "unknown") to a legacy
+ *  FreshnessScore value ("unknown" → "fresh", caps at "stale"). */
+function stateToScore(state: string | null | undefined): FreshnessScore {
+  if (state === "drifting" || state === "stale") return state;
+  return "fresh";
+}
+
+/** Return whichever score is higher severity. */
+function worstScore(a: FreshnessScore, b: FreshnessScore): FreshnessScore {
+  return SCORE_SEVERITY[a] >= SCORE_SEVERITY[b] ? a : b;
+}
+
 export async function process(job: Job<ComputeFreshnessPayload>) {
   try {
     return await runCompute(job);
@@ -357,18 +379,31 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
         : codeLastChangedAt ?? specLastChangedAt;
 
     let staleDays = 0;
-    let score: FreshnessScore = "fresh";
+    let calendarScore: FreshnessScore = "fresh";
     if (lastRelevantChangeAt && docLastUpdatedAt) {
       staleDays = computeStaleDays(lastRelevantChangeAt, docLastUpdatedAt);
-      score = scoreFromStaleDays(staleDays);
+      calendarScore = scoreFromStaleDays(staleDays);
     }
+
+    // The legacy `FreshnessScore.score` historically used calendar-only
+    // `scoreFromStaleDays(staleDays)`. After an Apply that lied: write-back
+    // bumps `confluencePage.lastUpdatedAt` to "now", so a new commit landing
+    // minutes later yields `staleDays = 0` and the legacy track returns
+    // `fresh` while the signal-aware `DocFreshnessState.state` correctly
+    // returns `drifting`. Symmetrically the new track caps at `stale` and
+    // has no `dead` bucket — at 90+ calendar-days the legacy track has
+    // historically reported `dead` and the dashboard relies on it.
+    //
+    // Fix: take the WORSE of the two tracks. Calendar handles the very-old
+    // tail (dead); new state handles the post-Apply / breaking-signal case
+    // where calendar undershoots. `staleDays` stays calendar-derived for
+    // tooltip-style "X days behind" surfaces.
+    let score: FreshnessScore = worstScore(stateToScore(newFreshnessState?.state), calendarScore);
 
     // K1 — evergreen docs never drift via the legacy score path. The new
     // event-driven DocFreshnessState path already honors evergreen via
-    // decideFreshnessFromEvents (line 247); without this branch the
-    // dashboard's score column showed `stale` while `state` showed `fresh`,
-    // the same two-table-drift class of bug Impact-3 fixed for code dates.
-    // BREAKING signals (handled in the event-driven path) still demote.
+    // decideFreshnessFromEvents (line 247) so this is belt-and-suspenders
+    // for any caller that bypasses the new path.
     if (evergreen) {
       score = "fresh";
       staleDays = 0;
@@ -510,16 +545,26 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
           repoId: match.repoId ?? null,
         });
       }
-      // F3 (B2) — fire the drafter when a NEW proposal was created on a
-      // → stale transition. Drifting transitions skip the drafter (system
-      // design §3 — drifting is too noisy; the dashboard already surfaces
-      // it). The drafter's own abstain gate (B1) re-checks consent + token
-      // budget + match quality, so the enqueue is cheap when those fail.
-      // Defensive null-check on result.created: the maybeCreateProposal
-      // contract guarantees non-null when reason="created", but tests with
-      // unmocked prisma.docUpdateProposal.create can violate that contract.
+      // F3 (B2) — fire the drafter when a NEW proposal was created on ANY
+      // drift transition (drifting OR stale). The drafter has its own
+      // abstain gates (no-consent, low-confidence, evergreen, macro-bearing,
+      // oversized, budget-exhausted, invalid-output) plus a per-org Redis-
+      // backed token budget cap, so enqueuing on drifting is cheap when
+      // those fail and produces a suggested update when they pass.
+      //
+      // Two branches:
+      //   A) `created` — first proposal for this drift; enqueue drafter.
+      //   B) `already_open` + drifting→stale escalation — the open proposal
+      //      was minted when only drifting; the page is now stale and
+      //      deserves a stale-tier draft. Update triggeringState, clear
+      //      the stale draft metadata, re-enqueue.
+      //
+      // Defensive null-check on result.created/result.existing: the
+      // maybeCreateProposal contract guarantees non-null in their
+      // respective reasons, but tests with unmocked
+      // prisma.docUpdateProposal.create can violate that contract.
       const createdProposalId = result.reason === "created" ? result.created?.id : null;
-      if (createdProposalId && newFreshnessState.state === "stale") {
+      if (createdProposalId) {
         try {
           await llmQueue.add(JOBS.GENERATE_DOC_UPDATE_DRAFT, {
             orgId,
@@ -532,6 +577,36 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
           logger.warn(
             { err, orgId, proposalId: createdProposalId },
             "Failed to enqueue drafter — freshness state still written",
+          );
+        }
+      } else if (
+        result.reason === "already_open" &&
+        newFreshnessState.state === "stale" &&
+        result.existing?.triggeringState === "drifting"
+      ) {
+        const escalatedId = result.existing.id;
+        try {
+          await prisma.docUpdateProposal.update({
+            where: { id: escalatedId },
+            data: {
+              triggeringState: "stale",
+              draftBody: null,
+              draftBodyHash: null,
+              draftedAt: null,
+              draftError: null,
+              draftSignalIds: [],
+              draftEventIds: [],
+              draftModel: null,
+            },
+          });
+          await llmQueue.add(JOBS.GENERATE_DOC_UPDATE_DRAFT, {
+            orgId,
+            proposalId: escalatedId,
+          } satisfies GenerateDocUpdateDraftPayload);
+        } catch (err) {
+          logger.warn(
+            { err, orgId, proposalId: escalatedId },
+            "Failed to escalate drift→stale proposal — drafter not re-fired",
           );
         }
       }

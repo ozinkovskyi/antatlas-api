@@ -110,7 +110,20 @@ export async function maybeCreateProposal(
   if (latest && latest.status === "open") {
     return { created: null, reason: "already_open", existing: latest };
   }
-  if (latest && latest.triggeringState === newState) {
+  // Suppress duplicates ONLY when the latest closure was a real human
+  // dismissal at the same drift level. The doc demonstrably did NOT
+  // advance, so re-surfacing would be noise. For:
+  //   - `applied`        → doc was written via write-back; new drift is genuinely new
+  //   - `superseded`     → replaced by a newer proposal; new drift is genuinely new
+  //   - dismissed with `AUTO_CLOSE_REASON` (P1.4b) → auto-closed because the
+  //     doc returned to fresh; subsequent drift is a fresh event
+  // … we must create a new proposal.
+  const isHumanDismissedAtSameState =
+    !!latest &&
+    latest.status === "dismissed" &&
+    latest.dismissedReason !== AUTO_CLOSE_REASON &&
+    latest.triggeringState === newState;
+  if (isHumanDismissedAtSameState) {
     return { created: null, reason: "no_transition" };
   }
 

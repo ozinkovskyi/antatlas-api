@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { PrismaClient } from "@prisma/client";
-import { maybeCreateProposal } from "../matching/docUpdateProposal.js";
+import { maybeCreateProposal, AUTO_CLOSE_REASON } from "../matching/docUpdateProposal.js";
 
 const prisma = new PrismaClient();
 const RUN_ID = `proposal-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -295,6 +295,96 @@ describe("maybeCreateProposal — drift detection", () => {
     expect(all[1]!.triggeringState).toBe("stale");
     expect(all[2]!.status).toBe("open");
     expect(all[2]!.triggeringState).toBe("drifting");
+  });
+
+  // Post-Apply alignment fix — the `no_transition` dedup originally suppressed
+  // a new proposal whenever the latest closed proposal was at the same drift
+  // level, regardless of HOW it closed. That treated `applied` (doc moved
+  // forward) identically to `dismissed` (reviewer said no). After this fix
+  // the dedup only fires for human-dismissed at the same state; closures
+  // that advanced the doc (applied / superseded / auto_closed) allow a fresh
+  // proposal to open on the next drift event.
+  it("creates a new proposal when latest was APPLIED at the same drift level (doc moved forward, new drift is genuinely new)", async () => {
+    const first = await maybeCreateProposal(prisma, {
+      orgId, matchId, docSourceId,
+      previousState: "fresh", newState: "drifting",
+    });
+    expect(first.reason).toBe("created");
+    // Simulate: reviewer approved, write-back ran, doc advanced.
+    await prisma.docUpdateProposal.update({
+      where: { id: first.created!.id },
+      data: {
+        status: "applied",
+        applyingAt: new Date(),
+        appliedAt: new Date(),
+      },
+    });
+
+    // New commits land → state recomputes to drifting. Pre-fix this returned
+    // no_transition. Post-fix it must create a new proposal.
+    const second = await maybeCreateProposal(prisma, {
+      orgId, matchId, docSourceId,
+      previousState: "fresh", newState: "drifting",
+    });
+    expect(second.reason).toBe("created");
+    expect(second.created?.triggeringState).toBe("drifting");
+
+    const all = await prisma.docUpdateProposal.findMany({ where: { matchId }, orderBy: { createdAt: "asc" } });
+    expect(all).toHaveLength(2);
+    expect(all[0]!.status).toBe("applied");
+    expect(all[1]!.status).toBe("open");
+  });
+
+  it("creates a new proposal when latest was AUTO_CLOSED at the same drift level (doc returned to fresh then drifted again)", async () => {
+    const first = await maybeCreateProposal(prisma, {
+      orgId, matchId, docSourceId,
+      previousState: "fresh", newState: "drifting",
+    });
+    expect(first.reason).toBe("created");
+    // P1.4b — fresh transition would auto-close with the AUTO_CLOSE_REASON
+    // sentinel. Simulate that closure directly.
+    await prisma.docUpdateProposal.update({
+      where: { id: first.created!.id },
+      data: { status: "dismissed", dismissedReason: AUTO_CLOSE_REASON },
+    });
+
+    // Doc drifts again to the same level — auto-closed prior is NOT a
+    // human "no", so we surface a new proposal.
+    const second = await maybeCreateProposal(prisma, {
+      orgId, matchId, docSourceId,
+      previousState: "fresh", newState: "drifting",
+    });
+    expect(second.reason).toBe("created");
+    expect(second.created?.triggeringState).toBe("drifting");
+
+    const all = await prisma.docUpdateProposal.findMany({ where: { matchId }, orderBy: { createdAt: "asc" } });
+    expect(all).toHaveLength(2);
+    expect(all[0]!.status).toBe("dismissed");
+    expect(all[0]!.dismissedReason).toBe(AUTO_CLOSE_REASON);
+    expect(all[1]!.status).toBe("open");
+  });
+
+  it("creates a new proposal when latest was SUPERSEDED at the same drift level", async () => {
+    const first = await maybeCreateProposal(prisma, {
+      orgId, matchId, docSourceId,
+      previousState: "fresh", newState: "drifting",
+    });
+    expect(first.reason).toBe("created");
+    await prisma.docUpdateProposal.update({
+      where: { id: first.created!.id },
+      data: { status: "superseded" },
+    });
+
+    const second = await maybeCreateProposal(prisma, {
+      orgId, matchId, docSourceId,
+      previousState: "fresh", newState: "drifting",
+    });
+    expect(second.reason).toBe("created");
+
+    const all = await prisma.docUpdateProposal.findMany({ where: { matchId }, orderBy: { createdAt: "asc" } });
+    expect(all).toHaveLength(2);
+    expect(all[0]!.status).toBe("superseded");
+    expect(all[1]!.status).toBe("open");
   });
 
   it("dismissed at drifting + brief fresh dip + drifts again → no_transition (don't re-surface what was already dismissed at this level)", async () => {
