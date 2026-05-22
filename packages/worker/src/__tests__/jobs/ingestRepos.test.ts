@@ -10,7 +10,13 @@ vi.mock("@prisma/client", () => {
       // internal ids back to GitHub repo ids for filtering.
       findMany: vi.fn().mockResolvedValue([]),
     },
-    file: { upsert: vi.fn(), updateMany: vi.fn(), deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
+    file: {
+      upsert: vi.fn(),
+      updateMany: vi.fn(),
+      // Win #2: bulk-load existing files to skip getFileCommits when blob unchanged.
+      findMany: vi.fn().mockResolvedValue([]),
+      deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
+    },
     spec: { findUnique: vi.fn(), upsert: vi.fn() },
     syncJob: { update: vi.fn() },
     $transaction: vi.fn(async (ops: Array<Promise<unknown>>) => Promise.all(ops)),
@@ -54,6 +60,8 @@ import {
   listRepos,
   getFileTree,
   getFileContent,
+  listCommits,
+  getFileCommits,
 } from "../../integrations/github.client.js";
 import { processGitHubIngestion } from "../../jobs/ingestRepos.js";
 import type { Job } from "bullmq";
@@ -435,6 +443,191 @@ describe("ingestRepos — B5.10 prunes File rows removed from the GitHub tree", 
     const extractCall = mockQueueAdd.mock.calls.find((c) => c[0] === "extract-dependencies");
     expect(extractCall).toBeDefined();
     expect(extractCall![1]).toMatchObject({ orgId: "org-1" });
+  });
+
+  // ─── GitHub-sync speedup #2: skip per-file getFileCommits when blob unchanged ───
+  //
+  // Pre-fix: per-file getFileCommits ran sequentially for every code file
+  // in the tree (up to 500) regardless of whether the blob actually changed
+  // — that's ~30s of wasted GitHub calls per stable repo. Post-fix: a bulk
+  // findMany builds a path→contentHash map; the loop skips files whose
+  // tree-side SHA matches the stored contentHash.
+  it("Win #2 — skips getFileCommits when File.contentHash equals tree-side SHA (blob unchanged)", async () => {
+    (listRepos as ReturnType<typeof vi.fn>).mockResolvedValue([baseRepo]);
+    (prisma.repository.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "repo-row-1",
+      orgId: "org-1",
+      name: "payments",
+      fullName: "acme/payments",
+      defaultBranch: "main",
+      lastSyncedHeadSha: null,  // force full ingest path
+    });
+    (listCommits as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { sha: "new-head", commit: {}, parents: [] },
+    ]);
+    // Four code files in tree: two with unchanged blobs (skip), two new.
+    (getFileTree as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { path: "src/a.ts", sha: "blob-a-same", size: 100, type: "blob" },
+      { path: "src/b.ts", sha: "blob-b-same", size: 200, type: "blob" },
+      { path: "src/c.ts", sha: "blob-c-new",  size: 300, type: "blob" },
+      { path: "src/d.ts", sha: "blob-d-new",  size: 400, type: "blob" },
+    ]);
+    // Existing rows for a.ts and b.ts with matching contentHash → skip.
+    // c.ts has a STALE hash, d.ts has no row → fetch.
+    (prisma.file.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { path: "src/a.ts", contentHash: "blob-a-same" },
+      { path: "src/b.ts", contentHash: "blob-b-same" },
+      { path: "src/c.ts", contentHash: "blob-c-OLD" },
+    ]);
+    (getFileCommits as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { sha: "commit-1", commit: { author: { date: "2026-05-22T00:00:00Z", name: "alice" } } },
+    ]);
+
+    await processGitHubIngestion(makeJob({ orgId: "org-1", installationId: 1 }));
+
+    // Only c.ts (stale hash) + d.ts (no row) should trigger API calls.
+    const calls = (getFileCommits as ReturnType<typeof vi.fn>).mock.calls;
+    const calledPaths = calls.map((c) => c[3]).sort();
+    expect(calledPaths).toEqual(["src/c.ts", "src/d.ts"]);
+  });
+
+  it("Win #2 — all blobs match → ZERO getFileCommits calls", async () => {
+    (listRepos as ReturnType<typeof vi.fn>).mockResolvedValue([baseRepo]);
+    (prisma.repository.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "repo-row-1",
+      orgId: "org-1",
+      name: "payments",
+      fullName: "acme/payments",
+      defaultBranch: "main",
+      lastSyncedHeadSha: null,
+    });
+    (listCommits as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { sha: "any-head", commit: {}, parents: [] },
+    ]);
+    (getFileTree as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { path: "src/x.ts", sha: "blob-x", size: 100, type: "blob" },
+      { path: "src/y.ts", sha: "blob-y", size: 200, type: "blob" },
+    ]);
+    (prisma.file.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { path: "src/x.ts", contentHash: "blob-x" },
+      { path: "src/y.ts", contentHash: "blob-y" },
+    ]);
+
+    await processGitHubIngestion(makeJob({ orgId: "org-1", installationId: 1 }));
+
+    expect(getFileCommits).not.toHaveBeenCalled();
+  });
+
+  // ─── GitHub-sync speedup #1: early-exit when HEAD unchanged ──────────
+  //
+  // Probe via listCommits(perPage=1) before walking the tree. If the
+  // current defaultBranch HEAD equals repo.lastSyncedHeadSha, skip
+  // getFileTree + per-file getFileCommits + backfill entirely. Saves
+  // 30-120s per unchanged repo on a typical refresh.
+  it("Win #1 — skips ingest when probe HEAD matches lastSyncedHeadSha", async () => {
+    (listRepos as ReturnType<typeof vi.fn>).mockResolvedValue([baseRepo]);
+    (prisma.repository.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "repo-row-1",
+      orgId: "org-1",
+      name: "payments",
+      fullName: "acme/payments",
+      defaultBranch: "main",
+      lastSyncedHeadSha: "head-abc-123",
+    });
+    (listCommits as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { sha: "head-abc-123", commit: {}, parents: [] },
+    ]);
+
+    await processGitHubIngestion(makeJob({ orgId: "org-1", installationId: 1 }));
+
+    // Tree walk skipped, backfill skipped, no progress-band-end update.
+    expect(getFileTree).not.toHaveBeenCalled();
+    expect(mockBackfill).not.toHaveBeenCalled();
+    expect(prisma.repository.update).not.toHaveBeenCalled();
+    // Probe DID happen — single API call with perPage=1.
+    expect(listCommits).toHaveBeenCalledWith(
+      expect.anything(),
+      "acme",
+      "payments",
+      expect.objectContaining({ sha: "main", perPage: 1 }),
+    );
+  });
+
+  it("Win #1 — proceeds + writes new HEAD when probe differs from lastSyncedHeadSha", async () => {
+    (listRepos as ReturnType<typeof vi.fn>).mockResolvedValue([baseRepo]);
+    (prisma.repository.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "repo-row-1",
+      orgId: "org-1",
+      name: "payments",
+      fullName: "acme/payments",
+      defaultBranch: "main",
+      lastSyncedHeadSha: "old-head-xxx",
+    });
+    (listCommits as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { sha: "new-head-yyy", commit: {}, parents: [] },
+    ]);
+    (getFileTree as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await processGitHubIngestion(makeJob({ orgId: "org-1", installationId: 1 }));
+
+    expect(getFileTree).toHaveBeenCalled();
+    expect(mockBackfill).toHaveBeenCalled();
+    // Final update writes the NEW HEAD sha.
+    expect(prisma.repository.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: "repo-row-1" },
+        data: expect.objectContaining({ lastSyncedHeadSha: "new-head-yyy" }),
+      }),
+    );
+  });
+
+  it("Win #1 — cold start (lastSyncedHeadSha=null) proceeds and records first HEAD", async () => {
+    (listRepos as ReturnType<typeof vi.fn>).mockResolvedValue([baseRepo]);
+    (prisma.repository.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "repo-row-1",
+      orgId: "org-1",
+      name: "payments",
+      fullName: "acme/payments",
+      defaultBranch: "main",
+      lastSyncedHeadSha: null,
+    });
+    (listCommits as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { sha: "first-head-zzz", commit: {}, parents: [] },
+    ]);
+    (getFileTree as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await processGitHubIngestion(makeJob({ orgId: "org-1", installationId: 1 }));
+
+    expect(getFileTree).toHaveBeenCalled();
+    expect(prisma.repository.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ lastSyncedHeadSha: "first-head-zzz" }),
+      }),
+    );
+  });
+
+  it("Win #1 — empty probe (orphan/empty repo) proceeds with full ingest and does NOT write a bogus HEAD", async () => {
+    (listRepos as ReturnType<typeof vi.fn>).mockResolvedValue([baseRepo]);
+    (prisma.repository.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "repo-row-1",
+      orgId: "org-1",
+      name: "payments",
+      fullName: "acme/payments",
+      defaultBranch: "main",
+      lastSyncedHeadSha: null,
+    });
+    // Probe returns no commits — empty repo / new repo with no history.
+    (listCommits as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (getFileTree as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+
+    await expect(
+      processGitHubIngestion(makeJob({ orgId: "org-1", installationId: 1 })),
+    ).resolves.not.toThrow();
+
+    expect(getFileTree).toHaveBeenCalled();
+    // Final update is called, but WITHOUT lastSyncedHeadSha (currentHead was null).
+    const updateCall = (prisma.repository.update as ReturnType<typeof vi.fn>).mock.calls[0]?.[0];
+    expect(updateCall?.data).not.toHaveProperty("lastSyncedHeadSha");
   });
 
   it("dispatches EXTRACT_DEPENDENCIES even when scoped to githubRepoIds (newly-added repos still kick off matching)", async () => {

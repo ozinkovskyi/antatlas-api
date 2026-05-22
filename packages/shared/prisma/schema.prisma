@@ -231,6 +231,13 @@ model Repository {
   defaultBranch String    @default("main")
   language      String?
   lastSyncedAt  DateTime?
+  // GitHub-sync speedup #1 — HEAD sha of defaultBranch at the END of the
+  // last successful ingest. ingestRepos probes the current HEAD via a
+  // perPage=1 listCommits call; if it equals this value, the repo is
+  // unchanged since last sync and we skip the file-tree walk + per-file
+  // getFileCommits + backfill entirely. Written only after the ingest
+  // for this repo succeeds, so a mid-sync crash retries cleanly.
+  lastSyncedHeadSha String?
   fileCount     Int       @default(0)
   createdAt     DateTime  @default(now())
   updatedAt     DateTime  @updatedAt

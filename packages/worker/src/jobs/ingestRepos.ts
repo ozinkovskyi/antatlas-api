@@ -5,6 +5,7 @@ import { JOBS, SYNC_STATUS, type IngestReposPayload } from "@antatlas/shared";
 import {
   getInstallationToken,
   listRepos,
+  listCommits,
   getFileTree,
   getFileCommits,
   getFileContent,
@@ -139,6 +140,40 @@ async function doIngestion(job: Job<IngestReposPayload>) {
       },
     });
 
+    // GitHub-sync speedup #1 — Cheap HEAD probe via listCommits(perPage=1).
+    // ~150ms / 1 API call. If the defaultBranch HEAD hasn't moved since the
+    // last successful ingest, the file-tree walk + per-file getFileCommits
+    // (up to 500 sequential API calls per repo) + backfillRepoChangeEvents
+    // are all guaranteed no-ops — skip them entirely. Saves 30-120s per
+    // unchanged repo, which is the dominant cost on a typical refresh.
+    let currentHead: string | null = null;
+    try {
+      const probe = await listCommits(token, owner!, ghRepo.name, {
+        sha: ghRepo.default_branch,
+        perPage: 1,
+      });
+      currentHead = probe[0]?.sha ?? null;
+    } catch (err) {
+      // Probe failure (rate-limit, transient 5xx) is non-fatal — fall
+      // through to the full ingest path. `currentHead` stays null so the
+      // success-side update at the bottom won't write a bogus value.
+      logger.warn(
+        { err: err instanceof Error ? err.message : String(err), repoId: repo.id },
+        "HEAD probe failed — proceeding with full ingest",
+      );
+    }
+
+    if (currentHead && currentHead === repo.lastSyncedHeadSha) {
+      logger.info(
+        { repoId: repo.id, fullName: ghRepo.full_name, head: currentHead.slice(0, 7) },
+        "Repo unchanged since last sync — skipping ingest",
+      );
+      // Consume this repo's slice of the progress band so the spinner
+      // doesn't jump backwards when subsequent repos run.
+      await updateSyncJob(syncJobId, { progress: repoStageProgress(ri, 1.0) });
+      continue;
+    }
+
     logger.info({ repoId: repo.id, fullName: ghRepo.full_name }, "Fetching file tree");
 
     let treeFiles;
@@ -203,27 +238,47 @@ async function doIngestion(job: Job<IngestReposPayload>) {
       })
       .slice(0, COMMIT_FETCH_LIMIT);
 
+    // GitHub-sync speedup #2 — bulk-load existing File rows so we can skip
+    // getFileCommits for files whose blob SHA (`contentHash`) didn't change
+    // since last sync. If the blob is byte-identical, the file's latest
+    // commit cannot have moved → all 3 `lastCommit*` fields are still
+    // current. On a typical repo where 5-20 files change out of 200, this
+    // skips ~95% of the per-file API calls.
+    const existingByPath = new Map<string, { contentHash: string | null }>();
+    if (codeFiles.length > 0) {
+      const rows = await prisma.file.findMany({
+        where: { repoId: repo.id, path: { in: codeFiles.map((f) => f.path) } },
+        select: { path: true, contentHash: true },
+      });
+      for (const r of rows) existingByPath.set(r.path, { contentHash: r.contentHash });
+    }
+
     // Throttle progress writes during the commit-fetch loop: ~10 ticks per
     // repo (or every 50 files, whichever fewer). The loop is the slowest
     // part of single-repo sync — without ticks the spinner sat at 20%.
     const commitProgressEvery = Math.max(1, Math.floor(codeFiles.length / 10));
     for (let fi = 0; fi < codeFiles.length; fi++) {
       const f = codeFiles[fi]!;
-      try {
-        const commits = await getFileCommits(token, owner!, ghRepo.name, f.path);
-        const latest = commits[0];
-        if (latest) {
-          await prisma.file.updateMany({
-            where: { repoId: repo.id, path: f.path },
-            data: {
-              lastCommitSha: latest.sha,
-              lastCommitDate: new Date(latest.commit.author.date),
-              lastCommitAuthor: latest.commit.author.name,
-            },
-          });
+      const existing = existingByPath.get(f.path);
+      // Speedup #2: blob unchanged → skip the API call entirely.
+      const blobUnchanged = !!existing && existing.contentHash === f.sha;
+      if (!blobUnchanged) {
+        try {
+          const commits = await getFileCommits(token, owner!, ghRepo.name, f.path);
+          const latest = commits[0];
+          if (latest) {
+            await prisma.file.updateMany({
+              where: { repoId: repo.id, path: f.path },
+              data: {
+                lastCommitSha: latest.sha,
+                lastCommitDate: new Date(latest.commit.author.date),
+                lastCommitAuthor: latest.commit.author.name,
+              },
+            });
+          }
+        } catch {
+          // Non-fatal — continue
         }
-      } catch {
-        // Non-fatal — continue
       }
 
       if (fi > 0 && fi % commitProgressEvery === 0) {
@@ -395,7 +450,17 @@ async function doIngestion(job: Job<IngestReposPayload>) {
 
     await prisma.repository.update({
       where: { id: repo.id },
-      data: { fileCount, lastSyncedAt: new Date() },
+      data: {
+        fileCount,
+        lastSyncedAt: new Date(),
+        // GitHub-sync speedup #1 — record the HEAD we just successfully
+        // ingested. The next refresh probes the current HEAD and compares
+        // against this value to decide whether to skip. Writing at the END
+        // (not the beginning) means a mid-ingest crash leaves the prior
+        // value intact so the next attempt re-syncs cleanly. `null` probe
+        // (e.g. probe failed, see above) means we keep the existing value.
+        ...(currentHead ? { lastSyncedHeadSha: currentHead } : {}),
+      },
     });
 
     logger.info({ repoId: repo.id, fileCount }, "Repo ingestion complete");
