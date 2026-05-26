@@ -26,6 +26,14 @@ export async function meRoutes(fastify: FastifyInstance) {
           name: org.name,
           clerkOrgId: org.clerkOrgId,
         },
+        // B10 / ADR-002 — surface caller's role so the frontend can gate
+        // Owner-only buttons (team admin, settings) without a round-trip.
+        // Backend remains authoritative — UI gating is a UX hint, not
+        // security; protected routes re-check via requireRole.
+        membership: {
+          role: request.membership.role,
+          joinedAt: request.membership.joinedAt,
+        },
         connections: {
           github: githubConnection
             ? { connected: true, accountLogin: githubConnection.accountLogin }
