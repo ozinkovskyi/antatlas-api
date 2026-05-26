@@ -1,18 +1,33 @@
 import { z } from "zod";
 
-// Tier A only writes two role values: "owner" (creator backfill) and
-// "member" (Clerk webhook upsert). Tier B will migrate this column to a
-// Postgres enum; if junk values land here in the meantime, the enum
-// migration fails on the cast. Enforce at write time so Tier B is safe.
+// B9 / ADR-002 — three-tier role hierarchy. Backend enum mirrors the
+// Postgres `OrgMemberRole` enum so writes are validated identically at
+// both layers. Hierarchy: `Owner ⊃ Approver ⊃ Viewer`.
 //
-// Centralised here so every write site (webhook in A2, future invite
-// route in Tier B) parses through the same guard rather than duplicating
-// string literals.
-export const ORG_MEMBER_ROLES = ["owner", "member"] as const;
+// Champion is NOT a 4th role — it's per-service ownership metadata,
+// orthogonal to this enum (see schema.prisma Champion model + ADR-002).
+//
+// Centralised here so every write site (clerkWebhook, orgs.ts creator
+// flow, Tier B invite endpoint) parses through the same guard.
+export const ORG_MEMBER_ROLES = ["Owner", "Approver", "Viewer"] as const;
 export type OrgMemberRole = (typeof ORG_MEMBER_ROLES)[number];
 
 export const OrgMemberRoleSchema = z.enum(ORG_MEMBER_ROLES);
 
 export function assertOrgMemberRole(value: unknown): OrgMemberRole {
   return OrgMemberRoleSchema.parse(value);
+}
+
+// B10 — hierarchy helper used by `requireRole` middleware. Returns true
+// if `actual` is the same as `required` OR strictly higher in the
+// hierarchy. Owner satisfies any requirement; Viewer satisfies only
+// "Viewer" requirements.
+const ROLE_RANK: Record<OrgMemberRole, number> = {
+  Owner: 3,
+  Approver: 2,
+  Viewer: 1,
+};
+
+export function roleSatisfies(actual: OrgMemberRole, required: OrgMemberRole): boolean {
+  return ROLE_RANK[actual] >= ROLE_RANK[required];
 }

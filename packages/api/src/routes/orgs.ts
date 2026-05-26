@@ -43,7 +43,8 @@ export async function orgsRoutes(fastify: FastifyInstance) {
           data: {
             orgId: created.id,
             clerkUserId: request.userId,
-            role: "owner",
+            // B9 / ADR-002 — first creator is always Owner.
+            role: "Owner",
           },
         });
         return created;

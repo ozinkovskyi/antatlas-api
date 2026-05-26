@@ -115,13 +115,15 @@ model OrgAuditEvent {
 // migrate to a Postgres enum; keep this column nullable-tolerant in
 // reads.
 model OrganizationMember {
-  id            String    @id @default(uuid())
+  id            String        @id @default(uuid())
   orgId         String
   clerkUserId   String
-  role          String    @default("member")
-  joinedAt      DateTime  @default(now())
+  // B9 — migrated from free-string to enum per ADR-002. Default `Viewer`
+  // — new invitees land read-only; Owners explicitly promote to Approver.
+  role          OrgMemberRole @default(Viewer)
+  joinedAt      DateTime      @default(now())
   deactivatedAt DateTime?
-  updatedAt     DateTime  @updatedAt
+  updatedAt     DateTime      @updatedAt
 
   org      Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
   // B8 — back-relation for Champion.member. Cascade on hard-delete so
@@ -140,6 +142,15 @@ model OrganizationMember {
   @@index([clerkUserId, deactivatedAt])
   @@index([orgId, deactivatedAt])
   @@map("organization_members")
+}
+
+// B9 / ADR-002 — three-tier role hierarchy. `Owner ⊃ Approver ⊃ Viewer`.
+// Champion is orthogonal (per-service ownership), not a 4th tier — see
+// Champion model below and ADR-002 for the design rationale.
+enum OrgMemberRole {
+  Owner
+  Approver
+  Viewer
 }
 
 // ============================================================

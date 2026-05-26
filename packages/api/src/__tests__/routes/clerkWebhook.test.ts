@@ -218,9 +218,74 @@ describe("POST /api/v1/webhooks/clerk", () => {
     expect(res.statusCode).toBe(200);
     expect(mockPrisma.organizationMember.upsert).toHaveBeenCalledWith({
       where: { orgId_clerkUserId: { orgId: "antatlas-org-1", clerkUserId: USER_ID } },
-      create: { orgId: "antatlas-org-1", clerkUserId: USER_ID, role: "member" },
+      // B15 / ADR-002 — fixture has Clerk role "basic_member" → AntAtlas Viewer.
+      create: { orgId: "antatlas-org-1", clerkUserId: USER_ID, role: "Viewer" },
       update: { deactivatedAt: null },
     });
+    await app.close();
+  });
+
+  it("B15 — Clerk 'admin' role maps to AntAtlas Owner", async () => {
+    const app = await buildTestServer();
+    const body = JSON.stringify({
+      type: "organizationMembership.created",
+      data: {
+        id: "orgmem_admin",
+        organization: { id: ORG_ID },
+        public_user_data: { user_id: USER_ID },
+        role: "admin", // Clerk admin
+      },
+    });
+    const ts = Math.floor(Date.now() / 1000);
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/webhooks/clerk",
+      headers: {
+        "content-type": "application/json",
+        "svix-id": "msg_admin",
+        "svix-timestamp": String(ts),
+        "svix-signature": signRequest(body, "msg_admin", ts),
+      },
+      payload: body,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(mockPrisma.organizationMember.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        create: expect.objectContaining({ role: "Owner" }),
+      }),
+    );
+    await app.close();
+  });
+
+  it("B15 — unknown Clerk role falls back to Viewer (defense in depth)", async () => {
+    const app = await buildTestServer();
+    const body = JSON.stringify({
+      type: "organizationMembership.created",
+      data: {
+        id: "orgmem_weird",
+        organization: { id: ORG_ID },
+        public_user_data: { user_id: USER_ID },
+        role: "some-future-clerk-role",
+      },
+    });
+    const ts = Math.floor(Date.now() / 1000);
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/webhooks/clerk",
+      headers: {
+        "content-type": "application/json",
+        "svix-id": "msg_weird",
+        "svix-timestamp": String(ts),
+        "svix-signature": signRequest(body, "msg_weird", ts),
+      },
+      payload: body,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(mockPrisma.organizationMember.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        create: expect.objectContaining({ role: "Viewer" }),
+      }),
+    );
     await app.close();
   });
 

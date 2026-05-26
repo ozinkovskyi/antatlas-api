@@ -194,15 +194,25 @@ export async function clerkWebhookRoutes(fastify: FastifyInstance) {
       }
 
       if (event.type === "organizationMembership.created") {
+        // B15 / ADR-002 — Clerk role → AntAtlas role mapping:
+        //   Clerk "admin"        → AntAtlas Owner
+        //   Clerk "basic_member" → AntAtlas Viewer  (default)
+        //   any other Clerk role → AntAtlas Viewer (defense-in-depth)
+        // Approver is NEVER assigned by webhook — Owners must promote
+        // members to Approver explicitly via Settings UI. Documented
+        // in ADR-002 to avoid "10 Clerk admins → 10 Owners" sprawl.
+        const clerkRole = event.data?.role;
+        const antatlasRole = clerkRole === "admin" ? "Owner" : "Viewer";
+
         // Upsert with "update: { deactivatedAt: null }" so a re-add after a
         // soft-delete reactivates the row in place. `role` is NOT touched on
-        // update — preserves the "owner" backfill from A1 if the creator's
-        // own .created event arrives after we've already seeded them.
+        // update — preserves any prior promotion to Approver/Owner if the
+        // member's .created event arrives after manual role assignment.
         await prisma.organizationMember.upsert({
           where: {
             orgId_clerkUserId: { orgId: org.id, clerkUserId: clerkUserId! },
           },
-          create: { orgId: org.id, clerkUserId: clerkUserId!, role: "member" },
+          create: { orgId: org.id, clerkUserId: clerkUserId!, role: antatlasRole },
           update: { deactivatedAt: null },
         });
         return reply.code(200).send({ received: true, action: "membership_upserted" });

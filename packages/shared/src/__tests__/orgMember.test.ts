@@ -37,7 +37,7 @@ describe("OrganizationMember", () => {
     const m = await prisma.organizationMember.create({
       data: { orgId: org.id, clerkUserId: `u-${RUN_ID}-a` },
     });
-    expect(m.role).toBe("member");
+    expect(m.role).toBe("Viewer");
     expect(m.joinedAt).toBeInstanceOf(Date);
     expect(m.deactivatedAt).toBeNull();
   });
@@ -184,7 +184,7 @@ describe("OrganizationMember", () => {
         },
       });
       expect(owner, `org ${org.id} missing creator backfill row`).not.toBeNull();
-      expect(owner?.role).toBe("owner");
+      expect(owner?.role).toBe("Owner");
     }
   });
 });
