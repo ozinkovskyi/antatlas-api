@@ -313,3 +313,200 @@ describe("streamClaude (P2 SSE primitive)", () => {
     expect(headers["x-api-key"]).toBeDefined();
   });
 });
+
+// ────────────────────────────────────────────────────────────────────
+// A1 — Anthropic prompt caching on the system prompt
+// ────────────────────────────────────────────────────────────────────
+//
+// The static system prompts in claude.client.ts (LINKING / SUMMARY /
+// PROPOSAL_DRAFT / DOC_GENERATION) are cacheable across calls within
+// Anthropic's 5-min ephemeral TTL. The cache is tagged by sending the
+// system field as an array `[{ type: "text", text, cache_control: {
+// type: "ephemeral" } }]` instead of a plain string.
+//
+// These tests guard both surfaces:
+//   • callClaude (non-streaming, used by linker + summarizer)
+//   • streamClaude (used by the drafter via callClaudeExtendedWithUsage)
+// AND verify the new SSE parser fields + callClaudeExtendedWithUsage
+// surface cache tokens correctly.
+
+describe("A1 prompt caching — request shape", () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it("callClaude sends system as array with cache_control: ephemeral", async () => {
+    globalThis.fetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({ content: [{ type: "text", text: "x" }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    ) as unknown as typeof fetch;
+
+    const { callClaude } = await import("../../integrations/claude.client.js");
+    await callClaude("my-system-prompt", "user", "claude-sonnet-4-6");
+
+    const init = ((globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0]![1] ?? {}) as RequestInit;
+    const body = JSON.parse(init.body as string) as {
+      system: Array<{ type: string; text: string; cache_control: { type: string } }>;
+    };
+    expect(Array.isArray(body.system)).toBe(true);
+    expect(body.system).toHaveLength(1);
+    expect(body.system[0]!.type).toBe("text");
+    expect(body.system[0]!.text).toBe("my-system-prompt");
+    expect(body.system[0]!.cache_control).toEqual({ type: "ephemeral" });
+  });
+
+  it("streamClaude sends system as array with cache_control: ephemeral", async () => {
+    const fetchMock = vi.fn(async () => {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "message_start", message: { usage: {} } })}\n\n`));
+          c.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "message_delta", usage: { output_tokens: 0 } })}\n\n`));
+          c.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const { streamClaude } = await import("../../integrations/claude.client.js");
+    for await (const _ of streamClaude("my-drafter-prompt", "user", 4096, "claude-sonnet-4-6")) {
+      // drain
+    }
+
+    const init = (fetchMock.mock.calls[0]![1] ?? {}) as RequestInit;
+    const body = JSON.parse(init.body as string) as {
+      system: Array<{ type: string; text: string; cache_control: { type: string } }>;
+    };
+    expect(Array.isArray(body.system)).toBe(true);
+    expect(body.system[0]!.text).toBe("my-drafter-prompt");
+    expect(body.system[0]!.cache_control).toEqual({ type: "ephemeral" });
+  });
+});
+
+describe("A1 prompt caching — SSE parser surfaces cache tokens", () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  function mockFetchOk(body: string): ReturnType<typeof vi.fn> {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(encoder.encode(body));
+        c.close();
+      },
+    });
+    const fetchMock = vi.fn(async () =>
+      new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }),
+    );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    return fetchMock;
+  }
+
+  function sseFrame(json: object): string {
+    return `data: ${JSON.stringify(json)}\n\n`;
+  }
+
+  it("captures cache_read_input_tokens + cache_creation_input_tokens from message_start, yields on message_delta", async () => {
+    mockFetchOk([
+      sseFrame({
+        type: "message_start",
+        message: {
+          usage: {
+            input_tokens: 800,
+            cache_read_input_tokens: 1188,    // hit — Sonnet drafter prompt
+            cache_creation_input_tokens: 0,
+          },
+        },
+      }),
+      sseFrame({ type: "content_block_delta", delta: { type: "text_delta", text: "ok" } }),
+      sseFrame({ type: "message_delta", usage: { output_tokens: 3 } }),
+    ].join(""));
+
+    const { streamClaude } = await import("../../integrations/claude.client.js");
+    const chunks = [];
+    for await (const c of streamClaude("sys", "user", 100, "claude-sonnet-4-6")) {
+      chunks.push(c);
+    }
+    const finalChunk = chunks[chunks.length - 1]!;
+    expect(finalChunk.cacheReadInputTokens).toBe(1188);
+    expect(finalChunk.cacheCreationInputTokens).toBe(0);
+    expect(finalChunk.outputTokens).toBe(3);
+  });
+
+  it("defaults cache fields to 0 when Anthropic omits them (untagged or pre-cache call)", async () => {
+    mockFetchOk([
+      sseFrame({ type: "message_start", message: { usage: { input_tokens: 800 } } }),
+      sseFrame({ type: "content_block_delta", delta: { type: "text_delta", text: "ok" } }),
+      sseFrame({ type: "message_delta", usage: { output_tokens: 1 } }),
+    ].join(""));
+
+    const { streamClaude } = await import("../../integrations/claude.client.js");
+    const chunks = [];
+    for await (const c of streamClaude("sys", "user", 100, "claude-sonnet-4-6")) {
+      chunks.push(c);
+    }
+    const finalChunk = chunks[chunks.length - 1]!;
+    expect(finalChunk.cacheReadInputTokens).toBe(0);
+    expect(finalChunk.cacheCreationInputTokens).toBe(0);
+  });
+
+  it("callClaudeExtendedWithUsage returns { text, usage } with cache totals", async () => {
+    mockFetchOk([
+      sseFrame({
+        type: "message_start",
+        message: {
+          usage: {
+            input_tokens: 500,
+            cache_read_input_tokens: 1100,
+            cache_creation_input_tokens: 0,
+          },
+        },
+      }),
+      sseFrame({ type: "content_block_delta", delta: { type: "text_delta", text: "<p>" } }),
+      sseFrame({ type: "content_block_delta", delta: { type: "text_delta", text: "result</p>" } }),
+      sseFrame({ type: "message_delta", usage: { output_tokens: 7 } }),
+    ].join(""));
+
+    const { callClaudeExtendedWithUsage } = await import("../../integrations/claude.client.js");
+    const result = await callClaudeExtendedWithUsage("sys", "user", 100, "claude-sonnet-4-6");
+    expect(result.text).toBe("<p>result</p>");
+    expect(result.usage.cacheReadInputTokens).toBe(1100);
+    expect(result.usage.cacheCreationInputTokens).toBe(0);
+    expect(result.usage.inputTokens).toBe(500);
+    expect(result.usage.outputTokens).toBe(7);
+  });
+
+  it("callClaudeExtendedWithUsage reports cache_creation_input_tokens on first call in TTL window", async () => {
+    mockFetchOk([
+      sseFrame({
+        type: "message_start",
+        message: {
+          usage: {
+            input_tokens: 100,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 1188,  // first call: cache write
+          },
+        },
+      }),
+      sseFrame({ type: "content_block_delta", delta: { type: "text_delta", text: "x" } }),
+      sseFrame({ type: "message_delta", usage: { output_tokens: 1 } }),
+    ].join(""));
+
+    const { callClaudeExtendedWithUsage } = await import("../../integrations/claude.client.js");
+    const result = await callClaudeExtendedWithUsage("sys", "user", 100, "claude-sonnet-4-6");
+    expect(result.usage.cacheReadInputTokens).toBe(0);
+    expect(result.usage.cacheCreationInputTokens).toBe(1188);
+  });
+});

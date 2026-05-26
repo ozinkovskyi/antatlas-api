@@ -957,6 +957,14 @@ model DrafterRunLog {
   // Empty array = no violations.
   structuralIssues   Json?
 
+  // A1 — Anthropic prompt-cache telemetry from message_start.usage.
+  // cacheReadInputTokens > 0 means we got a cache hit and paid the
+  // discounted rate; cacheCreationInputTokens > 0 means we wrote a
+  // fresh entry and paid the 1.25× surcharge. Null when the call
+  // shape didn't report them (legacy rows pre-A1, or test mocks).
+  cacheReadInputTokens     Int?
+  cacheCreationInputTokens Int?
+
   org      Organization      @relation(fields: [orgId], references: [id], onDelete: Cascade)
   proposal DocUpdateProposal @relation(fields: [proposalId], references: [id], onDelete: Cascade)
 

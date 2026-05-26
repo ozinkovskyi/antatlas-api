@@ -8,6 +8,7 @@ import {
   PageBodyFetcher,
 } from "../../jobs/generateDocUpdateDraft.js";
 import { InMemoryTokenLedger } from "../../jobs/proposalDrafterUtils.js";
+import type { CallClaudeUsage } from "../../integrations/claude.client.js";
 
 // F3 (B1) — drafter worker tests.
 //
@@ -37,6 +38,9 @@ interface MockPrismaState {
   events: Record<string, unknown>[];
   signals: Record<string, unknown>[];
   updates: Record<string, unknown>[];
+  // A1 — captures DrafterRunLog.create payloads so cache-token wiring
+  // can be asserted by the cache-telemetry tests.
+  runLogs: Record<string, unknown>[];
 }
 
 function buildPrismaMock(state: MockPrismaState) {
@@ -72,6 +76,16 @@ function buildPrismaMock(state: MockPrismaState) {
     specChangeSignal: {
       findMany: vi.fn(async ({ where }: { where: { id: { in: string[] } } }) => {
         return state.signals.filter((s) => where.id.in.includes(s["id"] as string));
+      }),
+    },
+    // A1 — DrafterRunLog persistence assertions. The writeRunLog call site
+    // is wrapped in try/catch that swallows errors, so without this mock
+    // missing-table errors would be silently logged and the test would
+    // not catch missing cache-token wiring.
+    drafterRunLog: {
+      create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
+        state.runLogs.push(data);
+        return data;
       }),
     },
   };
@@ -114,12 +128,16 @@ function baseState(over: Partial<MockPrismaState> = {}): MockPrismaState {
     events: [{ id: "evt-1", commitHeadline: "feat: rename /widgets to /items", authorLogin: "alice", authoredAt: new Date("2026-05-10T00:00:00Z") }],
     signals: [{ id: "sig-1", changeType: "endpoint_removed", pointer: "GET /widgets", before: { method: "GET", path: "/widgets" }, after: null }],
     updates: [],
+    runLogs: [],
     ...over,
   };
 }
 
 function buildCtx(state: MockPrismaState, opts: {
-  callClaude?: (system: string, user: string, maxTokens?: number, model?: string) => Promise<string>;
+  // A1 — callClaude now returns { text, usage? } so the orchestrator can
+  // forward prompt-cache telemetry to DrafterRunLog. Default mock returns
+  // empty usage; specific tests override to assert cache-token wiring.
+  callClaude?: (system: string, user: string, maxTokens?: number, model?: string) => Promise<{ text: string; usage?: CallClaudeUsage }>;
   fetchPageBody?: PageBodyFetcher["fetchPageBody"];
   now?: () => Date;
   ledger?: InMemoryTokenLedger;
@@ -134,11 +152,14 @@ function buildCtx(state: MockPrismaState, opts: {
     // Win #14: Claude now returns a JSON patch document, not a free-text
     // body. Default mock: a single replace patch that turns "current body"
     // into "updated body" + the Sources object.
-    callClaude: opts.callClaude ?? vi.fn(async () =>
-      JSON.stringify({
+    // A1: wrapped in the new { text, usage } tuple shape.
+    callClaude: opts.callClaude ?? vi.fn(async () => ({
+      text: JSON.stringify({
         patches: [{ op: "replace", find: "<p>current body</p>", with: "<p>updated body</p>" }],
         sources: { events: ["evt-1"], signals: ["sig-1"] },
-      })),
+      }),
+      usage: {},
+    })),
     ledger: opts.ledger ?? new InMemoryTokenLedger(),
     policy: DEFAULT_DRAFTER_POLICY,
     now: opts.now ?? (() => new Date("2026-05-13T12:00:00Z")),
@@ -147,21 +168,27 @@ function buildCtx(state: MockPrismaState, opts: {
   return { ctx, prismaMock, logger };
 }
 
-/** Win #14 — helper to build the JSON patch document mock callClaude returns. */
+/** Win #14 — helper to build the JSON patch document mock callClaude returns.
+ *  A1 — returns the new { text, usage } tuple shape; pass `usage` to
+ *  override (e.g. simulate prompt-cache hits in cache-telemetry tests). */
 function mockPatchOutput(opts: {
   patches?: { op: "replace"; find: string; with: string }[];
   sourceEventIds?: string[];
   sourceSignalIds?: string[];
-} = {}): string {
-  return JSON.stringify({
-    patches: opts.patches ?? [
-      { op: "replace", find: "<p>current body</p>", with: "<p>updated body</p>" },
-    ],
-    sources: {
-      events: opts.sourceEventIds ?? ["evt-1"],
-      signals: opts.sourceSignalIds ?? ["sig-1"],
-    },
-  });
+  usage?: CallClaudeUsage;
+} = {}): { text: string; usage: CallClaudeUsage } {
+  return {
+    text: JSON.stringify({
+      patches: opts.patches ?? [
+        { op: "replace", find: "<p>current body</p>", with: "<p>updated body</p>" },
+      ],
+      sources: {
+        events: opts.sourceEventIds ?? ["evt-1"],
+        signals: opts.sourceSignalIds ?? ["sig-1"],
+      },
+    }),
+    usage: opts.usage ?? {},
+  };
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -1142,7 +1169,7 @@ describe("generateDocUpdateDraft — Win #14 patch-output integration", () => {
   it("abstains with `patch-malformed` when Claude returns invalid JSON", async () => {
     const state = baseState();
     const { ctx, prismaMock } = buildCtx(state, {
-      callClaude: async () => "not json — this is free text",
+      callClaude: async () => ({ text: "not json — this is free text", usage: {} }),
     });
 
     const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
@@ -1183,6 +1210,114 @@ describe("generateDocUpdateDraft — Win #14 patch-output integration", () => {
     expect(updateArgs.data.draftBody).not.toMatch(/Sources: events=/);
     // Audit lives in the columns.
     expect(updateArgs.data.draftEventIds).toEqual(["evt-1"]);
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────
+// A1 — prompt-cache telemetry persisted to DrafterRunLog
+// ────────────────────────────────────────────────────────────────────
+//
+// The orchestrator reads `usage.cacheReadInputTokens` and
+// `usage.cacheCreationInputTokens` from the callClaude tuple and pipes
+// them into every writeRunLog call (success + post-LLM abstain).
+// Without these tests, swallowed-error semantics in writeRunLog would
+// hide a regression silently — DrafterRunLog rows would land with
+// null cache fields and the diagnostics endpoint's cacheHitRate would
+// always report null.
+
+describe("generateDocUpdateDraft — A1 prompt-cache telemetry", () => {
+  it("persists cacheReadInputTokens + cacheCreationInputTokens from the call usage tuple on drafted runs", async () => {
+    const state = baseState();
+    const { ctx } = buildCtx(state, {
+      // Simulate a cache HIT: read=1188, creation=0 (subsequent call in TTL).
+      callClaude: vi.fn(async () => mockPatchOutput({
+        usage: {
+          inputTokens: 800,
+          outputTokens: 50,
+          cacheReadInputTokens: 1188,
+          cacheCreationInputTokens: 0,
+        },
+      })),
+    });
+    const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+    expect(result.outcome).toBe("drafted");
+    expect(state.runLogs).toHaveLength(1);
+    const logEntry = state.runLogs[0]!;
+    expect(logEntry.cacheReadInputTokens).toBe(1188);
+    expect(logEntry.cacheCreationInputTokens).toBe(0);
+  });
+
+  it("persists cacheCreationInputTokens on the cache-write call (first in 5-min TTL)", async () => {
+    const state = baseState();
+    const { ctx } = buildCtx(state, {
+      // Simulate a cache MISS / write: read=0, creation=1188 (first call).
+      callClaude: vi.fn(async () => mockPatchOutput({
+        usage: {
+          inputTokens: 200,
+          outputTokens: 50,
+          cacheReadInputTokens: 0,
+          cacheCreationInputTokens: 1188,
+        },
+      })),
+    });
+    const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+    expect(result.outcome).toBe("drafted");
+    expect(state.runLogs[0]!.cacheReadInputTokens).toBe(0);
+    expect(state.runLogs[0]!.cacheCreationInputTokens).toBe(1188);
+  });
+
+  it("persists null cache fields when the call usage tuple omits them (legacy / Haiku path)", async () => {
+    const state = baseState();
+    const { ctx } = buildCtx(state, {
+      // Empty usage — simulates a call site that doesn't report cache totals
+      // (e.g. drafter-fast on Haiku, where the prompt is below the 2048
+      // cache floor and Anthropic returns no cache_read/creation fields).
+      callClaude: vi.fn(async () => mockPatchOutput({ usage: {} })),
+    });
+    const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+    expect(result.outcome).toBe("drafted");
+    expect(state.runLogs[0]!.cacheReadInputTokens).toBeNull();
+    expect(state.runLogs[0]!.cacheCreationInputTokens).toBeNull();
+  });
+
+  it("persists cache tokens on POST-LLM abstain paths (e.g. patch-malformed)", async () => {
+    // A1 wires cacheRead/Creation through ALL 7 writeRunLog call sites
+    // — drafted + 6 post-LLM abstain branches. The orchestrator captures
+    // the cache tokens right after the Claude call returns and threads
+    // them into every subsequent writeRunLog call uniformly. Without
+    // this assertion, a refactor that drops the cache fields from one
+    // abstain branch would deflate cacheHitRate in production
+    // (abstained runs would silently underreport hits).
+    //
+    // Using `patch-malformed` as the canary because it's the easiest
+    // abstain to trigger — return non-JSON from callClaude. All other
+    // POST-LLM abstain branches share the same `cacheReadInputTokens:
+    // runCacheReadInputTokens, cacheCreationInputTokens:
+    // runCacheCreationInputTokens` lines, so this one test pins the wiring.
+    const state = baseState();
+    const { ctx } = buildCtx(state, {
+      callClaude: vi.fn(async () => ({
+        text: "not valid JSON",
+        usage: {
+          inputTokens: 800,
+          outputTokens: 5,
+          cacheReadInputTokens: 1188,
+          cacheCreationInputTokens: 0,
+        },
+      })),
+    });
+    const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+    expect(result.outcome).toBe("abstained");
+    if (result.outcome === "abstained") {
+      expect(result.reason).toBe("patch-malformed");
+    }
+    // The drafter row was still recorded (failure-with-telemetry pattern),
+    // and cache tokens from the failed call were preserved.
+    expect(state.runLogs).toHaveLength(1);
+    expect(state.runLogs[0]!.outcome).toBe("abstained");
+    expect(state.runLogs[0]!.abstainReason).toBe("patch-malformed");
+    expect(state.runLogs[0]!.cacheReadInputTokens).toBe(1188);
+    expect(state.runLogs[0]!.cacheCreationInputTokens).toBe(0);
   });
 });
 

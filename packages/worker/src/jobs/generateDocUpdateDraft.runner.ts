@@ -24,7 +24,7 @@ import pino from "pino";
 import { JOBS, type GenerateDocUpdateDraftPayload } from "@antatlas/shared";
 import { config } from "../config.js";
 import {
-  callClaudeExtended as callClaudeExtendedReal,
+  callClaudeExtendedWithUsage,
   modelForRole,
 } from "../integrations/claude.client.js";
 import {
@@ -92,8 +92,11 @@ export async function processProposalDraft(
   const ctx = makeDrafterContext({
     prisma,
     fetcher: productionFetcher,
+    // A1 — switched to the *WithUsage variant so prompt-cache token totals
+    // flow into the orchestrator → writeRunLog → DrafterRunLog. The cache
+    // tag itself is set inside streamClaude on the system prompt.
     callClaude: (system, user, maxTokens, model) =>
-      callClaudeExtendedReal(
+      callClaudeExtendedWithUsage(
         system,
         user,
         maxTokens ?? 4096,

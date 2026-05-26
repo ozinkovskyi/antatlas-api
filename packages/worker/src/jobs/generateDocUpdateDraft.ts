@@ -32,7 +32,11 @@ import type { Prisma, PrismaClient } from "@prisma/client";
 import { createHash } from "node:crypto";
 
 import { isBreakingSpecChange } from "@antatlas/shared";
-import { PROPOSAL_DRAFT_SYSTEM_PROMPT, modelForRole } from "../integrations/claude.client.js";
+import {
+  PROPOSAL_DRAFT_SYSTEM_PROMPT,
+  modelForRole,
+  type CallClaudeUsage,
+} from "../integrations/claude.client.js";
 import {
   DrafterAbstainReason,
   InMemoryTokenLedger,
@@ -106,13 +110,17 @@ export interface PageBodyFetcher {
  *  Win #16 — `model` is an optional override. When provided, the runner's
  *  lambda passes it to `callClaudeExtended` instead of the default drafter
  *  model bound at runner construction time. Used by the adaptive routing
- *  logic in the orchestrator to send simple proposals to Haiku. */
+ *  logic in the orchestrator to send simple proposals to Haiku.
+ *
+ *  A1 (prompt caching) — returns the response text PLUS usage tuple
+ *  (input/output/cache tokens). The orchestrator forwards usage to
+ *  DrafterRunLog. Test mocks return `{ text, usage: {} }`. */
 export type CallClaudeFn = (
   system: string,
   user: string,
   maxTokens?: number,
   model?: string,
-) => Promise<string>;
+) => Promise<{ text: string; usage?: CallClaudeUsage }>;
 
 /** Aggregate dependencies the drafter needs. The job wrapper (B1.b)
  *  constructs the production instance; tests construct mocks. */
@@ -376,6 +384,12 @@ export async function generateDocUpdateDraft(
   const runStartMs = ctx.now().getTime();
   let runAutoRepairs: readonly AutoRepair[] = [];
   let runStructuralIssues: readonly StructuralViolation[] = [];
+  // A1 — cache-token telemetry captured from Claude's `message_start`
+  // usage. Populated when the system prompt cache_control tag (set in
+  // claude.client.ts) hits an existing cache entry. Threaded into every
+  // post-LLM writeRunLog call below.
+  let runCacheReadInputTokens: number | null = null;
+  let runCacheCreationInputTokens: number | null = null;
 
   let llmRawJson: string;
   let estimatedTokens = 0;
@@ -386,12 +400,18 @@ export async function generateDocUpdateDraft(
     // the model returns when its output is complete; extra room doesn't
     // slow generation.
     const maxOutputTokens = computeMaxOutputTokens(consent.maxBodyBytes);
-    llmRawJson = await ctx.callClaude(
+    const claudeResult = await ctx.callClaude(
       PROPOSAL_DRAFT_SYSTEM_PROMPT,
       userMessage,
       maxOutputTokens,
       chosenModel,
     );
+    llmRawJson = claudeResult.text;
+    // A1 — capture cache totals from the call's usage tuple. Null when
+    // upstream didn't report them (e.g. test mock returning bare usage:{}).
+    runCacheReadInputTokens = claudeResult.usage?.cacheReadInputTokens ?? null;
+    runCacheCreationInputTokens =
+      claudeResult.usage?.cacheCreationInputTokens ?? null;
     // Conservative token estimate: 1 token ≈ 4 chars (English). The patch
     // output is much smaller than the legacy full-body output, so this
     // estimate is dominated by the input.
@@ -412,6 +432,8 @@ export async function generateDocUpdateDraft(
       outputBytes: llmRawJson.length, outcome: "abstained",
       abstainReason: "patch-malformed",
       autoRepairs: [], structuralIssues: [],
+      cacheReadInputTokens: runCacheReadInputTokens,
+      cacheCreationInputTokens: runCacheCreationInputTokens,
     });
     return await abstain(ctx, loaded, "patch-malformed", detail);
   }
@@ -426,6 +448,8 @@ export async function generateDocUpdateDraft(
       outputBytes: llmRawJson.length, outcome: "abstained",
       abstainReason: "patch-not-applied",
       autoRepairs: [], structuralIssues: [],
+      cacheReadInputTokens: runCacheReadInputTokens,
+      cacheCreationInputTokens: runCacheCreationInputTokens,
     });
     return await abstain(
       ctx,
@@ -476,6 +500,8 @@ export async function generateDocUpdateDraft(
       outputBytes: llmRaw.length, outcome: "abstained",
       abstainReason: "invalid-output",
       autoRepairs: runAutoRepairs, structuralIssues: [],
+      cacheReadInputTokens: runCacheReadInputTokens,
+      cacheCreationInputTokens: runCacheCreationInputTokens,
     });
     return await abstain(ctx, loaded, "invalid-output", detail);
   }
@@ -510,6 +536,8 @@ export async function generateDocUpdateDraft(
       outputBytes: llmRaw.length, outcome: "abstained",
       abstainReason: abstainReasonForValidation(bodyValidation.reason),
       autoRepairs: runAutoRepairs, structuralIssues: [],
+      cacheReadInputTokens: runCacheReadInputTokens,
+      cacheCreationInputTokens: runCacheCreationInputTokens,
     });
     return await abstain(
       ctx,
@@ -533,6 +561,8 @@ export async function generateDocUpdateDraft(
       outputBytes: llmRaw.length, outcome: "abstained",
       abstainReason: "structural-invalid",
       autoRepairs: runAutoRepairs, structuralIssues: runStructuralIssues,
+      cacheReadInputTokens: runCacheReadInputTokens,
+      cacheCreationInputTokens: runCacheCreationInputTokens,
     });
     return await abstain(ctx, loaded, "structural-invalid", detail);
   }
@@ -572,6 +602,8 @@ export async function generateDocUpdateDraft(
       outputBytes: llmRaw.length, outcome: "abstained",
       abstainReason: "macro-sentinel-mismatch",
       autoRepairs: runAutoRepairs, structuralIssues: runStructuralIssues,
+      cacheReadInputTokens: runCacheReadInputTokens,
+      cacheCreationInputTokens: runCacheCreationInputTokens,
     });
     return await abstain(ctx, loaded, "macro-sentinel-mismatch", detail);
   }
@@ -610,6 +642,8 @@ export async function generateDocUpdateDraft(
     outputBytes: Buffer.byteLength(persistedBody, "utf8"),
     outcome: "drafted",
     autoRepairs: runAutoRepairs, structuralIssues: runStructuralIssues,
+    cacheReadInputTokens: runCacheReadInputTokens,
+    cacheCreationInputTokens: runCacheCreationInputTokens,
   });
 
   ctx.logger.info(
@@ -880,6 +914,10 @@ interface RunLogInput {
   abstainReason?: DrafterAbstainReason;
   autoRepairs: readonly { pattern: string; count: number; example: string }[];
   structuralIssues: readonly { tag: string; expectedParents: readonly string[]; actualParent: string | null }[];
+  // A1 — prompt-cache telemetry from Anthropic's message_start.usage.
+  // Null when the call didn't surface them (test mocks, older clients).
+  cacheReadInputTokens: number | null;
+  cacheCreationInputTokens: number | null;
 }
 
 async function writeRunLog(
@@ -901,6 +939,8 @@ async function writeRunLog(
         elapsedMs: ctx.now().getTime() - input.runStartMs,
         autoRepairs: input.autoRepairs as unknown as Prisma.InputJsonValue,
         structuralIssues: input.structuralIssues as unknown as Prisma.InputJsonValue,
+        cacheReadInputTokens: input.cacheReadInputTokens,
+        cacheCreationInputTokens: input.cacheCreationInputTokens,
       },
     });
   } catch (err) {

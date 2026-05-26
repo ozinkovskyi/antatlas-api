@@ -444,6 +444,11 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
             elapsedMs: true,
             inputBytes: true,
             outputBytes: true,
+            // A1 — prompt-cache telemetry. Null on legacy rows + on calls
+            // where the model didn't report (drafter-fast on Haiku is
+            // expected to skip — below its 2048-token cache floor).
+            cacheReadInputTokens: true,
+            cacheCreationInputTokens: true,
           },
         });
         const total = rows.length;
@@ -465,6 +470,30 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
         const elapsedSorted = rows.map((r) => r.elapsedMs).sort((a, b) => a - b);
         const p50 = elapsedSorted[Math.floor(elapsedSorted.length / 2)] ?? null;
         const p95 = elapsedSorted[Math.floor(elapsedSorted.length * 0.95)] ?? null;
+        // A1 — cache-hit rate. Computed only over rows where the model
+        // reported usage; rows with all-null cache fields are excluded
+        // from BOTH numerator and denominator (avoids deflating the rate
+        // on legacy rows + Haiku runs that can't cache). Numerator is
+        // cacheRead; denominator is cacheRead + cacheCreation + uncached
+        // input tokens (= inputBytes-derived estimate? no — use the
+        // reported cache totals only, and require both fields non-null
+        // to count). Null when the window has no reporting rows.
+        let cacheReadSum = 0;
+        let cacheCreationSum = 0;
+        let cacheReportingRows = 0;
+        for (const r of rows) {
+          if (
+            r.cacheReadInputTokens !== null ||
+            r.cacheCreationInputTokens !== null
+          ) {
+            cacheReadSum += r.cacheReadInputTokens ?? 0;
+            cacheCreationSum += r.cacheCreationInputTokens ?? 0;
+            cacheReportingRows += 1;
+          }
+        }
+        const cacheTotalCacheable = cacheReadSum + cacheCreationSum;
+        const cacheHitRate =
+          cacheTotalCacheable > 0 ? cacheReadSum / cacheTotalCacheable : null;
         return reply.send({
           since: sinceRaw,
           windowHours: hours,
@@ -475,6 +504,14 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
           abstainByReason,
           byRoute,
           elapsedMs: { p50, p95 },
+          // A1 — prompt-cache observability. `cacheReportingRows` is the
+          // denominator-eligible count so operators can see how much
+          // signal `cacheHitRate` is computed from. `null` rate means
+          // no row in window reported cache usage.
+          cacheHitRate,
+          cacheReadInputTokens: cacheReadSum,
+          cacheCreationInputTokens: cacheCreationSum,
+          cacheReportingRows,
         });
       },
     );

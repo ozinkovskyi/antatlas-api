@@ -19,6 +19,15 @@ Living index of deferred work. Each item is a self-contained file with re-open t
 | Per-paragraph drafter mode (L3 — patch-based output) | Backlog (deferred) | 5d | [drafter-per-paragraph-mode.md](./drafter-per-paragraph-mode.md) |
 | ~~max_tokens=2000 truncation~~ | RESOLVED 2026-05-14 | — | [drafter-max-tokens-truncation.md](./drafter-max-tokens-truncation.md) |
 
+## Drafter (F3) performance
+
+| Item | Priority | Effort | File |
+|---|---|---|---|
+| Anthropic prompt caching on the system prompt | P1 | 4h | [drafter-prompt-caching.md](./drafter-prompt-caching.md) |
+| Parallelize pre-LLM I/O (consent + ledger + evidence + body fetch) | P1 | 1d | [drafter-parallel-pre-llm-io.md](./drafter-parallel-pre-llm-io.md) |
+| Per-proposal lock granularity (replace org-wide `PROPOSAL_PIPELINE_SCOPE`) | P1 | 3-5d | [drafter-per-proposal-lock.md](./drafter-per-proposal-lock.md) |
+| Small-wins bundle (addBulk enqueue + parallel writeback GETs + macro dedup) | P2 | 4h | [drafter-small-wins-bundle.md](./drafter-small-wins-bundle.md) |
+
 ## Concurrency primitives
 
 | Item | Priority | Effort | File |
@@ -41,9 +50,13 @@ Living index of deferred work. Each item is a self-contained file with re-open t
 1. **Ship `refresh-silent-drop-visibility.md`** first — the 2026-05-14 scope-split fix is invisible without it. Cheapest 1-day item with highest trust impact.
 2. Then `refresh-progress-and-cancel.md` — completes the UX trust loop on refresh.
 3. Then `drafter-streaming.md` — biggest architectural win for the drafter; unlocks mid-flight progress + cancel without a separate effort.
-4. `refresh-incremental-linking.md` and `ingest-parallelize-spaces.md` are independent perf wins; sequence as capacity allows.
-5. `lock-backoff-jitter.md` after silent-drop-visibility ships (so longer waits aren't user-hostile).
-6. `bullmq-job-classes.md` is the big architectural refactor — only when production telemetry says we need it.
+4. `drafter-prompt-caching.md` — cheapest drafter perf win (4h, ~25-30% input-token savings); ship before the rest of the drafter perf tier so its impact is measurable on top.
+5. `drafter-parallel-pre-llm-io.md` — 1-day standalone latency cut (~500-1500ms per draft).
+6. `drafter-per-proposal-lock.md` — biggest throughput win for batched orgs (~3× faster); ship after the prompt-cache lands so before/after metrics are clean.
+7. `drafter-small-wins-bundle.md` — fold into any of items 4-6 as opportunistic cleanup; not worth its own PR.
+8. `refresh-incremental-linking.md` and `ingest-parallelize-spaces.md` are independent perf wins; sequence as capacity allows.
+9. `lock-backoff-jitter.md` after silent-drop-visibility ships (so longer waits aren't user-hostile).
+10. `bullmq-job-classes.md` is the big architectural refactor — only when production telemetry says we need it.
 
 ## How to add a new backlog item
 

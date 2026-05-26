@@ -113,7 +113,10 @@ function buildCtx(
   const ctx: DrafterContext = {
     prisma: buildPrismaMock(state) as unknown as DrafterContext["prisma"],
     fetcher,
-    callClaude: vi.fn(async () => opts.claudeOutput),
+    // A1 — callClaude now returns { text, usage } so the orchestrator can
+    // forward prompt-cache telemetry to DrafterRunLog. Eval fixtures don't
+    // care about usage; pass an empty object.
+    callClaude: vi.fn(async () => ({ text: opts.claudeOutput, usage: {} })),
     ledger: new InMemoryTokenLedger(),
     policy: DEFAULT_DRAFTER_POLICY,
     now: () => new Date("2026-05-13T12:00:00Z"),

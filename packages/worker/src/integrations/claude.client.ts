@@ -83,7 +83,11 @@ export async function callClaude(
     body: JSON.stringify({
       model,
       max_tokens: 2000,
-      system: systemPrompt,
+      // Prompt caching — system prompts are static across calls; tagging
+      // with cache_control lets Anthropic serve them from cache at ~10%
+      // standard rate on subsequent calls within the 5-min TTL window.
+      // Linker + summarizer share this surface; drafter uses streamClaude.
+      system: [{ type: "text", text: systemPrompt, cache_control: { type: "ephemeral" } }],
       messages: [{ role: "user", content: userMessage }],
     }),
   });
@@ -257,6 +261,24 @@ export interface ClaudeStreamChunk {
   inputTokens?: number;
   /** Cumulative output tokens (populated on the final message_delta). */
   outputTokens?: number;
+  /** Tokens served from Anthropic prompt cache on this call. Populated on
+   *  message_start when the system prompt is `cache_control`-tagged and
+   *  hits an existing cache entry. Zero on cache-miss / untagged calls. */
+  cacheReadInputTokens?: number;
+  /** Tokens WRITTEN to the prompt cache on this call (cache-creation
+   *  surcharge applies). Populated on message_start on the first call
+   *  in a 5-min TTL window. Zero on hits and on subsequent calls. */
+  cacheCreationInputTokens?: number;
+}
+
+/** Aggregate usage totals from a Claude call. Returned by the
+ *  `*WithUsage` variants so callers (e.g. the drafter runner) can
+ *  surface cache-hit telemetry without re-parsing SSE events. */
+export interface CallClaudeUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadInputTokens?: number;
+  cacheCreationInputTokens?: number;
 }
 
 /**
@@ -293,7 +315,9 @@ export async function* streamClaude(
       model,
       max_tokens: maxTokens,
       stream: true,
-      system: systemPrompt,
+      // Prompt caching on the static system prompt. See callClaude above
+      // for the cost-shape rationale; drafter routes funnel through here.
+      system: [{ type: "text", text: systemPrompt, cache_control: { type: "ephemeral" } }],
       messages: [{ role: "user", content: userMessage }],
     }),
     // @ts-expect-error — bundled undici-types vs installed undici disagree
@@ -306,6 +330,11 @@ export async function* streamClaude(
   }
 
   let inputTokens = 0;
+  // Prompt-cache telemetry captured off message_start.usage; emitted on
+  // the final message_delta yield so the wrapper (callClaudeExtendedWithUsage)
+  // can surface cache-hit rate to DrafterRunLog without re-parsing SSE.
+  let cacheReadInputTokens = 0;
+  let cacheCreationInputTokens = 0;
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -331,7 +360,13 @@ export async function* streamClaude(
 
           let event: {
             type?: string;
-            message?: { usage?: { input_tokens?: number } };
+            message?: {
+              usage?: {
+                input_tokens?: number;
+                cache_read_input_tokens?: number;
+                cache_creation_input_tokens?: number;
+              };
+            };
             delta?: { text?: string; type?: string };
             usage?: { output_tokens?: number };
           };
@@ -345,6 +380,10 @@ export async function* streamClaude(
 
           if (event.type === "message_start") {
             inputTokens = event.message?.usage?.input_tokens ?? 0;
+            cacheReadInputTokens =
+              event.message?.usage?.cache_read_input_tokens ?? 0;
+            cacheCreationInputTokens =
+              event.message?.usage?.cache_creation_input_tokens ?? 0;
           } else if (event.type === "content_block_delta" && event.delta?.type === "text_delta") {
             const text = event.delta.text ?? "";
             if (text) yield { delta: text, inputTokens };
@@ -353,6 +392,8 @@ export async function* streamClaude(
               delta: "",
               inputTokens,
               outputTokens: event.usage?.output_tokens,
+              cacheReadInputTokens,
+              cacheCreationInputTokens,
             };
           }
           // Ignore content_block_start, content_block_stop, ping, message_stop —
@@ -386,6 +427,34 @@ export async function callClaudeExtended(
     accumulated += chunk.delta;
   }
   return accumulated;
+}
+
+/**
+ * Same as `callClaudeExtended` but also returns the final usage tuple
+ * (input/output/cache tokens). Used by the drafter runner to surface
+ * prompt-cache hits to DrafterRunLog without forcing every caller to
+ * re-implement SSE accumulation.
+ */
+export async function callClaudeExtendedWithUsage(
+  systemPrompt: string,
+  userMessage: string,
+  maxTokens: number,
+  model: string,
+): Promise<{ text: string; usage: CallClaudeUsage }> {
+  let accumulated = "";
+  const usage: CallClaudeUsage = {};
+  for await (const chunk of streamClaude(systemPrompt, userMessage, maxTokens, model)) {
+    accumulated += chunk.delta;
+    if (chunk.inputTokens !== undefined) usage.inputTokens = chunk.inputTokens;
+    if (chunk.outputTokens !== undefined) usage.outputTokens = chunk.outputTokens;
+    if (chunk.cacheReadInputTokens !== undefined) {
+      usage.cacheReadInputTokens = chunk.cacheReadInputTokens;
+    }
+    if (chunk.cacheCreationInputTokens !== undefined) {
+      usage.cacheCreationInputTokens = chunk.cacheCreationInputTokens;
+    }
+  }
+  return { text: accumulated, usage };
 }
 
 // ---- Doc Generation Prompts ----

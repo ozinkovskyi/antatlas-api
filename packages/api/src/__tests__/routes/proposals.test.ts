@@ -17,6 +17,12 @@ const mockPrisma = vi.hoisted(() => ({
   sourceFetchAudit: {
     create: vi.fn(),
   },
+  // A1 — diagnostics endpoint reads DrafterRunLog rows to compute
+  // cacheHitRate; the model needs to be present on the mocked client
+  // even though only findMany is exercised.
+  drafterRunLog: {
+    findMany: vi.fn(),
+  },
 }));
 
 vi.mock("@prisma/client", () => ({
@@ -843,6 +849,199 @@ describe("POST /api/v1/proposals/:id/dismiss", () => {
     });
     const updateCall = mockPrisma.docUpdateProposal.update.mock.calls[0]?.[0];
     expect(updateCall?.data).not.toHaveProperty("dismissedCategory");
+    await app.close();
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────
+// A1 — GET /api/v1/diagnostics/drafter-outcomes prompt-cache surface
+// ────────────────────────────────────────────────────────────────────
+//
+// The endpoint reads DrafterRunLog rows and surfaces operator-visible
+// cache-hit metrics. The formula has subtle semantics that need pinning:
+//   • Only rows where AT LEAST ONE cache field is non-null count toward
+//     cacheReportingRows (legacy rows + Haiku runs are excluded).
+//   • cacheHitRate = sum(read) / sum(read + creation). Null when both
+//     sums are zero (no signal in window).
+//   • Sums use 0 for null individual values within a reporting row
+//     (e.g. a hit row has read=N, creation=null → counted as 0 creation).
+
+describe("GET /api/v1/diagnostics/drafter-outcomes — A1 cache telemetry", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
+  });
+
+  /** Build a DrafterRunLog row with sensible defaults. */
+  function logRow(over: Partial<{
+    outcome: string;
+    abstainReason: string | null;
+    route: string;
+    model: string;
+    elapsedMs: number;
+    inputBytes: number;
+    outputBytes: number | null;
+    cacheReadInputTokens: number | null;
+    cacheCreationInputTokens: number | null;
+  }> = {}) {
+    return {
+      outcome: "drafted",
+      abstainReason: null,
+      route: "drafter",
+      model: "claude-sonnet-4-6",
+      elapsedMs: 1000,
+      inputBytes: 5000,
+      outputBytes: 2000,
+      cacheReadInputTokens: null,
+      cacheCreationInputTokens: null,
+      ...over,
+    };
+  }
+
+  it("returns cacheHitRate null when no row in the window reports cache usage", async () => {
+    mockPrisma.drafterRunLog.findMany.mockResolvedValue([
+      logRow(),
+      logRow({ outcome: "abstained", abstainReason: "invalid-output" }),
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/diagnostics/drafter-outcomes?since=24h",
+    });
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.cacheHitRate).toBeNull();
+    expect(body.cacheReadInputTokens).toBe(0);
+    expect(body.cacheCreationInputTokens).toBe(0);
+    expect(body.cacheReportingRows).toBe(0);
+    await app.close();
+  });
+
+  it("computes cacheHitRate = 1.0 when every reporting row is a pure hit (no creation)", async () => {
+    mockPrisma.drafterRunLog.findMany.mockResolvedValue([
+      logRow({ cacheReadInputTokens: 1188, cacheCreationInputTokens: 0 }),
+      logRow({ cacheReadInputTokens: 1188, cacheCreationInputTokens: 0 }),
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/diagnostics/drafter-outcomes?since=24h",
+    });
+    const body = JSON.parse(res.body);
+    expect(body.cacheHitRate).toBe(1);
+    expect(body.cacheReadInputTokens).toBe(2376);
+    expect(body.cacheCreationInputTokens).toBe(0);
+    expect(body.cacheReportingRows).toBe(2);
+    await app.close();
+  });
+
+  it("computes cacheHitRate = 0.0 when every reporting row is a cache write (no reads)", async () => {
+    mockPrisma.drafterRunLog.findMany.mockResolvedValue([
+      logRow({ cacheReadInputTokens: 0, cacheCreationInputTokens: 1188 }),
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/diagnostics/drafter-outcomes?since=24h",
+    });
+    const body = JSON.parse(res.body);
+    expect(body.cacheHitRate).toBe(0);
+    expect(body.cacheReadInputTokens).toBe(0);
+    expect(body.cacheCreationInputTokens).toBe(1188);
+    expect(body.cacheReportingRows).toBe(1);
+    await app.close();
+  });
+
+  it("computes cacheHitRate correctly on a mixed window (writes + hits)", async () => {
+    // 1 write (1188 creation) + 3 hits (1188 read each) →
+    // read sum = 3564, creation sum = 1188, total = 4752
+    // hitRate = 3564 / 4752 = 0.75
+    mockPrisma.drafterRunLog.findMany.mockResolvedValue([
+      logRow({ cacheReadInputTokens: 0, cacheCreationInputTokens: 1188 }),
+      logRow({ cacheReadInputTokens: 1188, cacheCreationInputTokens: 0 }),
+      logRow({ cacheReadInputTokens: 1188, cacheCreationInputTokens: 0 }),
+      logRow({ cacheReadInputTokens: 1188, cacheCreationInputTokens: 0 }),
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/diagnostics/drafter-outcomes?since=24h",
+    });
+    const body = JSON.parse(res.body);
+    expect(body.cacheHitRate).toBeCloseTo(0.75, 5);
+    expect(body.cacheReadInputTokens).toBe(3564);
+    expect(body.cacheCreationInputTokens).toBe(1188);
+    expect(body.cacheReportingRows).toBe(4);
+    await app.close();
+  });
+
+  it("excludes legacy + Haiku rows (all-null cache fields) from cacheReportingRows but keeps them in total", async () => {
+    // 2 reporting rows + 3 non-reporting rows (Haiku / legacy).
+    // The non-reporting ones MUST still appear in `total` for the
+    // abstain-rate calculation, but MUST NOT skew cacheHitRate.
+    mockPrisma.drafterRunLog.findMany.mockResolvedValue([
+      logRow({ cacheReadInputTokens: 1000, cacheCreationInputTokens: 0 }),
+      logRow({ cacheReadInputTokens: 1000, cacheCreationInputTokens: 0 }),
+      logRow({ route: "drafter-fast" /* Haiku — no cache */ }),
+      logRow({ route: "drafter-fast" /* Haiku — no cache */ }),
+      logRow({ /* legacy pre-A1 row, all-null */ }),
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/diagnostics/drafter-outcomes?since=24h",
+    });
+    const body = JSON.parse(res.body);
+    expect(body.total).toBe(5);
+    expect(body.cacheReportingRows).toBe(2);
+    expect(body.cacheHitRate).toBe(1);
+    expect(body.cacheReadInputTokens).toBe(2000);
+    expect(body.cacheCreationInputTokens).toBe(0);
+    await app.close();
+  });
+
+  it("counts a row as reporting when EITHER cache field is non-null (handles partial reporting)", async () => {
+    // Defensive: if Anthropic ever omits one of the two fields on a
+    // cache-aware call, the row must still count. This guards against
+    // a silent regression where one field comes through and the other
+    // doesn't.
+    mockPrisma.drafterRunLog.findMany.mockResolvedValue([
+      logRow({ cacheReadInputTokens: 500, cacheCreationInputTokens: null }),
+      logRow({ cacheReadInputTokens: null, cacheCreationInputTokens: 500 }),
+    ]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "GET",
+      url: "/api/v1/diagnostics/drafter-outcomes?since=24h",
+    });
+    const body = JSON.parse(res.body);
+    expect(body.cacheReportingRows).toBe(2);
+    expect(body.cacheReadInputTokens).toBe(500);
+    expect(body.cacheCreationInputTokens).toBe(500);
+    expect(body.cacheHitRate).toBe(0.5);
+    await app.close();
+  });
+
+  it("selects the new cache columns in the findMany query", async () => {
+    mockPrisma.drafterRunLog.findMany.mockResolvedValue([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({
+      method: "GET",
+      url: "/api/v1/diagnostics/drafter-outcomes?since=24h",
+    });
+    expect(mockPrisma.drafterRunLog.findMany).toHaveBeenCalledOnce();
+    const callArg = mockPrisma.drafterRunLog.findMany.mock.calls[0]![0];
+    expect(callArg.select).toMatchObject({
+      cacheReadInputTokens: true,
+      cacheCreationInputTokens: true,
+    });
     await app.close();
   });
 });
