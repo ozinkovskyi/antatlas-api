@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import { orgContext } from "../middleware/orgContext.js";
+import { resolveClerkUsers } from "../services/clerkUsers.service.js";
 
 const prisma = new PrismaClient();
 
@@ -76,6 +77,65 @@ export async function auditRoutes(fastify: FastifyInstance) {
           page: q.page,
           pageSize: q.pageSize,
         });
+      },
+    );
+
+    // B2 — GET /api/v1/audit/events — surface the OrgAuditEvent log
+    // (A7) so the Settings activity panel can render "who did what".
+    // Reads are scoped to the resolved org by orgContext, joined with
+    // Clerk display names via B1's resolver.
+    const eventsQuerySchema = z.object({
+      page: z.coerce.number().int().min(1).default(1),
+      pageSize: z.coerce.number().int().min(1).max(100).default(20),
+      // Filter by action prefix (e.g. `settings.` matches every settings.* event).
+      actionPrefix: z.string().optional(),
+      // ISO date string.
+      since: z.string().optional(),
+    });
+
+    app.get<{ Querystring: z.infer<typeof eventsQuerySchema> }>(
+      "/api/v1/audit/events",
+      async (request, reply) => {
+        const q = eventsQuerySchema.parse(request.query);
+        const where: {
+          orgId: string;
+          createdAt?: { gte: Date };
+          action?: { startsWith: string };
+        } = { orgId: request.org.id };
+        if (q.since) {
+          const parsed = new Date(q.since);
+          if (!Number.isNaN(parsed.getTime())) {
+            where.createdAt = { gte: parsed };
+          }
+        }
+        if (q.actionPrefix) {
+          where.action = { startsWith: q.actionPrefix };
+        }
+        const [rows, total] = await Promise.all([
+          prisma.orgAuditEvent.findMany({
+            where,
+            orderBy: { createdAt: "desc" },
+            skip: (q.page - 1) * q.pageSize,
+            take: q.pageSize,
+          }),
+          prisma.orgAuditEvent.count({ where }),
+        ]);
+        const names = await resolveClerkUsers(rows.map((r) => r.userId));
+        const items = rows.map((r) => ({
+          id: r.id,
+          action: r.action,
+          entityType: r.entityType,
+          entityId: r.entityId,
+          metadata: r.metadata,
+          createdAt: r.createdAt,
+          actor: r.userId
+            ? {
+                clerkUserId: r.userId,
+                displayName: names.get(r.userId)?.displayName ?? r.userId,
+              }
+            : null,
+        }));
+        return reply.send({ items, total, page: q.page, pageSize: q.pageSize });
       },
     );
   });

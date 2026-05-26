@@ -6,6 +6,17 @@ const mockPrisma = vi.hoisted(() => ({
     findMany: vi.fn(),
     count: vi.fn(),
   },
+  orgAuditEvent: {
+    findMany: vi.fn(),
+    count: vi.fn(),
+  },
+}));
+
+const mockClerkGetUserList = vi.hoisted(() =>
+  vi.fn().mockResolvedValue({ data: [] }),
+);
+vi.mock("@clerk/fastify", () => ({
+  clerkClient: { users: { getUserList: mockClerkGetUserList } },
 }));
 
 vi.mock("@prisma/client", () => ({
@@ -175,6 +186,104 @@ describe("GET /api/v1/audit/source-fetches", () => {
     expect(res.statusCode).toBe(200);
     expect(JSON.parse(res.body)).toMatchObject({ total: 120, page: 3, pageSize: 10 });
     expect(mockPrisma.sourceFetchAudit.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ skip: 20, take: 10 }),
+    );
+    await app.close();
+  });
+});
+
+describe("GET /api/v1/audit/events (B2)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockPrisma.organization.findFirst.mockResolvedValue({
+      ...MOCK_ORG,
+      members: [{ role: "owner", joinedAt: new Date(), clerkUserId: MOCK_USER_ID }],
+    });
+    mockPrisma.organization.findMany.mockResolvedValue([
+      { ...MOCK_ORG, members: [{ role: "owner", joinedAt: new Date(), clerkUserId: MOCK_USER_ID }] },
+    ]);
+  });
+
+  it("returns 401 without auth", async () => {
+    const app = await buildTestServer({ getUserId: () => null });
+    const res = await app.inject({ method: "GET", url: "/api/v1/audit/events" });
+    expect(res.statusCode).toBe(401);
+    await app.close();
+  });
+
+  it("returns events DESC by createdAt, joined with Clerk display names", async () => {
+    mockPrisma.orgAuditEvent.findMany.mockResolvedValue([
+      {
+        id: "ev-1",
+        orgId: "org-1",
+        userId: "user_alice",
+        action: "settings.slack.updated",
+        entityType: null,
+        entityId: null,
+        metadata: { channel: "#docs" },
+        createdAt: new Date("2026-05-26T12:00:00Z"),
+      },
+      {
+        id: "ev-2",
+        orgId: "org-1",
+        userId: null,
+        action: "system.cleanup",
+        entityType: null,
+        entityId: null,
+        metadata: null,
+        createdAt: new Date("2026-05-26T11:00:00Z"),
+      },
+    ]);
+    mockPrisma.orgAuditEvent.count.mockResolvedValue(2);
+    mockClerkGetUserList.mockResolvedValue({
+      data: [{ id: "user_alice", firstName: "Alice", lastName: "Lee", emailAddresses: [] }],
+    });
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/audit/events" });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.total).toBe(2);
+    expect(body.items[0].actor).toEqual({
+      clerkUserId: "user_alice",
+      displayName: "Alice Lee",
+    });
+    expect(body.items[1].actor).toBeNull(); // system-triggered
+    expect(mockPrisma.orgAuditEvent.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { orgId: "org-1" },
+        orderBy: { createdAt: "desc" },
+      }),
+    );
+    await app.close();
+  });
+
+  it("filters by actionPrefix and since", async () => {
+    mockPrisma.orgAuditEvent.findMany.mockResolvedValue([]);
+    mockPrisma.orgAuditEvent.count.mockResolvedValue(0);
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({
+      method: "GET",
+      url: "/api/v1/audit/events?actionPrefix=settings.&since=2026-05-20T00:00:00Z",
+    });
+    expect(mockPrisma.orgAuditEvent.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          action: { startsWith: "settings." },
+          createdAt: { gte: expect.any(Date) },
+        }),
+      }),
+    );
+    await app.close();
+  });
+
+  it("respects pagination params", async () => {
+    mockPrisma.orgAuditEvent.findMany.mockResolvedValue([]);
+    mockPrisma.orgAuditEvent.count.mockResolvedValue(0);
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({ method: "GET", url: "/api/v1/audit/events?page=3&pageSize=10" });
+    expect(mockPrisma.orgAuditEvent.findMany).toHaveBeenCalledWith(
       expect.objectContaining({ skip: 20, take: 10 }),
     );
     await app.close();
