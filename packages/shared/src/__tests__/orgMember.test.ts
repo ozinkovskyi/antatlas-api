@@ -79,6 +79,43 @@ describe("OrganizationMember", () => {
     expect(updated.deactivatedAt).toEqual(now);
   });
 
+  it("B8 — Champion FK rejects an orphan create and cascades on member hard-delete", async () => {
+    const org = await makeOrg("champion-fk");
+    const userId = `u-${RUN_ID}-fk`;
+
+    // 1) Orphan: no member row → Champion create must fail with FK violation.
+    await expect(
+      prisma.champion.create({
+        data: {
+          orgId: org.id,
+          clerkUserId: userId,
+          displayName: "Orphan",
+          serviceName: `svc-${RUN_ID}-orphan`,
+        },
+      }),
+    ).rejects.toThrow(/Foreign key/i);
+
+    // 2) Create member then Champion → succeeds.
+    await prisma.organizationMember.create({
+      data: { orgId: org.id, clerkUserId: userId },
+    });
+    const champion = await prisma.champion.create({
+      data: {
+        orgId: org.id,
+        clerkUserId: userId,
+        displayName: "Owner",
+        serviceName: `svc-${RUN_ID}-ok`,
+      },
+    });
+
+    // 3) Hard-delete the member → Champion cascade-deletes.
+    await prisma.organizationMember.deleteMany({
+      where: { orgId: org.id, clerkUserId: userId },
+    });
+    const survivor = await prisma.champion.findUnique({ where: { id: champion.id } });
+    expect(survivor).toBeNull();
+  });
+
   it("cascades on org delete (row is physically removed, not SetNull'd)", async () => {
     const org = await makeOrg("cascade");
     const m = await prisma.organizationMember.create({

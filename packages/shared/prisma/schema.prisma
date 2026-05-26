@@ -123,7 +123,13 @@ model OrganizationMember {
   deactivatedAt DateTime?
   updatedAt     DateTime  @updatedAt
 
-  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  org      Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  // B8 — back-relation for Champion.member. Cascade on hard-delete so
+  // removing a member tears down their championships. Soft-delete
+  // (`deactivatedAt = now()`) does NOT affect this relation — the
+  // Champion row stays, and the UI can render a "deactivated owner"
+  // badge if the membership row is inactive.
+  championships Champion[]
 
   @@unique([orgId, clerkUserId])
   // A3 post-review — composite covers the "list my orgs" hot path
@@ -704,7 +710,18 @@ model Champion {
   serviceName String
   createdAt   DateTime @default(now())
 
-  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  org    Organization        @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  // B8 — composite FK to OrganizationMember. The reviewer's "FK
+  // champion.clerkUserId to org members" turns the previously decorative
+  // clerkUserId into an enforceable reference: you can't create a
+  // Champion for a non-member, and you can't have orphan champions
+  // pointing at a destroyed member row. `onDelete: Cascade` is the
+  // honest choice given both target columns are non-null (SetNull
+  // would require schema-level nullability we don't want yet — making
+  // Champion.clerkUserId nullable would invalidate the @@unique tuple
+  // below). Soft-delete via OrganizationMember.deactivatedAt is the
+  // production code path and does NOT touch this FK.
+  member OrganizationMember? @relation(fields: [orgId, clerkUserId], references: [orgId, clerkUserId], onDelete: Cascade)
 
   @@unique([orgId, clerkUserId, serviceName])
   @@map("champions")
