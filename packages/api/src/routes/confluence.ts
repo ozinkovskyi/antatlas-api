@@ -53,7 +53,15 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
     // GET /api/v1/confluence/auth-url
     app.get("/api/v1/confluence/auth-url", async (request, reply) => {
       const state = generateStateToken();
-      await redis.setex(`confluence_state:${state}`, STATE_TTL_SECONDS, request.org.id);
+      // A4 — pack the requesting user id alongside orgId so the unauthed
+      // OAuth callback can attribute the new connection to whoever
+      // initiated the flow. Format `<userId>:<orgId>`; older state
+      // strings (just orgId) are still tolerated by the callback.
+      await redis.setex(
+        `confluence_state:${state}`,
+        STATE_TTL_SECONDS,
+        `${request.userId}:${request.org.id}`,
+      );
       const url = generateAuthUrl(state);
       return reply.send({ url });
     });
@@ -226,12 +234,17 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
         return reply.code(400).send({ error: "Missing code or state parameter" });
       }
 
-      // Validate state token from Redis
-      const orgId = await redis.get(`confluence_state:${state}`);
-      if (!orgId) {
+      // Validate state token from Redis. A4 stores `<userId>:<orgId>`;
+      // older state values were just the orgId, so handle both shapes
+      // (an in-flight pre-A4 OAuth completing post-deploy must not 400).
+      const stateValue = await redis.get(`confluence_state:${state}`);
+      if (!stateValue) {
         return reply.code(400).send({ error: "Invalid or expired state token" });
       }
       await redis.del(`confluence_state:${state}`);
+      const colonIdx = stateValue.indexOf(":");
+      const initiatorUserId = colonIdx > 0 ? stateValue.slice(0, colonIdx) : null;
+      const orgId = colonIdx > 0 ? stateValue.slice(colonIdx + 1) : stateValue;
 
       try {
         const tokens = await exchangeCodeForTokens(code);
@@ -243,6 +256,11 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
 
         const existing = await prisma.confluenceConnection.findUnique({ where: { orgId }, select: { id: true } });
 
+        // A4 — attribute the connection to whoever completed this OAuth.
+        // On reconnect we overwrite. `lastTokenRefreshAt` is wall-clock of
+        // the OAuth completion and is what Settings UI shows; `updatedAt`
+        // would conflate with background token-refresh writes.
+        const nowOauth = new Date();
         await prisma.confluenceConnection.upsert({
           where: { orgId },
           create: {
@@ -253,6 +271,8 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
             refreshToken: encryptedRefresh,
             tokenExpiresAt,
             scopes: tokens.scope.split(" "),
+            connectedByClerkUserId: initiatorUserId,
+            lastTokenRefreshAt: nowOauth,
           },
           update: {
             cloudId: resource.id,
@@ -261,6 +281,8 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
             refreshToken: encryptedRefresh,
             tokenExpiresAt,
             scopes: tokens.scope.split(" "),
+            connectedByClerkUserId: initiatorUserId,
+            lastTokenRefreshAt: nowOauth,
           },
         });
 

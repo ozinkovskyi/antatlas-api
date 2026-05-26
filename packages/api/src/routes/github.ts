@@ -378,6 +378,12 @@ export async function githubRoutes(fastify: FastifyInstance) {
         fastify.log.warn({ err }, "Could not fetch installation details from GitHub, using fallback values");
       }
 
+      // A4 — attribute the connection to the user who completed this
+      // OAuth callback. On reconnect we overwrite (the most recent OAuth
+      // is the one whose token is live). `lastTokenRefreshAt` stays
+      // distinct from `updatedAt` so we can show "last refreshed Xd ago"
+      // without conflating with installation-event upserts.
+      const nowOauth = new Date();
       await prisma.gitHubConnection.upsert({
         where: { orgId: request.org.id },
         create: {
@@ -386,12 +392,16 @@ export async function githubRoutes(fastify: FastifyInstance) {
           accountLogin,
           accountType,
           permissions: body.permissions,
+          connectedByClerkUserId: request.userId,
+          lastTokenRefreshAt: nowOauth,
         },
         update: {
           installationId: BigInt(body.installationId),
           accountLogin,
           accountType,
           permissions: body.permissions,
+          connectedByClerkUserId: request.userId,
+          lastTokenRefreshAt: nowOauth,
         },
       });
 

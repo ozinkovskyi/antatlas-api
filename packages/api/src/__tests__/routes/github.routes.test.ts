@@ -350,6 +350,27 @@ describe("POST /api/v1/github/callback", () => {
     expect(res.statusCode).toBe(400);
     await app.close();
   });
+
+  // A4 — track who connected for "Connected by <X>" UI and to flag
+  // at-risk-on-departure orgs. Both create and update paths set it,
+  // so a reconnect re-attributes to the latest OAuth completer.
+  it("attributes the connection to the requesting Clerk user (connectedByClerkUserId + lastTokenRefreshAt)", async () => {
+    mockPrisma.gitHubConnection.upsert.mockResolvedValue(MOCK_CONNECTION);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/github/callback",
+      payload: { installationId: 999, accountLogin: "acme", accountType: "Organization" },
+    });
+
+    const upsertCall = mockPrisma.gitHubConnection.upsert.mock.calls[0][0];
+    expect(upsertCall.create.connectedByClerkUserId).toBe(MOCK_USER_ID);
+    expect(upsertCall.update.connectedByClerkUserId).toBe(MOCK_USER_ID);
+    expect(upsertCall.create.lastTokenRefreshAt).toBeInstanceOf(Date);
+    expect(upsertCall.update.lastTokenRefreshAt).toBeInstanceOf(Date);
+    await app.close();
+  });
 });
 
 // ─── Webhook ─────────────────────────────────────────────────────────────────

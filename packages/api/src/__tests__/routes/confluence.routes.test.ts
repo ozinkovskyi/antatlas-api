@@ -95,10 +95,12 @@ describe("GET /api/v1/confluence/auth-url", () => {
     const { url } = JSON.parse(res.body);
     expect(url).toContain("auth.atlassian.com/authorize");
     expect(url).toContain("client_id=confluence_client_id");
+    // A4 — state now packs `<userId>:<orgId>` so the unauthed callback
+    // can attribute the new connection to whoever initiated OAuth.
     expect(redisMock.setex).toHaveBeenCalledWith(
       expect.stringContaining("confluence_state:"),
       600,
-      "org-1",
+      `${MOCK_USER_ID}:org-1`,
     );
     await app.close();
   });
@@ -509,7 +511,8 @@ describe("GET /api/v1/confluence/callback", () => {
   });
 
   it("exchanges code, stores connection, queues ingestion, redirects on success", async () => {
-    redisMock.get.mockResolvedValue("org-1");
+    // A4 — state value now packs `<userId>:<orgId>` so callback can attribute.
+    redisMock.get.mockResolvedValue(`${MOCK_USER_ID}:org-1`);
     vi.mocked(exchangeCodeForTokens).mockResolvedValue({
       access_token: "access-abc",
       refresh_token: "refresh-xyz",
@@ -536,7 +539,13 @@ describe("GET /api/v1/confluence/callback", () => {
     expect(mockPrisma.confluenceConnection.upsert).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { orgId: "org-1" },
-        create: expect.objectContaining({ cloudId: "cloud-abc", siteUrl: "https://acme.atlassian.net" }),
+        create: expect.objectContaining({
+          cloudId: "cloud-abc",
+          siteUrl: "https://acme.atlassian.net",
+          // A4 — initiator pulled from packed state value
+          connectedByClerkUserId: MOCK_USER_ID,
+          lastTokenRefreshAt: expect.any(Date),
+        }),
       }),
     );
     expect(mockQueueAdd).toHaveBeenCalledWith(
