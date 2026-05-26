@@ -1,5 +1,10 @@
 import { afterAll, describe, expect, it } from "vitest";
 import { PrismaClient } from "@prisma/client";
+import {
+  ORG_MEMBER_ROLES,
+  OrgMemberRoleSchema,
+  assertOrgMemberRole,
+} from "../orgMemberRole.js";
 
 const prisma = new PrismaClient();
 const RUN_ID = `om-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -74,17 +79,52 @@ describe("OrganizationMember", () => {
     expect(updated.deactivatedAt).toEqual(now);
   });
 
-  it("cascades on org delete", async () => {
+  it("cascades on org delete (row is physically removed, not SetNull'd)", async () => {
     const org = await makeOrg("cascade");
     const m = await prisma.organizationMember.create({
       data: { orgId: org.id, clerkUserId: `u-${RUN_ID}-cascade` },
     });
     await prisma.organization.delete({ where: { id: org.id } });
     createdOrgIds.splice(createdOrgIds.indexOf(org.id), 1);
-    const found = await prisma.organizationMember.findUnique({
-      where: { id: m.id },
+
+    // Raw count, not findUnique — `findUnique` would also resolve to null
+    // on a SetNull FK with a removed parent. The row must be gone.
+    const [{ count }] = await prisma.$queryRawUnsafe<{ count: bigint }[]>(
+      `SELECT COUNT(*)::bigint AS count FROM organization_members WHERE id = $1`,
+      m.id,
+    );
+    expect(Number(count)).toBe(0);
+  });
+
+  it("bumps updatedAt on row mutation", async () => {
+    const org = await makeOrg("updated");
+    const m = await prisma.organizationMember.create({
+      data: { orgId: org.id, clerkUserId: `u-${RUN_ID}-updated` },
     });
-    expect(found).toBeNull();
+    const initialUpdatedAt = m.updatedAt;
+    await new Promise((r) => setTimeout(r, 5));
+    const after = await prisma.organizationMember.update({
+      where: { id: m.id },
+      data: { deactivatedAt: new Date() },
+    });
+    expect(after.updatedAt.getTime()).toBeGreaterThan(
+      initialUpdatedAt.getTime(),
+    );
+  });
+
+  describe("role guard", () => {
+    it("accepts the documented role values", () => {
+      for (const role of ORG_MEMBER_ROLES) {
+        expect(OrgMemberRoleSchema.parse(role)).toBe(role);
+      }
+    });
+
+    it("rejects anything else (so the Tier B enum migration stays safe)", () => {
+      expect(() => assertOrgMemberRole("admin")).toThrow();
+      expect(() => assertOrgMemberRole("viewer")).toThrow();
+      expect(() => assertOrgMemberRole("")).toThrow();
+      expect(() => assertOrgMemberRole(null)).toThrow();
+    });
   });
 
   it("creator backfill populated an owner row for every pre-existing org", async () => {

@@ -65,17 +65,19 @@ model Organization {
 // migrate to a Postgres enum; keep this column nullable-tolerant in
 // reads.
 model OrganizationMember {
-  id             String    @id @default(uuid())
-  orgId          String
-  clerkUserId    String
-  role           String    @default("member")
-  joinedAt       DateTime  @default(now())
-  deactivatedAt  DateTime?
+  id            String    @id @default(uuid())
+  orgId         String
+  clerkUserId   String
+  role          String    @default("member")
+  joinedAt      DateTime  @default(now())
+  deactivatedAt DateTime?
+  updatedAt     DateTime  @updatedAt
 
   org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
 
   @@unique([orgId, clerkUserId])
   @@index([clerkUserId])
+  @@index([orgId, deactivatedAt])
   @@map("organization_members")
 }
 

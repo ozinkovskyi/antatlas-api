@@ -4,6 +4,9 @@ export * from "./constants.js";
 // Errors
 export * from "./errors.js";
 
+// Org membership
+export * from "./orgMemberRole.js";
+
 // Utils
 export * from "./utils/crypto.js";
 export * from "./utils/dates.js";
