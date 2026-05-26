@@ -12,6 +12,7 @@ import {
   stripTrailingSourcesFooters,
   applyAttributionFooter,
   type DocProviderName,
+  type OrgMemberRole,
   type WriteProposalDraftToConfluencePayload,
 } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
@@ -20,6 +21,7 @@ import { config } from "../config.js";
 import { llmQueue } from "../services/queue.service.js";
 import { resolveClerkUsers } from "../services/clerkUsers.service.js";
 import { recordAuditEvent } from "../lib/audit.js";
+import { canApproveForService } from "../lib/championGuard.js";
 
 import { prisma } from "../lib/prisma.js";
 
@@ -348,7 +350,15 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
         const proposal = await prisma.docUpdateProposal.findUnique({
           where: { id: request.params.id },
           include: {
-            match: { select: { status: true } },
+            // Phase 4 — load service.name so the Champion guard can
+            // resolve "Champion-of-this-service". Service may be null
+            // (matches against pure repo without a service node).
+            match: {
+              select: {
+                status: true,
+                service: { select: { name: true } },
+              },
+            },
             // ADR-001 / Phase 3 — load the docSource's provider so we can
             // pick the right footer renderer. Provider-agnostic from here.
             docSource: { select: { provider: true } },
@@ -377,6 +387,23 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
           return reply.code(403).send({
             error: "CONSENT_REQUIRED",
             message: "docBodyToLLM consent is required to apply AI-drafted updates.",
+          });
+        }
+
+        // Phase 4 / ADR-002 — Champion enforceable check. Owner overrides;
+        // otherwise the user must be a Champion of this service (when one
+        // exists). No Champion → any Approver+ may approve.
+        const championCheck = await canApproveForService({
+          orgId: request.org.id,
+          userId: request.userId ?? null,
+          role: request.membership.role as OrgMemberRole,
+          serviceName: proposal.match.service?.name ?? null,
+        });
+        if (!championCheck.allowed) {
+          return reply.code(403).send({
+            error: championCheck.reason,
+            message: `Only the Champion of this service or an Owner can approve.`,
+            championUserIds: championCheck.championUserIds,
           });
         }
 
@@ -511,9 +538,30 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
         const body = dismissSchema.parse(request.body ?? {});
         const proposal = await prisma.docUpdateProposal.findUnique({
           where: { id: request.params.id },
+          include: {
+            // Phase 4 — load service.name for Champion guard.
+            match: { select: { service: { select: { name: true } } } },
+          },
         });
         if (!proposal || proposal.orgId !== request.org.id) {
           throw new NotFoundError("Proposal not found");
+        }
+
+        // Phase 4 — same Champion guard applies to dismiss (it's a
+        // service-ownership decision: rejecting a doc-update suggestion
+        // is just as scope-sensitive as approving one).
+        const championCheck = await canApproveForService({
+          orgId: request.org.id,
+          userId: request.userId ?? null,
+          role: request.membership.role as OrgMemberRole,
+          serviceName: proposal.match.service?.name ?? null,
+        });
+        if (!championCheck.allowed) {
+          return reply.code(403).send({
+            error: championCheck.reason,
+            message: `Only the Champion of this service or an Owner can dismiss.`,
+            championUserIds: championCheck.championUserIds,
+          });
         }
         // A5 — capture dismisser identity + timestamp so the proposal
         // card can render "Dismissed by <X> — <Y>".
