@@ -196,6 +196,10 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
           syncPageTotal: true,
           syncPageProcessed: true,
           syncCancelRequestedAt: true,
+          // A6 — connector attribution
+          originallyConnectedByClerkUserId: true,
+          lastRefreshedByClerkUserId: true,
+          lastTokenRefreshAt: true,
         },
       });
 
@@ -215,6 +219,10 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
               syncPageTotal: connection.syncPageTotal,
               syncPageProcessed: connection.syncPageProcessed,
               syncCancelRequestedAt: connection.syncCancelRequestedAt,
+              // A6 — surface connector attribution for the Settings UI.
+              originallyConnectedByClerkUserId: connection.originallyConnectedByClerkUserId,
+              lastRefreshedByClerkUserId: connection.lastRefreshedByClerkUserId,
+              lastTokenRefreshAt: connection.lastTokenRefreshAt,
             }
           : {}),
       });

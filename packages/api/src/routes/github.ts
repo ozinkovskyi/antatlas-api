@@ -148,8 +148,25 @@ export async function githubRoutes(fastify: FastifyInstance) {
     app.get("/api/v1/github/status", async (request, reply) => {
       const org = await resolveOrg(request);
       if (!org) return reply.send({ connected: false });
-      const connection = await prisma.gitHubConnection.findUnique({ where: { orgId: org.id } });
-      return reply.send({ connected: !!connection, accountLogin: connection?.accountLogin ?? null });
+      const connection = await prisma.gitHubConnection.findUnique({
+        where: { orgId: org.id },
+        select: {
+          accountLogin: true,
+          originallyConnectedByClerkUserId: true,
+          lastRefreshedByClerkUserId: true,
+          lastTokenRefreshAt: true,
+        },
+      });
+      return reply.send({
+        connected: !!connection,
+        accountLogin: connection?.accountLogin ?? null,
+        // A6 — surface attribution so Settings UI can render "Connected
+        // by <X> — last refreshed <Y>". Both ids and the timestamp may
+        // be null on pre-A4 connections; the UI renders "Unknown".
+        originallyConnectedByClerkUserId: connection?.originallyConnectedByClerkUserId ?? null,
+        lastRefreshedByClerkUserId: connection?.lastRefreshedByClerkUserId ?? null,
+        lastTokenRefreshAt: connection?.lastTokenRefreshAt ?? null,
+      });
     });
 
     // S1.2 — last-sync surface for the Freshness page's dual-timestamp

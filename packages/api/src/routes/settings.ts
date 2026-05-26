@@ -104,11 +104,27 @@ export async function settingsRoutes(fastify: FastifyInstance) {
       const [github, confluence, slack, champions] = await Promise.all([
         prisma.gitHubConnection.findUnique({
           where: { orgId: request.org.id },
-          select: { accountLogin: true, accountType: true, createdAt: true, installationId: true },
+          select: {
+            accountLogin: true,
+            accountType: true,
+            createdAt: true,
+            installationId: true,
+            // A6 — connector attribution for the Settings page.
+            originallyConnectedByClerkUserId: true,
+            lastRefreshedByClerkUserId: true,
+            lastTokenRefreshAt: true,
+          },
         }),
         prisma.confluenceConnection.findUnique({
           where: { orgId: request.org.id },
-          select: { siteUrl: true, lastSyncedAt: true, scopes: true },
+          select: {
+            siteUrl: true,
+            lastSyncedAt: true,
+            scopes: true,
+            originallyConnectedByClerkUserId: true,
+            lastRefreshedByClerkUserId: true,
+            lastTokenRefreshAt: true,
+          },
         }),
         prisma.slackConnection.findUnique({
           where: { orgId: request.org.id },
