@@ -10,6 +10,8 @@ import {
   isFreshnessEligible,
   JOBS,
   stripTrailingSourcesFooters,
+  applyAttributionFooter,
+  type DocProviderName,
   type WriteProposalDraftToConfluencePayload,
 } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
@@ -345,7 +347,12 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
       async (request, reply) => {
         const proposal = await prisma.docUpdateProposal.findUnique({
           where: { id: request.params.id },
-          include: { match: { select: { status: true } } },
+          include: {
+            match: { select: { status: true } },
+            // ADR-001 / Phase 3 — load the docSource's provider so we can
+            // pick the right footer renderer. Provider-agnostic from here.
+            docSource: { select: { provider: true } },
+          },
         });
         if (!proposal || proposal.orgId !== request.org.id) {
           throw new NotFoundError("Proposal not found");
@@ -390,6 +397,28 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
             "approve.no_user_id — proceeding without attribution",
           );
         }
+
+        // ADR-001 / Phase 3 — apply attribution footer to draftBody BEFORE
+        // the writeback so the published page carries provider-agnostic
+        // "Approved by <X>" attribution. Provider name comes from the
+        // proposal's docSource; the renderer translates the same
+        // AttributionFooter struct into XHTML / Markdown / native syntax.
+        // Cast the Prisma enum to our shared DocProviderName — both share
+        // the same string set (confluence / notion / gitbook / gdocs).
+        const providerName = proposal.docSource.provider as unknown as DocProviderName;
+        let footedDraftBody = proposal.draftBody;
+        if (request.userId && proposal.draftBody) {
+          const names = await resolveClerkUsers([request.userId]);
+          const approverDisplayName =
+            names.get(request.userId)?.displayName ?? request.userId;
+          footedDraftBody = applyAttributionFooter(providerName, proposal.draftBody, {
+            approverDisplayName,
+            approverClerkUserId: request.userId,
+            approvedAt: new Date(),
+            antatlasProposalUrl: `${config.FRONTEND_URL}/proposals/${proposal.id}`,
+          });
+        }
+
         const flip = await prisma.docUpdateProposal.updateMany({
           where: { id: proposal.id, status: "open", version: proposal.version },
           data: {
@@ -397,6 +426,9 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
             applyingAt: new Date(),
             appliedByClerkUserId: request.userId ?? null,
             version: { increment: 1 },
+            // The worker write-job picks up draftBody verbatim and pushes
+            // it to the provider — we want the footer in there.
+            draftBody: footedDraftBody,
           },
         });
         if (flip.count === 0) {

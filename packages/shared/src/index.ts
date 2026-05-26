@@ -7,6 +7,10 @@ export * from "./errors.js";
 // Org membership
 export * from "./orgMemberRole.js";
 
+// Doc providers (ADR-001)
+export * from "./docProviders/types.js";
+export * from "./docProviders/footer.js";
+
 // Utils
 export * from "./utils/crypto.js";
 export * from "./utils/dates.js";
