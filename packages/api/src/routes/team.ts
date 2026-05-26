@@ -1,23 +1,27 @@
 import type { FastifyInstance } from "fastify";
+import { z } from "zod";
+import { NotFoundError, OrgMemberRoleSchema } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
+import { requireRole } from "../middleware/requireRole.js";
 import { resolveClerkUsers } from "../services/clerkUsers.service.js";
+import { recordAuditEvent } from "../lib/audit.js";
 
 import { prisma } from "../lib/prisma.js";
 
-// A8 — minimal team-members surface for Tier A. Lists every membership
-// row (active + deactivated) for the resolved org. No role gating yet —
-// any active member can read this; Tier B will wire `requireRole` so
-// only Owner/Approver can see deactivated rows.
-//
-// Returned shape is intentionally flat — no Clerk display-name resolution
-// here (that's a Tier B / follow-up enrichment). The UI renders the raw
-// `clerkUserId` so even at 5 users in a pilot, the founder can correlate
-// rows with their Clerk dashboard.
+// A8 — minimal team-members surface for Tier A.
+// B11 (ADR-003) — added Owner-gated PATCH/DELETE for role management.
+// Invitation flow is delegated to Clerk's dashboard (not AntAtlas).
+
+const patchBodySchema = z.object({
+  role: OrgMemberRoleSchema,
+});
+
 export async function teamRoutes(fastify: FastifyInstance) {
   fastify.register(async (app) => {
     app.addHook("onRequest", app.authenticate);
     app.addHook("onRequest", orgContext);
 
+    // GET /api/v1/team/members — any active member (no extra gating).
     app.get("/api/v1/team/members", async (request, reply) => {
       const rows = await prisma.organizationMember.findMany({
         where: { orgId: request.org.id },
@@ -28,14 +32,8 @@ export async function teamRoutes(fastify: FastifyInstance) {
           joinedAt: true,
           deactivatedAt: true,
         },
-        // Deterministic order: oldest first, deactivated rows sink to the
-        // bottom via Postgres's NULLS LAST default on ASC ordering of
-        // joinedAt + a secondary sort on deactivatedAt.
         orderBy: [{ deactivatedAt: "asc" }, { joinedAt: "asc" }],
       });
-      // B1 — bulk-resolve Clerk display names so the UI doesn't render
-      // raw `user_xxx` ids. Single Clerk round-trip per request; cached
-      // for 5 minutes across requests.
       const names = await resolveClerkUsers(rows.map((r) => r.clerkUserId));
       const members = rows.map((r) => ({
         ...r,
@@ -44,5 +42,139 @@ export async function teamRoutes(fastify: FastifyInstance) {
       }));
       return reply.send({ members });
     });
+
+    // B11 — PATCH /api/v1/team/members/:id — Owner-only role change.
+    // Promote (Viewer → Approver), demote (Approver → Viewer), or
+    // re-Owner / un-Owner (use with care — `last Owner` guard prevents
+    // locking everyone out).
+    app.patch<{ Params: { id: string }; Body: { role: string } }>(
+      "/api/v1/team/members/:id",
+      { preHandler: requireRole("Owner") },
+      async (request, reply) => {
+        const body = patchBodySchema.parse(request.body);
+
+        const member = await prisma.organizationMember.findUnique({
+          where: { id: request.params.id },
+          select: { id: true, orgId: true, clerkUserId: true, role: true, deactivatedAt: true },
+        });
+        if (!member || member.orgId !== request.org.id) {
+          throw new NotFoundError("Member not found");
+        }
+        if (member.deactivatedAt) {
+          return reply.code(409).send({
+            error: "MEMBER_DEACTIVATED",
+            message: "Re-activate the member before changing their role.",
+          });
+        }
+
+        // Last-Owner guard: don't allow demoting the only Owner. Without
+        // this, the org locks itself out of settings/team management.
+        if (member.role === "Owner" && body.role !== "Owner") {
+          const otherOwners = await prisma.organizationMember.count({
+            where: {
+              orgId: request.org.id,
+              role: "Owner",
+              deactivatedAt: null,
+              id: { not: member.id },
+            },
+          });
+          if (otherOwners === 0) {
+            return reply.code(400).send({
+              error: "LAST_OWNER",
+              message: "Cannot demote the last Owner. Promote another member to Owner first.",
+            });
+          }
+        }
+
+        const updated = await prisma.organizationMember.update({
+          where: { id: member.id },
+          data: { role: body.role },
+          select: {
+            id: true,
+            clerkUserId: true,
+            role: true,
+            joinedAt: true,
+            deactivatedAt: true,
+          },
+        });
+
+        await recordAuditEvent({
+          prisma,
+          orgId: request.org.id,
+          userId: request.userId ?? null,
+          action: "member.role.changed",
+          entityType: "organization_member",
+          entityId: member.id,
+          metadata: {
+            targetClerkUserId: member.clerkUserId,
+            from: member.role,
+            to: body.role,
+          },
+        });
+
+        return reply.send({ member: updated });
+      },
+    );
+
+    // B11 — DELETE /api/v1/team/members/:id — Owner-only soft-delete.
+    // Does NOT touch Clerk; for full off-boarding, Owner should also
+    // remove from Clerk dashboard (which fires .deleted webhook).
+    app.delete<{ Params: { id: string } }>(
+      "/api/v1/team/members/:id",
+      { preHandler: requireRole("Owner") },
+      async (request, reply) => {
+        const member = await prisma.organizationMember.findUnique({
+          where: { id: request.params.id },
+          select: { id: true, orgId: true, clerkUserId: true, role: true, deactivatedAt: true },
+        });
+        if (!member || member.orgId !== request.org.id) {
+          throw new NotFoundError("Member not found");
+        }
+        if (member.deactivatedAt) {
+          return reply.code(409).send({
+            error: "ALREADY_DEACTIVATED",
+            message: "Member is already deactivated.",
+          });
+        }
+
+        // Last-Owner guard: refuse to remove the only Owner.
+        if (member.role === "Owner") {
+          const otherOwners = await prisma.organizationMember.count({
+            where: {
+              orgId: request.org.id,
+              role: "Owner",
+              deactivatedAt: null,
+              id: { not: member.id },
+            },
+          });
+          if (otherOwners === 0) {
+            return reply.code(400).send({
+              error: "LAST_OWNER",
+              message: "Cannot remove the last Owner. Promote another member to Owner first.",
+            });
+          }
+        }
+
+        await prisma.organizationMember.update({
+          where: { id: member.id },
+          data: { deactivatedAt: new Date() },
+        });
+
+        await recordAuditEvent({
+          prisma,
+          orgId: request.org.id,
+          userId: request.userId ?? null,
+          action: "member.removed",
+          entityType: "organization_member",
+          entityId: member.id,
+          metadata: {
+            targetClerkUserId: member.clerkUserId,
+            role: member.role,
+          },
+        });
+
+        return reply.code(204).send();
+      },
+    );
   });
 }

@@ -2,7 +2,13 @@ import { vi, describe, it, expect, beforeEach } from "vitest";
 
 const mockPrisma = vi.hoisted(() => ({
   organization: { findFirst: vi.fn(), findMany: vi.fn(), findUnique: vi.fn(), create: vi.fn() },
-  organizationMember: { findMany: vi.fn() },
+  organizationMember: {
+    findMany: vi.fn(),
+    findUnique: vi.fn(),
+    update: vi.fn(),
+    count: vi.fn(),
+  },
+  orgAuditEvent: { create: vi.fn().mockResolvedValue({ id: "ae-1" }) },
   // Stubs for unrelated routes that the test server still bootstraps.
   freshnessScore: { groupBy: vi.fn(), findMany: vi.fn(), count: vi.fn(), findFirst: vi.fn() },
   confluencePage: { findMany: vi.fn() },
@@ -122,6 +128,200 @@ describe("GET /api/v1/team/members", () => {
     const res = await app.inject({ method: "GET", url: "/api/v1/team/members" });
     expect(res.statusCode).toBe(200);
     expect(JSON.parse(res.body)).toEqual({ members: [] });
+    await app.close();
+  });
+});
+
+describe("PATCH /api/v1/team/members/:id (B11 role mgmt)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    // Caller is Owner so requireRole passes.
+    mockPrisma.organization.findFirst.mockResolvedValue({
+      ...MOCK_ORG,
+      members: [{ role: "Owner", joinedAt: new Date(), clerkUserId: MOCK_USER_ID }],
+    });
+    mockPrisma.organization.findMany.mockResolvedValue([
+      { ...MOCK_ORG, members: [{ role: "Owner", joinedAt: new Date(), clerkUserId: MOCK_USER_ID }] },
+    ]);
+  });
+
+  it("promotes a Viewer to Approver", async () => {
+    mockPrisma.organizationMember.findUnique.mockResolvedValue({
+      id: "m-bob",
+      orgId: "org-1",
+      clerkUserId: "user_bob",
+      role: "Viewer",
+      deactivatedAt: null,
+    });
+    mockPrisma.organizationMember.update.mockResolvedValue({
+      id: "m-bob",
+      clerkUserId: "user_bob",
+      role: "Approver",
+      joinedAt: new Date(),
+      deactivatedAt: null,
+    });
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "PATCH",
+      url: "/api/v1/team/members/m-bob",
+      payload: { role: "Approver" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(mockPrisma.organizationMember.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: { role: "Approver" } }),
+    );
+    expect(mockPrisma.orgAuditEvent.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          action: "member.role.changed",
+          metadata: expect.objectContaining({ from: "Viewer", to: "Approver" }),
+        }),
+      }),
+    );
+    await app.close();
+  });
+
+  it("403 when caller is Viewer (not Owner)", async () => {
+    mockPrisma.organization.findFirst.mockResolvedValue({
+      ...MOCK_ORG,
+      members: [{ role: "Viewer", joinedAt: new Date(), clerkUserId: MOCK_USER_ID }],
+    });
+    mockPrisma.organization.findMany.mockResolvedValue([
+      { ...MOCK_ORG, members: [{ role: "Viewer", joinedAt: new Date(), clerkUserId: MOCK_USER_ID }] },
+    ]);
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "PATCH",
+      url: "/api/v1/team/members/m-bob",
+      payload: { role: "Approver" },
+    });
+    expect(res.statusCode).toBe(403);
+    expect(JSON.parse(res.body).error).toBe("INSUFFICIENT_ROLE");
+    await app.close();
+  });
+
+  it("400 LAST_OWNER guard — demoting the only Owner is rejected", async () => {
+    mockPrisma.organizationMember.findUnique.mockResolvedValue({
+      id: "m-me",
+      orgId: "org-1",
+      clerkUserId: MOCK_USER_ID,
+      role: "Owner",
+      deactivatedAt: null,
+    });
+    mockPrisma.organizationMember.count.mockResolvedValue(0);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "PATCH",
+      url: "/api/v1/team/members/m-me",
+      payload: { role: "Viewer" },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(JSON.parse(res.body).error).toBe("LAST_OWNER");
+    expect(mockPrisma.organizationMember.update).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("404 when member is in another org (cross-org guard)", async () => {
+    mockPrisma.organizationMember.findUnique.mockResolvedValue({
+      id: "m-foreign",
+      orgId: "org-other",
+      clerkUserId: "user_foreign",
+      role: "Viewer",
+      deactivatedAt: null,
+    });
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "PATCH",
+      url: "/api/v1/team/members/m-foreign",
+      payload: { role: "Approver" },
+    });
+    expect(res.statusCode).toBe(404);
+    await app.close();
+  });
+
+  it("400 for invalid role string", async () => {
+    mockPrisma.organizationMember.findUnique.mockResolvedValue({
+      id: "m-bob",
+      orgId: "org-1",
+      clerkUserId: "user_bob",
+      role: "Viewer",
+      deactivatedAt: null,
+    });
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "PATCH",
+      url: "/api/v1/team/members/m-bob",
+      payload: { role: "Wizard" },
+    });
+    expect(res.statusCode).toBe(400);
+    await app.close();
+  });
+});
+
+describe("DELETE /api/v1/team/members/:id (B11 soft-delete)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockPrisma.organization.findFirst.mockResolvedValue({
+      ...MOCK_ORG,
+      members: [{ role: "Owner", joinedAt: new Date(), clerkUserId: MOCK_USER_ID }],
+    });
+    mockPrisma.organization.findMany.mockResolvedValue([
+      { ...MOCK_ORG, members: [{ role: "Owner", joinedAt: new Date(), clerkUserId: MOCK_USER_ID }] },
+    ]);
+  });
+
+  it("soft-deletes by setting deactivatedAt", async () => {
+    mockPrisma.organizationMember.findUnique.mockResolvedValue({
+      id: "m-bob",
+      orgId: "org-1",
+      clerkUserId: "user_bob",
+      role: "Viewer",
+      deactivatedAt: null,
+    });
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "DELETE", url: "/api/v1/team/members/m-bob" });
+    expect(res.statusCode).toBe(204);
+    expect(mockPrisma.organizationMember.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: "m-bob" },
+        data: { deactivatedAt: expect.any(Date) },
+      }),
+    );
+    await app.close();
+  });
+
+  it("400 LAST_OWNER — cannot remove the only Owner", async () => {
+    mockPrisma.organizationMember.findUnique.mockResolvedValue({
+      id: "m-me",
+      orgId: "org-1",
+      clerkUserId: MOCK_USER_ID,
+      role: "Owner",
+      deactivatedAt: null,
+    });
+    mockPrisma.organizationMember.count.mockResolvedValue(0);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "DELETE", url: "/api/v1/team/members/m-me" });
+    expect(res.statusCode).toBe(400);
+    expect(JSON.parse(res.body).error).toBe("LAST_OWNER");
+    expect(mockPrisma.organizationMember.update).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("409 ALREADY_DEACTIVATED on re-delete", async () => {
+    mockPrisma.organizationMember.findUnique.mockResolvedValue({
+      id: "m-old",
+      orgId: "org-1",
+      clerkUserId: "user_old",
+      role: "Viewer",
+      deactivatedAt: new Date("2026-01-01"),
+    });
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "DELETE", url: "/api/v1/team/members/m-old" });
+    expect(res.statusCode).toBe(409);
     await app.close();
   });
 });
