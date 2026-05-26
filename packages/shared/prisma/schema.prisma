@@ -1017,6 +1017,17 @@ model DocUpdateProposal {
   // ── F3 apply state (set by approve + writeProposalDraftToConfluence) ─
   applyingAt          DateTime?
   appliedAt           DateTime?
+  // B12 — optimistic-concurrency token. Bumped by every status-changing
+  // write (approve, dismiss, retry-draft, applied/superseded from worker).
+  // Approve handler reads the row, then issues
+  //   updateMany WHERE id = ? AND version = <observed>
+  //   DATA: { version: { increment: 1 }, status: "applying", ... }
+  // If updateMany.count === 0, another writer flipped the row between
+  // read and write — return 409 and the frontend refetches + retries.
+  // Belt-and-suspenders with the existing `status: "open"` guard; closes
+  // the narrow window where two writers see status=open simultaneously.
+  version Int @default(0)
+
   // A5 — Clerk user id of whoever clicked Approve (proposal flipped to
   // `applying`). Distinct from `decidedByUserId` on `DocCodeMatch` which
   // tracks the MATCH-status decision history. Nullable for historic rows

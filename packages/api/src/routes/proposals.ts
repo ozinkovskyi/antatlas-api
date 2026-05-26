@@ -342,15 +342,17 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
           });
         }
 
-        // Atomic flip. updateMany filter includes `status: "open"` — if the
-        // row already moved (concurrent approve / superseded / dismissed),
-        // count returns 0 and we 409 instead of double-applying.
+        // Atomic flip with B12 optimistic locking.
+        // Two guards working together:
+        //   1. `status: "open"` — protects against approving a non-open row
+        //   2. `version: <observed>` — protects against the narrow race
+        //      window where two concurrent reads both see status=open and
+        //      both attempt the flip. Whichever UPDATE lands first bumps
+        //      the version; the second one's where-clause no longer matches
+        //      and `count === 0` triggers our 409 path.
         // A5 — capture approver identity at flip time so the proposal card
-        // can render "Approved by <X>" regardless of whether the
-        // background writeback has landed yet. Guard against a
-        // request.userId that's missing for any reason (system/service
-        // token paths anticipated in Tier B) — write null rather than
-        // the literal string "undefined".
+        // can render "Approved by <X>" regardless of whether the background
+        // writeback has landed yet. Null-guard for system/service token paths.
         if (!request.userId) {
           fastify.log.warn(
             { proposalId: proposal.id },
@@ -358,11 +360,12 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
           );
         }
         const flip = await prisma.docUpdateProposal.updateMany({
-          where: { id: proposal.id, status: "open" },
+          where: { id: proposal.id, status: "open", version: proposal.version },
           data: {
             status: "applying",
             applyingAt: new Date(),
             appliedByClerkUserId: request.userId ?? null,
+            version: { increment: 1 },
           },
         });
         if (flip.count === 0) {
@@ -396,6 +399,9 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
             // surface that reads it on `status="open"` rows. Worker-side
             // rollback paths (write-fail / reaper) still need a parallel
             // fix; tracked in plan.
+            // B12 — bump version on rollback too; every write moves the
+            // optimistic-lock counter forward, even when the net effect
+            // is a status revert.
             await prisma.docUpdateProposal.updateMany({
               where: { id: proposal.id, status: "applying" },
               data: {
@@ -403,6 +409,7 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
                 applyingAt: null,
                 appliedByClerkUserId: null,
                 applyError: "enqueue-failed",
+                version: { increment: 1 },
               },
             });
             return reply.code(503).send({

@@ -132,6 +132,8 @@ const baseProposal = {
   draftError: null as string | null,
   applyingAt: null as Date | null,
   appliedAt: null as Date | null,
+  // B12 — optimistic-lock token. Default 0 (schema default).
+  version: 0 as number,
   confluenceDraftLink: null as string | null,
   applyError: null as string | null,
   createdAt: new Date(),
@@ -559,17 +561,23 @@ describe("POST /api/v1/proposals/:id/approve (C2 F3a-only)", () => {
     expect(res.statusCode).toBe(202);
     const body = JSON.parse(res.body);
     expect(body).toEqual({ applying: true, writebackEnabled: false });
-    // The atomic flip must include `status: "open"` in the where filter —
-    // that's the double-fire guard.
+    // The atomic flip must include `status: "open"` AND `version: <observed>`
+    // in the where filter — together they are the double-fire guards (A5 + B12).
     expect(mockPrisma.docUpdateProposal.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: expect.objectContaining({ id: "proposal-1", status: "open" }),
-        // A5 — approver identity captured in the same atomic flip so the
-        // "Approved by <X>" badge can render immediately, before any
-        // background writeback completes.
+        where: expect.objectContaining({
+          id: "proposal-1",
+          status: "open",
+          // B12 — optimistic-lock version check. baseProposal has version=0;
+          // the where-clause forwards that value from the prior findUnique
+          // so the updateMany only matches if no one else bumped version.
+          version: 0,
+        }),
         data: expect.objectContaining({
           status: "applying",
           appliedByClerkUserId: MOCK_USER_ID,
+          // B12 — version bumped on every successful write.
+          version: { increment: 1 },
         }),
       }),
     );
