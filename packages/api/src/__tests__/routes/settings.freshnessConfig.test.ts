@@ -59,7 +59,7 @@ const MOCK_ORG = {
 beforeEach(() => {
   vi.clearAllMocks();
   mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
 });
 
 describe("GET /api/v1/settings/freshness-config", () => {
@@ -207,7 +207,7 @@ describe("GET /api/v1/settings/retention/last-run (P3.B.7)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
   });
 
   it("returns 401 without auth", async () => {

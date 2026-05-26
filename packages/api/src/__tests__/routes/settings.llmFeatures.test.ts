@@ -50,7 +50,7 @@ const MOCK_ORG = {
 beforeEach(() => {
   vi.clearAllMocks();
   mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
 });
 
 describe("GET /api/v1/settings/llm-features (D1)", () => {

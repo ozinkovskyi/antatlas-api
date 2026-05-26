@@ -11,7 +11,7 @@ let otherRepoId: string;
 
 beforeAll(async () => {
   const org = await prisma.organization.create({
-    data: { name: `sig-${RUN_ID}`, createdByClerkUserId: "user-test" },
+    data: { name: `sig-${RUN_ID}`, createdByClerkUserId: `user-test-` + RUN_ID },
   });
   orgId = org.id;
 
@@ -209,7 +209,7 @@ describe("MatchSignal — model & explainability", () => {
   it("signals stay attached to their org and match after a separate orgId match exists in the same DB", async () => {
     // Sanity: cross-org isolation in queries
     const otherOrg = await prisma.organization.create({
-      data: { name: `sig-other-${RUN_ID}`, createdByClerkUserId: "user-test" },
+      data: { name: `sig-other-${RUN_ID}`, createdByClerkUserId: `user-other-` + RUN_ID },
     });
     try {
       const otherDS = await prisma.docSource.create({

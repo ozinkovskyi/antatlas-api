@@ -18,7 +18,7 @@ let docSourceId: string;
 
 beforeAll(async () => {
   const org = await prisma.organization.create({
-    data: { name: `tst-${RUN_ID}`, createdByClerkUserId: "user-test" },
+    data: { name: `tst-${RUN_ID}`, createdByClerkUserId: `user-test-` + RUN_ID },
   });
   orgId = org.id;
 
@@ -107,7 +107,7 @@ describe("DocFreshnessStateTransition (S1.3)", () => {
 
   it("cascades on org delete (defence: transitions are scoped to the org)", async () => {
     const localOrg = await prisma.organization.create({
-      data: { name: `tst-cascade-${RUN_ID}`, createdByClerkUserId: "user-test" },
+      data: { name: `tst-cascade-${RUN_ID}`, createdByClerkUserId: `user-cascade-` + RUN_ID },
     });
     const localDs = await prisma.docSource.create({
       data: { orgId: localOrg.id, provider: "confluence", externalId: `ext-cascade-${RUN_ID}`, title: "Doc" },

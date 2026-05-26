@@ -72,7 +72,7 @@ const MOCK_CONNECTION = {
 
 function setupOrg() {
   mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
 }
 
 // ─── Auth URL ────────────────────────────────────────────────────────────────
@@ -246,9 +246,9 @@ describe("GET /api/v1/confluence/status", () => {
     // NOT call findFirst when clerkOrgId is set — it must go straight to
     // findUnique({ clerkOrgId }).
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
     mockPrisma.organization.findUnique.mockResolvedValue(ORG_B);
-    mockPrisma.organization.findFirst.mockResolvedValue(ORG_B);
+    mockPrisma.organization.findFirst.mockResolvedValue({ ...ORG_B, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] });
     mockPrisma.confluenceConnection.findUnique.mockResolvedValue(CONNECTION_B);
 
     const app = await buildTestServer({
@@ -448,7 +448,7 @@ describe("GET /api/v1/confluence/status", () => {
     // The previous "first org owned by user" fallback would silently leak
     // org A's payload here. Correct behaviour: connected:false.
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
     mockPrisma.organization.findUnique.mockResolvedValue(null);
     mockPrisma.organization.findFirst.mockResolvedValue(null);
 

@@ -11,7 +11,7 @@ let matchId: string;
 
 beforeAll(async () => {
   const org = await prisma.organization.create({
-    data: { name: `log-${RUN_ID}`, createdByClerkUserId: "user-test" },
+    data: { name: `log-${RUN_ID}`, createdByClerkUserId: `user-test-` + RUN_ID },
   });
   orgId = org.id;
 

@@ -12,14 +12,24 @@ export type ResolvedOrg = {
   updatedAt: Date;
 };
 
+// A3 post-review — `ok` carries the matching member row so Tier B's
+// `requireRole` middleware can read role + joinedAt without re-querying.
+// The role is a free-text String today (Tier A writes only "owner"/"member");
+// Tier B will tighten this to an enum.
+export type ResolvedMembership = {
+  role: string;
+  joinedAt: Date;
+};
+
 export type OrgResolutionResult =
-  | { status: "ok"; org: ResolvedOrg }
+  | { status: "ok"; org: ResolvedOrg; membership: ResolvedMembership }
   | { status: "none" }
   | { status: "ambiguous"; count: number };
 
 declare module "fastify" {
   interface FastifyRequest {
     org: ResolvedOrg;
+    membership: ResolvedMembership;
   }
 }
 
@@ -42,11 +52,25 @@ declare module "fastify" {
  * That column stays in the schema and is still written by `orgs.ts` on org
  * creation, but no read path uses it.
  */
+function pickMembership(
+  members: Array<{ role: string; joinedAt: Date; clerkUserId: string }>,
+  userId: string,
+): ResolvedMembership | null {
+  // Defensive — Prisma's `where` on the included relation could match
+  // multiple rows in pathological data; we still want exactly the row
+  // for the requesting user.
+  const m = members.find((x) => x.clerkUserId === userId) ?? members[0];
+  return m ? { role: m.role, joinedAt: m.joinedAt } : null;
+}
+
 export async function resolveOrgFull(
   request: FastifyRequest,
 ): Promise<OrgResolutionResult> {
   if (request.clerkOrgId) {
-    // Single query: org by clerkOrgId AND active membership exists.
+    // Single query: org by clerkOrgId, joined to the active member row
+    // matching the request's userId. The membership condition is enforced
+    // by the outer `where` (`members.some`), and the `include` brings the
+    // row back so we can surface role/joinedAt.
     const org = await prisma.organization.findFirst({
       where: {
         clerkOrgId: request.clerkOrgId,
@@ -54,25 +78,51 @@ export async function resolveOrgFull(
           some: { clerkUserId: request.userId, deactivatedAt: null },
         },
       },
+      include: {
+        members: {
+          where: { clerkUserId: request.userId, deactivatedAt: null },
+          select: { role: true, joinedAt: true, clerkUserId: true },
+          take: 1,
+        },
+      },
     });
-    return org ? { status: "ok", org } : { status: "none" };
+    if (!org) return { status: "none" };
+    const { members, ...orgFields } = org;
+    const membership = pickMembership(members, request.userId);
+    if (!membership) return { status: "none" };
+    return { status: "ok", org: orgFields, membership };
   }
 
   // No Clerk-active org header — list orgs where this user is an active
   // member. Fetch the first two so we can distinguish "exactly one" from
-  // "more than one" in a single round trip.
+  // "more than one" in a single round trip. The included member row is
+  // scoped to the requesting user so we can answer role/joinedAt.
   const orgs = await prisma.organization.findMany({
     where: {
       members: {
         some: { clerkUserId: request.userId, deactivatedAt: null },
       },
     },
+    include: {
+      members: {
+        where: { clerkUserId: request.userId, deactivatedAt: null },
+        select: { role: true, joinedAt: true, clerkUserId: true },
+        take: 1,
+      },
+    },
     take: 2,
   });
   if (orgs.length === 0) return { status: "none" };
+  // `count` is the observed page (max 2); accurate enough for the 400
+  // discriminator, not for telemetry. If a future caller needs the true
+  // total, run a separate count() — don't infer from this field.
   if (orgs.length > 1) return { status: "ambiguous", count: orgs.length };
-  return { status: "ok", org: orgs[0] };
+  const { members, ...orgFields } = orgs[0];
+  const membership = pickMembership(members, request.userId);
+  if (!membership) return { status: "none" };
+  return { status: "ok", org: orgFields, membership };
 }
+
 
 /**
  * Soft-miss wrapper used by `/github/status` and `/confluence/status` —
@@ -108,4 +158,5 @@ export async function orgContext(
   }
 
   request.org = result.org;
+  request.membership = result.membership;
 }

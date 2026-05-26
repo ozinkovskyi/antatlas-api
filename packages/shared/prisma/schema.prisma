@@ -18,7 +18,11 @@ model Organization {
   id                   String   @id @default(uuid())
   name                 String
   clerkOrgId           String?  @unique
-  createdByClerkUserId String
+  // A3 post-review — one Clerk user creates at most one org. The pre-A3
+  // resolver used this column for the legacy "first org owned by user"
+  // fallback; that fallback is gone, but org creation in `orgs.ts` still
+  // uses it as an idempotency key (TOCTOU-safe via this unique).
+  createdByClerkUserId String   @unique
   createdAt            DateTime @default(now())
   updatedAt            DateTime @updatedAt
 
@@ -76,7 +80,12 @@ model OrganizationMember {
   org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
 
   @@unique([orgId, clerkUserId])
-  @@index([clerkUserId])
+  // A3 post-review — composite covers the "list my orgs" hot path
+  // (Organization.findMany WHERE members.some { clerkUserId, deactivatedAt: null })
+  // which fires on every authenticated request when no Clerk-active-org
+  // header is set. The leftmost-prefix rule means single-column lookups
+  // on clerkUserId still use it, so we don't keep a redundant index.
+  @@index([clerkUserId, deactivatedAt])
   @@index([orgId, deactivatedAt])
   @@map("organization_members")
 }

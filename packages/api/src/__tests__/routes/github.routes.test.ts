@@ -90,7 +90,7 @@ const MOCK_CONNECTION = {
 
 function setupOrg() {
   mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
 }
 
 function sign(payload: string): string {
@@ -140,7 +140,7 @@ describe("GET /api/v1/github/status", () => {
 
   it("returns connected: false when no GitHub connection", async () => {
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
     mockPrisma.gitHubConnection.findUnique.mockResolvedValue(null);
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
@@ -153,7 +153,7 @@ describe("GET /api/v1/github/status", () => {
 
   it("returns connected: true with accountLogin", async () => {
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
     mockPrisma.gitHubConnection.findUnique.mockResolvedValue(MOCK_CONNECTION);
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
@@ -175,9 +175,9 @@ describe("GET /api/v1/github/status", () => {
     const ORG_B = { ...MOCK_ORG, id: "org-B", name: "Beta Corp", clerkOrgId: CLERK_ORG_B };
     const CONNECTION_B = { ...MOCK_CONNECTION, orgId: "org-B", accountLogin: "beta-corp" };
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
     mockPrisma.organization.findUnique.mockResolvedValue(ORG_B);
-    mockPrisma.organization.findFirst.mockResolvedValue(ORG_B);
+    mockPrisma.organization.findFirst.mockResolvedValue({ ...ORG_B, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] });
     mockPrisma.gitHubConnection.findUnique.mockResolvedValue(CONNECTION_B);
 
     const app = await buildTestServer({
@@ -258,9 +258,9 @@ describe("GET /api/v1/github/manage-url", () => {
     const ORG_B = { ...MOCK_ORG, id: "org-B", clerkOrgId: CLERK_ORG_B };
     const CONNECTION_B = { ...MOCK_CONNECTION, orgId: "org-B", installationId: BigInt(42) };
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]); // would be wrong
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]); // would be wrong
     mockPrisma.organization.findUnique.mockResolvedValue(ORG_B);
-    mockPrisma.organization.findFirst.mockResolvedValue(ORG_B);
+    mockPrisma.organization.findFirst.mockResolvedValue({ ...ORG_B, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] });
     mockPrisma.gitHubConnection.findUnique.mockResolvedValue(CONNECTION_B);
 
     const app = await buildTestServer({
@@ -282,7 +282,7 @@ describe("GET /api/v1/github/manage-url", () => {
 
   it("multi-org: returns 404 when active Clerk org has no local mapping (NO silent fallback to another org)", async () => {
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]); // would leak wrong org
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]); // would leak wrong org
     mockPrisma.organization.findUnique.mockResolvedValue(null);
     mockPrisma.organization.findFirst.mockResolvedValue(null);
 
@@ -1300,9 +1300,9 @@ describe("POST /api/v1/github/sync-repos — only sync newly-added repos", () =>
     const ORG_B = { ...MOCK_ORG, id: "org-B", clerkOrgId: CLERK_ORG_B };
     const CONNECTION_B = { ...MOCK_CONNECTION, orgId: "org-B", installationId: BigInt(42) };
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]); // would be WRONG
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]); // would be WRONG
     mockPrisma.organization.findUnique.mockResolvedValue(ORG_B);
-    mockPrisma.organization.findFirst.mockResolvedValue(ORG_B);
+    mockPrisma.organization.findFirst.mockResolvedValue({ ...ORG_B, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] });
     mockPrisma.gitHubConnection.findUnique.mockResolvedValue(CONNECTION_B);
     mockPrisma.syncJob.findFirst.mockResolvedValue(null);
     mockPrisma.syncJob.create.mockResolvedValue({ id: "sj-B" });
@@ -1347,7 +1347,7 @@ describe("POST /api/v1/github/sync-repos — only sync newly-added repos", () =>
 
   it("multi-org: returns 404 (NO worker enqueue, NO SyncJob row) when active Clerk org has no local mapping", async () => {
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
     mockPrisma.organization.findUnique.mockResolvedValue(null);
     mockPrisma.organization.findFirst.mockResolvedValue(null);
 
@@ -1375,9 +1375,9 @@ describe("GET /api/v1/github/sync-status", () => {
     const CLERK_ORG_B = "clerk_org_B";
     const ORG_B = { ...MOCK_ORG, id: "org-B", clerkOrgId: CLERK_ORG_B };
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]); // would be WRONG
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]); // would be WRONG
     mockPrisma.organization.findUnique.mockResolvedValue(ORG_B);
-    mockPrisma.organization.findFirst.mockResolvedValue(ORG_B);
+    mockPrisma.organization.findFirst.mockResolvedValue({ ...ORG_B, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] });
     mockPrisma.syncJob.updateMany.mockResolvedValue({ count: 0 });
     mockPrisma.syncJob.findMany.mockResolvedValue([
       { id: "sj-B-1", scope: "org", repoId: null, status: "completed", progress: null, error: null, startedAt: new Date(), completedAt: new Date() },
@@ -1404,7 +1404,7 @@ describe("GET /api/v1/github/sync-status", () => {
 
   it("multi-org: returns 404 (NO stale-job sweep) when active Clerk org has no local mapping", async () => {
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
     mockPrisma.organization.findUnique.mockResolvedValue(null);
     mockPrisma.organization.findFirst.mockResolvedValue(null);
 

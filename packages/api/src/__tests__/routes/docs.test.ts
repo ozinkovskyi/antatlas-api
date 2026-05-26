@@ -58,7 +58,7 @@ const MOCK_SPACE = { id: "space-1", orgId: "org-1", confluenceSpaceId: "spc-1", 
 
 function setupHappyPath() {
   mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
   mockPrisma.confluenceSpace.findFirst.mockResolvedValue(MOCK_SPACE);
   mockPrisma.docGeneration.findFirst.mockResolvedValue(null);
 }

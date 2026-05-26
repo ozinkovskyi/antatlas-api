@@ -43,24 +43,49 @@ const ORG_B = {
   createdAt: new Date(),
   updatedAt: new Date(),
 };
+const MEMBER_A_USER_1 = {
+  role: "owner",
+  joinedAt: new Date("2026-05-26T00:00:00Z"),
+  clerkUserId: "user-1",
+};
+const orgWithMember = (
+  org: typeof ORG_A,
+  member: typeof MEMBER_A_USER_1 | null,
+) => ({
+  ...org,
+  members: member ? [member] : [],
+});
 
 describe("resolveOrgFull (A3 membership-backed)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  it("clerkOrgId + active membership → ok", async () => {
-    mockPrisma.organization.findFirst.mockResolvedValue(ORG_A);
+  it("clerkOrgId + active membership → ok (with membership row attached)", async () => {
+    mockPrisma.organization.findFirst.mockResolvedValue(
+      orgWithMember(ORG_A, MEMBER_A_USER_1),
+    );
 
     const result = await resolveOrgFull(
       makeRequest({ userId: "user-1", clerkOrgId: "clerk_org_A" }),
     );
 
-    expect(result).toEqual({ status: "ok", org: ORG_A });
+    expect(result).toEqual({
+      status: "ok",
+      org: ORG_A,
+      membership: { role: "owner", joinedAt: MEMBER_A_USER_1.joinedAt },
+    });
     expect(mockPrisma.organization.findFirst).toHaveBeenCalledWith({
       where: {
         clerkOrgId: "clerk_org_A",
         members: { some: { clerkUserId: "user-1", deactivatedAt: null } },
+      },
+      include: {
+        members: {
+          where: { clerkUserId: "user-1", deactivatedAt: null },
+          select: { role: true, joinedAt: true, clerkUserId: true },
+          take: 1,
+        },
       },
     });
   });
@@ -92,24 +117,40 @@ describe("resolveOrgFull (A3 membership-backed)", () => {
     expect(result).toEqual({ status: "none" });
   });
 
-  it("no clerkOrgId, exactly ONE active membership → ok", async () => {
-    mockPrisma.organization.findMany.mockResolvedValue([ORG_A]);
+  it("no clerkOrgId, exactly ONE active membership → ok (with role)", async () => {
+    mockPrisma.organization.findMany.mockResolvedValue([
+      orgWithMember(ORG_A, MEMBER_A_USER_1),
+    ]);
 
     const result = await resolveOrgFull(
       makeRequest({ userId: "user-1", clerkOrgId: null }),
     );
 
-    expect(result).toEqual({ status: "ok", org: ORG_A });
+    expect(result).toEqual({
+      status: "ok",
+      org: ORG_A,
+      membership: { role: "owner", joinedAt: MEMBER_A_USER_1.joinedAt },
+    });
     expect(mockPrisma.organization.findMany).toHaveBeenCalledWith({
       where: {
         members: { some: { clerkUserId: "user-1", deactivatedAt: null } },
+      },
+      include: {
+        members: {
+          where: { clerkUserId: "user-1", deactivatedAt: null },
+          select: { role: true, joinedAt: true, clerkUserId: true },
+          take: 1,
+        },
       },
       take: 2,
     });
   });
 
   it("no clerkOrgId, MULTIPLE active memberships → ambiguous", async () => {
-    mockPrisma.organization.findMany.mockResolvedValue([ORG_A, ORG_B]);
+    mockPrisma.organization.findMany.mockResolvedValue([
+      orgWithMember(ORG_A, MEMBER_A_USER_1),
+      orgWithMember(ORG_B, { ...MEMBER_A_USER_1, clerkUserId: "user-1" }),
+    ]);
 
     const result = await resolveOrgFull(
       makeRequest({ userId: "user-1", clerkOrgId: null }),
@@ -129,13 +170,19 @@ describe("resolveOrgFull (A3 membership-backed)", () => {
   });
 
   it("treats clerkOrgId: undefined the same as null (defends the type union)", async () => {
-    mockPrisma.organization.findMany.mockResolvedValue([ORG_A]);
+    mockPrisma.organization.findMany.mockResolvedValue([
+      orgWithMember(ORG_A, MEMBER_A_USER_1),
+    ]);
 
     const result = await resolveOrgFull(
       makeRequest({ userId: "user-1" }), // clerkOrgId omitted
     );
 
-    expect(result).toEqual({ status: "ok", org: ORG_A });
+    expect(result.status).toBe("ok");
+    if (result.status === "ok") {
+      expect(result.org).toEqual(ORG_A);
+      expect(result.membership.role).toBe("owner");
+    }
     expect(mockPrisma.organization.findFirst).not.toHaveBeenCalled();
   });
 });
@@ -145,8 +192,10 @@ describe("resolveOrg (soft-miss wrapper)", () => {
     vi.clearAllMocks();
   });
 
-  it("returns org on ok", async () => {
-    mockPrisma.organization.findMany.mockResolvedValue([ORG_A]);
+  it("returns org on ok (membership stripped — soft-miss callers don't need it)", async () => {
+    mockPrisma.organization.findMany.mockResolvedValue([
+      orgWithMember(ORG_A, MEMBER_A_USER_1),
+    ]);
     expect(await resolveOrg(makeRequest({ userId: "user-1" }))).toEqual(ORG_A);
   });
 
@@ -156,7 +205,10 @@ describe("resolveOrg (soft-miss wrapper)", () => {
   });
 
   it("returns null on ambiguous (status endpoints don't need to distinguish)", async () => {
-    mockPrisma.organization.findMany.mockResolvedValue([ORG_A, ORG_B]);
+    mockPrisma.organization.findMany.mockResolvedValue([
+      orgWithMember(ORG_A, MEMBER_A_USER_1),
+      orgWithMember(ORG_B, { ...MEMBER_A_USER_1, clerkUserId: "user-1" }),
+    ]);
     expect(await resolveOrg(makeRequest({ userId: "u" }))).toBeNull();
   });
 });

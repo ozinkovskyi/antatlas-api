@@ -53,7 +53,7 @@ describe("POST /api/v1/orgs", () => {
 
   it("returns 201 and creates a new org", async () => {
     mockPrisma.organization.findFirst.mockResolvedValue(null);
-    mockPrisma.organization.findMany.mockResolvedValue([null]);
+    mockPrisma.organization.findMany.mockResolvedValue([]);
     const created = {
       id: "org-1",
       name: "Acme Corp",
@@ -92,7 +92,7 @@ describe("POST /api/v1/orgs", () => {
       updatedAt: new Date(),
     };
     mockPrisma.organization.findFirst.mockResolvedValue(existing);
-    mockPrisma.organization.findMany.mockResolvedValue([existing]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...existing, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({

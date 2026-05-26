@@ -58,7 +58,7 @@ async function persistDecision(args: {
 
 beforeAll(async () => {
   const org = await prisma.organization.create({
-    data: { name: `org-${RUN_ID}`, createdByClerkUserId: "user-test" },
+    data: { name: `org-${RUN_ID}`, createdByClerkUserId: `user-test-` + RUN_ID },
   });
   orgId = org.id;
   const repo = await prisma.repository.create({
