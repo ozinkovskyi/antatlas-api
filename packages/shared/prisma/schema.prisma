@@ -943,6 +943,13 @@ model DocUpdateProposal {
   // `applying`). Distinct from `decidedByUserId` on `DocCodeMatch` which
   // tracks the MATCH-status decision history. Nullable for historic rows
   // and for proposals applied by background jobs (not user-initiated).
+  //
+  // Lifecycle note: cleared when the API-side rollback runs (enqueue
+  // failure path in proposals.ts approve handler). Worker-side rollback
+  // paths in writeProposalDraftToConfluence and reapStuckProposals do
+  // NOT yet clear this column — tracked in plan as A5 follow-up. UI
+  // currently surfaces it only on `status="applied"` rows so misleading
+  // populated-but-rolled-back values aren't visible today.
   appliedByClerkUserId String?
   // A5 — same attribution story for dismiss.
   dismissedByClerkUserId String?

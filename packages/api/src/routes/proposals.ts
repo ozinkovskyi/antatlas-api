@@ -299,13 +299,22 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
         // count returns 0 and we 409 instead of double-applying.
         // A5 — capture approver identity at flip time so the proposal card
         // can render "Approved by <X>" regardless of whether the
-        // background writeback has landed yet.
+        // background writeback has landed yet. Guard against a
+        // request.userId that's missing for any reason (system/service
+        // token paths anticipated in Tier B) — write null rather than
+        // the literal string "undefined".
+        if (!request.userId) {
+          fastify.log.warn(
+            { proposalId: proposal.id },
+            "approve.no_user_id — proceeding without attribution",
+          );
+        }
         const flip = await prisma.docUpdateProposal.updateMany({
           where: { id: proposal.id, status: "open" },
           data: {
             status: "applying",
             applyingAt: new Date(),
-            appliedByClerkUserId: request.userId,
+            appliedByClerkUserId: request.userId ?? null,
           },
         });
         if (flip.count === 0) {
@@ -333,9 +342,20 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
               { err, proposalId: proposal.id },
               "approve: failed to enqueue writeback — rolling back applying flip",
             );
+            // Clear the approver attribution on rollback — the proposal
+            // never actually landed in Confluence, so leaving
+            // appliedByClerkUserId populated would be misleading for any
+            // surface that reads it on `status="open"` rows. Worker-side
+            // rollback paths (write-fail / reaper) still need a parallel
+            // fix; tracked in plan.
             await prisma.docUpdateProposal.updateMany({
               where: { id: proposal.id, status: "applying" },
-              data: { status: "open", applyingAt: null, applyError: "enqueue-failed" },
+              data: {
+                status: "open",
+                applyingAt: null,
+                appliedByClerkUserId: null,
+                applyError: "enqueue-failed",
+              },
             });
             return reply.code(503).send({
               error: "ENQUEUE_FAILED",
