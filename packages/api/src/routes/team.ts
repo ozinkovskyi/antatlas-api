@@ -1,4 +1,5 @@
 import type { FastifyInstance } from "fastify";
+import { clerkClient } from "@clerk/fastify";
 import { z } from "zod";
 import { NotFoundError, OrgMemberRoleSchema } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
@@ -159,6 +160,29 @@ export async function teamRoutes(fastify: FastifyInstance) {
           where: { id: member.id },
           data: { deactivatedAt: new Date() },
         });
+
+        // Phase 5 — force-revoke the removed user's Clerk sessions so
+        // they lose access immediately, not at JWT TTL expiry (~60s).
+        // Best-effort: a Clerk failure must not undo the soft-delete
+        // (the row is already updated). Log and continue.
+        try {
+          const { data: sessions } = await clerkClient.sessions.getSessionList({
+            userId: member.clerkUserId,
+            status: "active",
+          });
+          for (const session of sessions) {
+            await clerkClient.sessions.revokeSession(session.id);
+          }
+          fastify.log.info(
+            { memberId: member.id, sessionCount: sessions.length },
+            "team.member.removed — clerk sessions revoked",
+          );
+        } catch (err) {
+          fastify.log.warn(
+            { err: err instanceof Error ? err.message : String(err), memberId: member.id },
+            "team.member.removed — failed to revoke clerk sessions (member still soft-deleted)",
+          );
+        }
 
         await recordAuditEvent({
           prisma,

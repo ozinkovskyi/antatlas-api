@@ -17,6 +17,7 @@
     "@antatlas/shared": "workspace:*",
     "@clerk/fastify": "^2.0.0",
     "@fastify/cors": "^10.0.0",
+    "@fastify/rate-limit": "^10.3.0",
     "@prisma/client": "^6.0.0",
     "bullmq": "^5.0.0",
     "fastify": "^5.0.0",
