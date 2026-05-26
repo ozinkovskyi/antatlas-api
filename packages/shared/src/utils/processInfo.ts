@@ -54,10 +54,29 @@ export function gitShaShort(): string {
 }
 
 /**
- * Redis key the worker writes on boot + clears on SIGTERM. API reads it
- * to surface deploy state. Shared so both sides agree on the key name.
+ * Legacy single-writer redis key — last-writer-wins. Deprecated in
+ * favor of `WORKER_HEALTH_KEY_PREFIX` (per-pid). The API endpoint
+ * still reads this as a fallback during the deprecation window so
+ * pre-upgrade workers stay visible; remove the read one release after
+ * all workers are on the per-pid key.
+ *
+ * @deprecated use `WORKER_HEALTH_KEY_PREFIX` + per-pid keys instead.
  */
 export const WORKER_HEALTH_KEY = "antatlas:worker:health";
+
+/**
+ * Per-pid worker health key prefix. Each live worker writes its own
+ * `${prefix}${pid}` key with the full WorkerHealthRecord JSON on every
+ * heartbeat. The API endpoint scans this prefix to return ALL live
+ * workers (vs the legacy single key which only ever showed the
+ * last-writer). Required to surface orphan/multi-worker state in the
+ * dashboard — see `docs/backlog/dev-worker-singleton-guard.md`.
+ *
+ * Coexists with `WORKER_SINGLETON_KEY_PREFIX` in the worker package
+ * (sha-string-only, used by the boot guard's fast-scan path) — same
+ * cardinality, distinct responsibility.
+ */
+export const WORKER_HEALTH_KEY_PREFIX = "antatlas:worker:health:";
 
 /**
  * API process identity. Captured once at module-load — the API

@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import IORedis from "ioredis";
 import {
   WORKER_HEALTH_KEY,
+  WORKER_HEALTH_KEY_PREFIX,
   gitShaShort,
   type ApiHealthRecord,
   type WorkerHealthRecord,
@@ -52,7 +53,17 @@ export function _resetSkewStateForTests(): void {
 
 export interface WorkerHealthResponse {
   api: ApiHealthRecord;
+  /** @deprecated use `workers[]`. Kept = `workers[0] ?? null` for back-compat with existing UI consumers. */
   worker: WorkerHealthRecord | null;
+  /** All live worker processes (per-pid keys). Length > 1 = multi-worker
+   *  state; combined with a sha-mismatch among them = orphan round-robin
+   *  hazard that the boot guard would have refused on next restart. */
+  workers: WorkerHealthRecord[];
+  /** True when `workers.length > 1`. Convenience for the frontend pill. */
+  multiWorker: boolean;
+  /** True when `workers` contains ≥2 distinct gitShas — distinct from
+   *  the single-worker api↔worker skew tracked by `skewSince`. */
+  workerShaSkew: boolean;
   skewSince: string | null;
 }
 
@@ -99,32 +110,62 @@ export async function healthRoutes(fastify: FastifyInstance) {
   // an offline worker can't be misrepresented as alive.
   // Unauthenticated to mirror /health — non-sensitive operational data.
   fastify.get<{ Reply: WorkerHealthResponse }>("/api/v1/health/worker", async (_request, reply) => {
-    let worker: WorkerHealthRecord | null = null;
+    // Primary read: per-pid keys (returns ALL live workers). Falls
+    // back to the legacy single-writer key only when the per-pid set
+    // is empty — handles the deprecation window where some workers
+    // are still on the old code path.
+    let workers: WorkerHealthRecord[] = [];
     try {
-      const raw = await getRedis().get(WORKER_HEALTH_KEY);
-      if (raw) worker = parseWorkerRecord(raw);
+      const redis = getRedis();
+      const keys = await redis.keys(`${WORKER_HEALTH_KEY_PREFIX}*`);
+      if (keys.length > 0) {
+        const raws = await redis.mget(...keys);
+        for (const raw of raws) {
+          if (raw === null) continue; // key expired between KEYS and MGET
+          const parsed = parseWorkerRecord(raw);
+          if (parsed !== null) workers.push(parsed);
+        }
+      }
+      // Fallback to legacy single key only when no per-pid records found.
+      // Avoids double-counting the same worker (legacy + per-pid both
+      // written by the same process).
+      if (workers.length === 0) {
+        const legacyRaw = await redis.get(WORKER_HEALTH_KEY);
+        if (legacyRaw) {
+          const legacy = parseWorkerRecord(legacyRaw);
+          if (legacy) workers = [legacy];
+        }
+      }
     } catch {
       // Redis read failure → treat as worker offline. The endpoint
       // must not 500 a UI poll over a transient infra blip.
     }
 
-    // Deploy-skew detection. Only when the worker is observable AND
-    // its SHA differs from ours do we mark a skew episode. Worker
-    // offline (`worker === null`) is a DIFFERENT problem — surfaced
-    // by the existing 🔴 "Updates paused" pill — and must not trip
-    // the yellow skew pill on top of the red one.
-    if (worker && worker.gitSha !== API_GIT_SHA) {
+    // Back-compat surface: `worker` = first element OR null. Existing
+    // UI consumers reading `body.worker.*` keep working until they
+    // migrate to `body.workers[]`.
+    const worker = workers.length > 0 ? workers[0]! : null;
+    const multiWorker = workers.length > 1;
+    const uniqueShas = new Set(workers.map((w) => w.gitSha));
+    const workerShaSkew = uniqueShas.size > 1;
+
+    // Deploy-skew detection (api↔worker). Only when AT LEAST ONE worker
+    // is observable AND no worker matches the API's sha. With multi-
+    // worker, prefer the optimistic read — if ANY worker matches us,
+    // treat as in-sync (the orphan-flagging is workerShaSkew's job).
+    const anyMatchesApi = workers.some((w) => w.gitSha === API_GIT_SHA);
+    if (workers.length > 0 && !anyMatchesApi) {
       if (SKEW_SINCE === null) {
         SKEW_SINCE = Date.now();
         notifyDeploySkew({
           apiSha: API_GIT_SHA,
-          workerSha: worker.gitSha,
+          workerSha: workers[0]!.gitSha,
           observedAt: new Date(SKEW_SINCE),
         });
       }
-    } else if (worker && worker.gitSha === API_GIT_SHA) {
-      // Match restored — reset both the timer and the dedupe so a
-      // future re-occurrence fires a fresh alert.
+    } else if (workers.length > 0 && anyMatchesApi) {
+      // At least one worker matches — clear skew. Worker-sha skew
+      // between workers themselves is a separate signal (workerShaSkew).
       if (SKEW_SINCE !== null) {
         SKEW_SINCE = null;
         resetDeploySkewDedupe();
@@ -134,6 +175,9 @@ export async function healthRoutes(fastify: FastifyInstance) {
     return reply.code(200).send({
       api: { pid: API_PID, gitSha: API_GIT_SHA, startedAt: API_STARTED_AT },
       worker,
+      workers,
+      multiWorker,
+      workerShaSkew,
       skewSince: SKEW_SINCE !== null ? new Date(SKEW_SINCE).toISOString() : null,
     });
   });

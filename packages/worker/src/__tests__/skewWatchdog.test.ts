@@ -14,6 +14,17 @@ const OK = (sha: string) =>
     json: async () => ({ api: { gitSha: sha } }),
   }) as Response;
 
+/** Response with workers[] populated — exercises the orphan/multi-worker
+ *  detection branch added by the PR2 watchdog extension. */
+const OK_WITH_WORKERS = (
+  apiSha: string,
+  workers: Array<{ pid: number; gitSha: string }>,
+) =>
+  ({
+    ok: true,
+    json: async () => ({ api: { gitSha: apiSha }, workers }),
+  }) as Response;
+
 const HTTP_FAIL = { ok: false, json: async () => ({}) } as Response;
 
 describe("startSkewWatchdog", () => {
@@ -469,6 +480,108 @@ describe("startSkewWatchdog — edge cases", () => {
     expect(exitImpl).toHaveBeenCalledTimes(1);
     // fetch count must NOT have grown past the exit point.
     expect(fetchImpl.mock.calls.length).toBe(fetchCallsAtExit);
+    stop();
+  });
+
+  // ────────────────────────────────────────────────────────────────
+  // Multi-worker orphan detection (PR2 extension). The watchdog
+  // alerts (but does NOT exit) when the API endpoint reports ≥2
+  // workers with distinct gitShas — that's the orphan state the
+  // boot guard refuses on new joiners but can't catch on existing
+  // pre-guard processes. Logs once per episode; clears when the
+  // state resolves.
+  // ────────────────────────────────────────────────────────────────
+
+  it("does NOT exit on multi-worker orphan state — only logs (boot guard owns refusal)", async () => {
+    // API + worker SHAs match, BUT a second worker exists on a stale sha.
+    // The orphan needs visibility but the watchdog must not exit() since
+    // killing the current worker (which IS on the right sha) would be
+    // wrong. Only the orphan should be killed — operator's job.
+    const fetchImpl = vi.fn(async () =>
+      OK_WITH_WORKERS("wkr1234", [
+        { pid: 1000, gitSha: "wkr1234" },
+        { pid: 2000, gitSha: "stale99" },
+      ]),
+    );
+    const exitImpl = vi.fn() as unknown as (code: number) => never;
+
+    const stop = startSkewWatchdog({
+      apiUrl: "http://api",
+      toleranceMs: 30_000,
+      intervalMs: 10_000,
+      fetchImpl,
+      exitImpl,
+    });
+
+    await vi.runOnlyPendingTimersAsync();
+    // Many ticks later — still must not exit.
+    for (let i = 0; i < 5; i++) await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(exitImpl).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("clears the multi-worker alert when the orphan state resolves", async () => {
+    // First tick: orphan present. Second tick: orphan gone.
+    // Both states must complete without exit; the watchdog's internal
+    // dedupe flag should reset so a FUTURE orphan would re-alert.
+    let respIndex = 0;
+    const responses = [
+      OK_WITH_WORKERS("wkr1234", [
+        { pid: 1000, gitSha: "wkr1234" },
+        { pid: 2000, gitSha: "stale99" },
+      ]),
+      OK_WITH_WORKERS("wkr1234", [{ pid: 1000, gitSha: "wkr1234" }]),
+    ];
+    const fetchImpl = vi.fn(async () => {
+      const r = responses[Math.min(respIndex, responses.length - 1)]!;
+      respIndex += 1;
+      return r;
+    });
+    const exitImpl = vi.fn() as unknown as (code: number) => never;
+
+    const stop = startSkewWatchdog({
+      apiUrl: "http://api",
+      toleranceMs: 30_000,
+      intervalMs: 10_000,
+      fetchImpl,
+      exitImpl,
+    });
+
+    // Tick 1: orphan present (alert fires internally).
+    await vi.runOnlyPendingTimersAsync();
+    // Tick 2: orphan cleared (alert resolves).
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    // Two states observed, no exit. We don't assert exact fetch count
+    // since the timer's boot-fire + first-interval overlap is
+    // implementation-defined under fake timers. Behavioral assertion
+    // (no exit) is the load-bearing one.
+    expect(exitImpl).not.toHaveBeenCalled();
+    expect(fetchImpl.mock.calls.length).toBeGreaterThanOrEqual(2);
+    stop();
+  });
+
+  it("tolerates an API response missing the workers[] field (back-compat with old API)", async () => {
+    // During a deploy where the watchdog has the new code but the API
+    // is still on the old shape, workers[] is undefined. The watchdog
+    // must treat it as "couldn't observe" — same as before — and not
+    // crash on the missing field.
+    const fetchImpl = vi.fn(async () => OK("wkr1234"));
+    const exitImpl = vi.fn() as unknown as (code: number) => never;
+
+    const stop = startSkewWatchdog({
+      apiUrl: "http://api",
+      toleranceMs: 30_000,
+      intervalMs: 10_000,
+      fetchImpl,
+      exitImpl,
+    });
+
+    await vi.runOnlyPendingTimersAsync();
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(exitImpl).not.toHaveBeenCalled();
     stop();
   });
 });

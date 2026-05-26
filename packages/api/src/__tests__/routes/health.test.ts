@@ -22,7 +22,18 @@ vi.mock("bullmq", () => ({
   Queue: vi.fn(() => ({ add: vi.fn(), close: vi.fn() })),
 }));
 
-const redisMock = vi.hoisted(() => ({ set: vi.fn(), get: vi.fn(), del: vi.fn(), quit: vi.fn() }));
+const redisMock = vi.hoisted(() => ({
+  set: vi.fn(),
+  get: vi.fn(),
+  del: vi.fn(),
+  quit: vi.fn(),
+  // Per-pid health key surface — added when the endpoint started
+  // returning workers[] (orphan-worker observability). Existing tests
+  // get [] back by default so they fall through to the legacy
+  // WORKER_HEALTH_KEY path their fixtures expect.
+  keys: vi.fn(async () => []),
+  mget: vi.fn(),
+}));
 vi.mock("ioredis", () => ({
   default: vi.fn(() => redisMock),
   Redis: vi.fn(() => redisMock),
@@ -62,6 +73,12 @@ describe("GET /api/v1/health/worker", () => {
     redisMock.set.mockReset();
     redisMock.get.mockReset();
     redisMock.del.mockReset();
+    redisMock.keys.mockReset();
+    redisMock.mget.mockReset();
+    // Default: no per-pid keys → endpoint falls through to legacy
+    // WORKER_HEALTH_KEY path. Tests that exercise the new per-pid
+    // surface override this in their own setup.
+    redisMock.keys.mockResolvedValue([]);
   });
 
   it("returns api identity + worker record when worker is online", async () => {
@@ -430,6 +447,168 @@ describe("GET /api/v1/health/worker — deploy-skew tracking", () => {
     expect(ts3).toBe(ts1);
     // And notifyDeploySkew must NOT fire again — same episode.
     expect(mockNotifyDeploySkew).toHaveBeenCalledTimes(1);
+    await app.close();
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────
+// Per-pid workers[] surface — orphan/multi-worker observability
+// ────────────────────────────────────────────────────────────────────
+//
+// The endpoint now returns ALL live workers (one record per per-pid
+// key) so the dashboard can flag multi-worker state BEFORE the boot
+// guard refuses-to-start. `worker:` is kept = `workers[0]` for
+// back-compat with existing UI consumers; `multiWorker` / `workerShaSkew`
+// are new fields the pill renders against.
+
+describe("GET /api/v1/health/worker — workers[] per-pid surface", () => {
+  let resetSkewState: () => void;
+  beforeEach(async () => {
+    redisMock.get.mockReset();
+    redisMock.keys.mockReset();
+    redisMock.mget.mockReset();
+    mockNotifyDeploySkew.mockReset();
+    mockResetDeploySkewDedupe.mockReset();
+    const mod = await import("../../routes/health.js");
+    resetSkewState = mod._resetSkewStateForTests;
+    resetSkewState();
+  });
+
+  function record(pid: number, gitSha: string) {
+    return JSON.stringify({
+      pid,
+      gitSha,
+      bootedAt: "2026-05-26T10:00:00.000Z",
+      lastHeartbeatAt: "2026-05-26T11:00:00.000Z",
+      lastJobCompletedAt: null,
+      waitingCount: 0,
+    });
+  }
+
+  it("returns workers[] when per-pid keys exist; back-compat `worker:` = workers[0]", async () => {
+    redisMock.keys.mockResolvedValueOnce([
+      "antatlas:worker:health:1000",
+      "antatlas:worker:health:2000",
+    ]);
+    redisMock.mget.mockResolvedValueOnce([
+      record(1000, "aaa1111"),
+      record(2000, "aaa1111"),
+    ]);
+
+    const app = await buildTestServer();
+    const res = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    const body = JSON.parse(res.body);
+
+    expect(body.workers).toHaveLength(2);
+    expect(body.workers.map((w: { pid: number }) => w.pid).sort()).toEqual([1000, 2000]);
+    expect(body.multiWorker).toBe(true);
+    expect(body.workerShaSkew).toBe(false); // both on same sha
+    expect(body.worker).toMatchObject({ pid: 1000 }); // back-compat = first
+    // Legacy key NOT consulted when per-pid keys present.
+    expect(redisMock.get).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("flags workerShaSkew=true when ≥2 distinct gitShas observed (orphan state)", async () => {
+    redisMock.keys.mockResolvedValueOnce([
+      "antatlas:worker:health:1000",
+      "antatlas:worker:health:2000",
+    ]);
+    redisMock.mget.mockResolvedValueOnce([
+      record(1000, "aaa1111"),
+      record(2000, "bbb2222"),
+    ]);
+
+    const app = await buildTestServer();
+    const res = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    const body = JSON.parse(res.body);
+
+    expect(body.workers).toHaveLength(2);
+    expect(body.multiWorker).toBe(true);
+    expect(body.workerShaSkew).toBe(true);
+    await app.close();
+  });
+
+  it("workerShaSkew=false on single-worker (single sha by definition)", async () => {
+    redisMock.keys.mockResolvedValueOnce(["antatlas:worker:health:1000"]);
+    redisMock.mget.mockResolvedValueOnce([record(1000, "aaa1111")]);
+
+    const app = await buildTestServer();
+    const res = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    const body = JSON.parse(res.body);
+
+    expect(body.workers).toHaveLength(1);
+    expect(body.multiWorker).toBe(false);
+    expect(body.workerShaSkew).toBe(false);
+    expect(body.worker).toMatchObject({ pid: 1000 });
+    await app.close();
+  });
+
+  it("falls back to legacy WORKER_HEALTH_KEY when no per-pid keys exist (deprecation-window readers)", async () => {
+    redisMock.keys.mockResolvedValueOnce([]); // no per-pid yet
+    redisMock.get.mockResolvedValueOnce(record(9999, "old1234"));
+
+    const app = await buildTestServer();
+    const res = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    const body = JSON.parse(res.body);
+
+    expect(body.workers).toHaveLength(1);
+    expect(body.worker).toMatchObject({ pid: 9999, gitSha: "old1234" });
+    expect(body.multiWorker).toBe(false);
+    expect(redisMock.get).toHaveBeenCalledWith("antatlas:worker:health");
+    await app.close();
+  });
+
+  it("filters expired keys returned as null by MGET race", async () => {
+    // KEYS returns 2 entries; MGET returns one as null because the
+    // TTL fired between the two redis calls. The endpoint must
+    // tolerate this gracefully and surface only the live record.
+    redisMock.keys.mockResolvedValueOnce([
+      "antatlas:worker:health:1000",
+      "antatlas:worker:health:2000",
+    ]);
+    redisMock.mget.mockResolvedValueOnce([record(1000, "aaa1111"), null]);
+
+    const app = await buildTestServer();
+    const res = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    const body = JSON.parse(res.body);
+
+    expect(body.workers).toHaveLength(1);
+    expect(body.workers[0]).toMatchObject({ pid: 1000 });
+    expect(body.multiWorker).toBe(false);
+    await app.close();
+  });
+
+  it("skewSince stays null when ANY worker matches api.gitSha (orphan ≠ skew)", async () => {
+    // Multi-worker orphan with one matching the API and one not.
+    // Pre-fix behavior: api↔worker skew + workerShaSkew both fire.
+    // Post-fix: api considers itself "synced" because at least one
+    // worker matches; workerShaSkew is the separate signal for the
+    // orphan-worker pill.
+    const app = await buildTestServer();
+    // Probe the API sha.
+    redisMock.keys.mockResolvedValueOnce(["antatlas:worker:health:1000"]);
+    redisMock.mget.mockResolvedValueOnce([record(1000, "placeholder")]);
+    const probe = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    const apiSha = JSON.parse(probe.body).api.gitSha;
+    resetSkewState();
+    mockNotifyDeploySkew.mockReset();
+
+    // Now multi-worker: one matches api, one doesn't.
+    redisMock.keys.mockResolvedValueOnce([
+      "antatlas:worker:health:1000",
+      "antatlas:worker:health:2000",
+    ]);
+    redisMock.mget.mockResolvedValueOnce([
+      record(1000, apiSha),
+      record(2000, "stale123"),
+    ]);
+    const res = await app.inject({ method: "GET", url: "/api/v1/health/worker" });
+    const body = JSON.parse(res.body);
+
+    expect(body.skewSince).toBeNull();
+    expect(body.workerShaSkew).toBe(true);
+    expect(mockNotifyDeploySkew).not.toHaveBeenCalled();
     await app.close();
   });
 });

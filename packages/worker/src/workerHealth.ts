@@ -18,6 +18,7 @@ import { redis } from "./orgLock.js";
 import { confluenceQueue, freshnessQueue, llmQueue } from "./queues.js";
 import {
   WORKER_HEALTH_KEY,
+  WORKER_HEALTH_KEY_PREFIX,
   gitShaShort,
   type WorkerHealthRecord,
 } from "@antatlas/shared";
@@ -85,7 +86,21 @@ async function writeHealthSnapshot(): Promise<WorkerHealthRecord> {
     lastJobCompletedAt,
     waitingCount,
   };
-  await redis.set(WORKER_HEALTH_KEY, JSON.stringify(record), "PX", KEY_TTL_MS);
+  const json = JSON.stringify(record);
+  // Two writes per heartbeat:
+  //   1. Legacy single-writer key (deprecated, kept for back-compat
+  //      with old API readers during the deprecation window).
+  //   2. Per-pid key the new endpoint scans to surface ALL live
+  //      workers (multi-worker state was invisible in the legacy
+  //      last-writer-wins shape).
+  // Both reuse the same JSON payload + TTL — semantics identical.
+  await redis.set(WORKER_HEALTH_KEY, json, "PX", KEY_TTL_MS);
+  await redis.set(
+    `${WORKER_HEALTH_KEY_PREFIX}${process.pid}`,
+    json,
+    "PX",
+    KEY_TTL_MS,
+  );
   // Singleton guard — refresh the per-pid key on the same cadence so the
   // next boot's `assertSoleWorker` scan sees us as alive. No new timer
   // needed; piggybacks the existing 30s heartbeat. Best-effort — a
@@ -121,7 +136,12 @@ export async function stopWorkerHealthHeartbeat(): Promise<void> {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
   }
+  // Clean up BOTH keys on shutdown. The per-pid key would auto-expire
+  // within KEY_TTL_MS anyway, but explicit cleanup means the dashboard
+  // reflects the offline worker immediately rather than after the TTL
+  // window. Legacy key kept for back-compat with old API readers.
   await redis.del(WORKER_HEALTH_KEY);
+  await redis.del(`${WORKER_HEALTH_KEY_PREFIX}${process.pid}`);
 }
 
 // Test-only — exported so tests can drive the heartbeat write

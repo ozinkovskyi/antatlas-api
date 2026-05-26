@@ -33,6 +33,12 @@ export interface SkewWatchdogOptions {
 
 interface ApiHealthResponseShape {
   api: { gitSha: string };
+  /** Per-pid worker records — added in the orphan-guard work. Optional
+   *  here for back-compat with an older API that doesn't ship the field
+   *  yet (treated as "couldn't observe" → no alert). */
+  workers?: Array<{ pid: number; gitSha: string }>;
+  multiWorker?: boolean;
+  workerShaSkew?: boolean;
 }
 
 /**
@@ -48,20 +54,52 @@ export function startSkewWatchdog(opts: SkewWatchdogOptions): () => void {
   const workerSha = gitShaShort();
   let skewSince: number | null = null;
   let exited = false;
+  // Orphan-multi-worker alert dedupe — only log once per episode.
+  // Reset when workers.length drops back to 1 OR all match.
+  let multiWorkerAlertActive = false;
 
   async function tick(): Promise<void> {
     if (exited) return;
     let apiSha: string | null = null;
+    let workers: Array<{ pid: number; gitSha: string }> = [];
     try {
       const resp = await fetchFn(`${opts.apiUrl}/api/v1/health/worker`);
       if (!resp.ok) return;
       const body = (await resp.json()) as ApiHealthResponseShape;
       apiSha = body?.api?.gitSha ?? null;
+      workers = body?.workers ?? [];
     } catch {
       // Network failure → treat as "could not verify", NOT as skew.
       return;
     }
     if (!apiSha) return;
+
+    // Orphan / multi-worker detection — distinct from api↔worker skew.
+    // Boot guard refuses NEW workers from joining a mismatched cluster,
+    // but pre-existing orphans from before the guard was deployed (or
+    // started in a window where guard hadn't yet written its key) still
+    // need to be surfaced. We log when ≥2 workers AND ≥2 distinct shas
+    // are observed; the boot guard already exits(2) the JOINING side
+    // when it sees this state, so this signal is mostly for legacy
+    // cleanup observability.
+    const uniqueWorkerShas = new Set(workers.map((w) => w.gitSha));
+    const hasMultiWorker = workers.length > 1;
+    const hasShaSkew = uniqueWorkerShas.size > 1;
+    if (hasMultiWorker && hasShaSkew) {
+      if (!multiWorkerAlertActive) {
+        multiWorkerAlertActive = true;
+        logger.warn(
+          { workers, uniqueShas: Array.from(uniqueWorkerShas) },
+          "Multi-worker orphan state detected — boot guard will refuse new joiners; existing orphans need manual cleanup (pnpm dev:restart)",
+        );
+      }
+    } else if (multiWorkerAlertActive) {
+      multiWorkerAlertActive = false;
+      logger.info(
+        { workers },
+        "Multi-worker orphan state cleared",
+      );
+    }
 
     if (apiSha === workerSha) {
       if (skewSince !== null) {
