@@ -16,6 +16,11 @@ const envSchema = z.object({
   // Clerk
   CLERK_SECRET_KEY: z.string(),
   CLERK_PUBLISHABLE_KEY: z.string().optional(),
+  // A2 — Svix-signed webhook from Clerk for organizationMembership.*
+  // events. Optional in dev so the API still boots without the
+  // dashboard integration configured; the route refuses traffic with
+  // 503 when the secret is unset.
+  CLERK_WEBHOOK_SECRET: z.string().optional(),
 
   // GitHub App
   GITHUB_APP_ID: z.string(),
