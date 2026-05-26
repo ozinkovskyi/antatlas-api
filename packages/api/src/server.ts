@@ -19,6 +19,7 @@ import { matchesRoutes } from "./routes/matches.js";
 import { proposalsRoutes } from "./routes/proposals.js";
 import { auditRoutes } from "./routes/audit.js";
 import { clerkWebhookRoutes } from "./routes/clerkWebhook.js";
+import { teamRoutes } from "./routes/team.js";
 
 export async function buildServer() {
   const fastify = Fastify({
@@ -58,6 +59,7 @@ export async function buildServer() {
   await fastify.register(proposalsRoutes);
   await fastify.register(auditRoutes);
   await fastify.register(clerkWebhookRoutes);
+  await fastify.register(teamRoutes);
 
   return fastify;
 }
