@@ -35,6 +35,12 @@ Living index of deferred work. Each item is a self-contained file with re-open t
 | Exponential backoff + jitter in runWithOrgLock | P2 | 4h | [lock-backoff-jitter.md](./lock-backoff-jitter.md) |
 | Split BullMQ workers by job-duration class (short/medium/long) | P3 | 1-2w | [bullmq-job-classes.md](./bullmq-job-classes.md) |
 
+## Dev environment hygiene
+
+| Item | Priority | Effort | File |
+|---|---|---|---|
+| Worker singleton boot guard (refuse orphan round-robin) | **P0** | 4h (P0) + 1d (P1+P2) | [dev-worker-singleton-guard.md](./dev-worker-singleton-guard.md) |
+
 ## Investigation / hygiene
 
 | Item | Priority | Effort | File |
@@ -47,7 +53,8 @@ Living index of deferred work. Each item is a self-contained file with re-open t
 
 ## Reading order if you're picking what to do next
 
-1. **Ship `refresh-silent-drop-visibility.md`** first — the 2026-05-14 scope-split fix is invisible without it. Cheapest 1-day item with highest trust impact.
+0. **Ship `dev-worker-singleton-guard.md` immediately** — orphan worker round-robin silently poisons every metric the other items will produce. Cheapest P0 (4h for the boot-guard layer alone); blocks meaningful before/after measurement of all drafter perf items below.
+1. **Ship `refresh-silent-drop-visibility.md`** next — the 2026-05-14 scope-split fix is invisible without it. Cheapest 1-day item with highest trust impact.
 2. Then `refresh-progress-and-cancel.md` — completes the UX trust loop on refresh.
 3. Then `drafter-streaming.md` — biggest architectural win for the drafter; unlocks mid-flight progress + cancel without a separate effort.
 4. `drafter-prompt-caching.md` — cheapest drafter perf win (4h, ~25-30% input-token savings); ship before the rest of the drafter perf tier so its impact is measurable on top.

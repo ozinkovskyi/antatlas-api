@@ -71,9 +71,15 @@ describe("workerHealth heartbeat (S5.1 + S5.2)", () => {
 
     expect(first.bootedAt).toBeTruthy();
     expect(first.lastHeartbeatAt).toBeTruthy();
-    expect(redisMock.set).toHaveBeenCalledTimes(1);
+    // Filter by key — every heartbeat now also refreshes the singleton
+    // guard's per-pid key (antatlas:worker:active:<pid>) alongside the
+    // primary health key. Assert specifically on the primary key.
+    const healthCalls = redisMock.set.mock.calls.filter(
+      (c) => c[0] === "antatlas:worker:health",
+    );
+    expect(healthCalls).toHaveLength(1);
     // PX flag + 90s TTL — proves the auto-expire mechanism is wired.
-    const setArgs = redisMock.set.mock.calls[0];
+    const setArgs = healthCalls[0]!;
     expect(setArgs[0]).toBe("antatlas:worker:health");
     expect(setArgs[2]).toBe("PX");
     expect(setArgs[3]).toBe(__test_only.KEY_TTL_MS);
@@ -81,13 +87,18 @@ describe("workerHealth heartbeat (S5.1 + S5.2)", () => {
 
   it("writes again on each heartbeat tick with the same bootedAt but a newer lastHeartbeatAt", async () => {
     const first = await startWorkerHealthHeartbeat();
-    expect(redisMock.set).toHaveBeenCalledTimes(1);
+    // Filter to the primary key — singleton-guard's per-pid key writes
+    // every tick too, so we can't assert on total set-call count.
+    const healthCallsAt = () =>
+      redisMock.set.mock.calls.filter((c) => c[0] === "antatlas:worker:health");
+    expect(healthCallsAt()).toHaveLength(1);
 
     // Advance past one full interval.
     await vi.advanceTimersByTimeAsync(__test_only.HEARTBEAT_INTERVAL_MS + 100);
 
-    expect(redisMock.set).toHaveBeenCalledTimes(2);
-    const secondPayload = JSON.parse(redisMock.set.mock.calls[1][1] as string);
+    const after = healthCallsAt();
+    expect(after).toHaveLength(2);
+    const secondPayload = JSON.parse(after[1]![1] as string);
     expect(secondPayload.bootedAt).toBe(first.bootedAt);
     // lastHeartbeatAt may be the same string if mock clock resolves
     // to the identical millisecond — but it MUST be present + ISO-shaped.
@@ -140,12 +151,18 @@ describe("workerHealth heartbeat (S5.1 + S5.2)", () => {
 
     // Failed waiting-count → 0 (sum of nothing successful).
     expect(record.waitingCount).toBe(0);
-    expect(redisMock.set).toHaveBeenCalledTimes(1);
+    // Filter to primary key — singleton refresh also writes per-pid key.
+    const healthCalls = redisMock.set.mock.calls.filter(
+      (c) => c[0] === "antatlas:worker:health",
+    );
+    expect(healthCalls).toHaveLength(1);
   });
 
   it("stop() clears the heartbeat interval AND deletes the redis key", async () => {
     await startWorkerHealthHeartbeat();
-    expect(redisMock.set).toHaveBeenCalledTimes(1);
+    const healthCallsAt = () =>
+      redisMock.set.mock.calls.filter((c) => c[0] === "antatlas:worker:health");
+    expect(healthCallsAt()).toHaveLength(1);
 
     await stopWorkerHealthHeartbeat();
 
@@ -153,6 +170,56 @@ describe("workerHealth heartbeat (S5.1 + S5.2)", () => {
 
     // Advance time well past the interval — no more writes should fire.
     await vi.advanceTimersByTimeAsync(__test_only.HEARTBEAT_INTERVAL_MS * 3);
-    expect(redisMock.set).toHaveBeenCalledTimes(1);
+    expect(healthCallsAt()).toHaveLength(1);
+  });
+
+  // ──────────────────────────────────────────────────────────────────
+  // Singleton-guard wiring (covers the heartbeat ↔ workerSingletonGuard
+  // integration. Without this test, removing `refreshSoleWorkerKey`
+  // from `writeHealthSnapshot` would silently break the guard's TTL
+  // refresh — its key would expire after 90s and the next boot would
+  // accidentally succeed even with a live orphan still running).
+  // ──────────────────────────────────────────────────────────────────
+
+  it("refreshes the singleton-guard per-pid key on every heartbeat tick", async () => {
+    const singletonKey = `antatlas:worker:active:${process.pid}`;
+    const singletonCallsAt = () =>
+      redisMock.set.mock.calls.filter((c) => c[0] === singletonKey);
+
+    await startWorkerHealthHeartbeat();
+    expect(singletonCallsAt()).toHaveLength(1);
+
+    // Confirm the singleton key is written with the SAME TTL window as
+    // the guard expects (90s) using the EX (seconds) flag — distinct
+    // from the primary health key which uses PX (ms).
+    const firstArgs = singletonCallsAt()[0]!;
+    expect(firstArgs[2]).toBe("EX");
+    expect(firstArgs[3]).toBe(90);
+
+    // Advance past one full interval — second refresh must fire.
+    await vi.advanceTimersByTimeAsync(__test_only.HEARTBEAT_INTERVAL_MS + 100);
+    expect(singletonCallsAt()).toHaveLength(2);
+  });
+
+  it("survives a singleton-key write failure — primary heartbeat still writes", async () => {
+    // The singleton refresh is wrapped in try/catch so a redis hiccup
+    // on the secondary key never breaks the primary liveness signal
+    // (which is the load-bearing UI surface). Pin that invariant.
+    const singletonKey = `antatlas:worker:active:${process.pid}`;
+    redisMock.set.mockImplementation(async (key: string) => {
+      if (key === singletonKey) throw new Error("redis hiccup on singleton key");
+      return "OK";
+    });
+
+    // Must not throw — primary heartbeat completes despite singleton failure.
+    const record = await startWorkerHealthHeartbeat();
+    expect(record).toBeDefined();
+    expect(record.bootedAt).toBeTruthy();
+
+    // Primary key was still written successfully.
+    const healthCalls = redisMock.set.mock.calls.filter(
+      (c) => c[0] === "antatlas:worker:health",
+    );
+    expect(healthCalls).toHaveLength(1);
   });
 });

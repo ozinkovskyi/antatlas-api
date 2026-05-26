@@ -18,6 +18,11 @@ import {
   DOC_PIPELINE_SCOPE,
   PROPOSAL_PIPELINE_SCOPE,
 } from "./runWithOrgLock.js";
+import { redis as singletonRedis } from "./orgLock.js";
+import {
+  assertSoleWorker,
+  releaseSoleWorker,
+} from "./workerSingletonGuard.js";
 import { processGitHubIngestion } from "./jobs/ingestRepos.js";
 import { processExtractDependencies } from "./jobs/extractDependencies.js";
 import { process as processConfluenceIngestion } from "./jobs/ingestConfluence.js";
@@ -87,6 +92,14 @@ function runWithOrgLock<T>(
     : undefined;
   return runWithOrgLockBase({ scope, job, queueByName, onDropped }, handler);
 }
+
+// Boot-edge singleton guard — refuse-to-start if ANOTHER worker is
+// running on a DIFFERENT gitSha. Prevents the orphan round-robin
+// failure mode where stale `pnpm dev:worker` watch processes share
+// queues with a fresh boot. Must run BEFORE `new Worker(...)` calls
+// below so a refused process never registers with BullMQ. See
+// `docs/backlog/dev-worker-singleton-guard.md` for the full story.
+await assertSoleWorker(singletonRedis, logger);
 
 // B5.9 / P3.B.4: reap any sync left in-flight by a previous worker that was
 // killed mid-job. Two reapers run here, in this order:
@@ -290,6 +303,14 @@ async function shutdown(signal: string): Promise<void> {
     logger.info({ signal, heldBefore, released }, "Worker shutdown — released org locks");
   } catch (err) {
     logger.error({ err, signal }, "Worker shutdown — releaseAllHeldLocks failed");
+  }
+  // Singleton guard — clear our per-pid key so the next boot doesn't
+  // see a stale registration during the 90s TTL window. Independent
+  // try/catch: a failure here must not abort process exit.
+  try {
+    await releaseSoleWorker(singletonRedis);
+  } catch (err) {
+    logger.error({ err, signal }, "Worker shutdown — releaseSoleWorker failed");
   }
   // S3.4 — clear the health key so the API surfaces "Worker offline".
   // Independent try/catch: a failure to clear must not abort exit.

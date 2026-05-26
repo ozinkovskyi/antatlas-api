@@ -16,6 +16,7 @@
     "logs:worker": "tail -f .logs/worker.log",
     "dev:api": "pnpm --filter @antatlas/api dev",
     "dev:worker": "pnpm --filter @antatlas/worker dev",
+    "dev:restart": "pkill -TERM -f 'packages/(api|worker)/dist' || true ; sleep 3 ; pnpm restart",
     "build": "pnpm -r build",
     "db:generate": "pnpm --filter @antatlas/shared prisma generate",
     "db:migrate": "pnpm --filter @antatlas/shared prisma migrate dev",

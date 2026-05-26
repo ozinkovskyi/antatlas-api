@@ -21,6 +21,7 @@ import {
   gitShaShort,
   type WorkerHealthRecord,
 } from "@antatlas/shared";
+import { refreshSoleWorkerKey } from "./workerSingletonGuard.js";
 
 const logger = pino({ name: "workerHealth" });
 
@@ -85,6 +86,16 @@ async function writeHealthSnapshot(): Promise<WorkerHealthRecord> {
     waitingCount,
   };
   await redis.set(WORKER_HEALTH_KEY, JSON.stringify(record), "PX", KEY_TTL_MS);
+  // Singleton guard — refresh the per-pid key on the same cadence so the
+  // next boot's `assertSoleWorker` scan sees us as alive. No new timer
+  // needed; piggybacks the existing 30s heartbeat. Best-effort — a
+  // failure here must not prevent the primary health key from being
+  // written, which is the load-bearing UI signal.
+  try {
+    await refreshSoleWorkerKey(redis);
+  } catch (err) {
+    logger.warn({ err }, "singleton key refresh failed — guard will rely on next tick");
+  }
   return record;
 }
 
