@@ -564,7 +564,13 @@ describe("POST /api/v1/proposals/:id/approve (C2 F3a-only)", () => {
     expect(mockPrisma.docUpdateProposal.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({ id: "proposal-1", status: "open" }),
-        data: expect.objectContaining({ status: "applying" }),
+        // A5 — approver identity captured in the same atomic flip so the
+        // "Approved by <X>" badge can render immediately, before any
+        // background writeback completes.
+        data: expect.objectContaining({
+          status: "applying",
+          appliedByClerkUserId: MOCK_USER_ID,
+        }),
       }),
     );
     await app.close();

@@ -297,9 +297,16 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
         // Atomic flip. updateMany filter includes `status: "open"` — if the
         // row already moved (concurrent approve / superseded / dismissed),
         // count returns 0 and we 409 instead of double-applying.
+        // A5 — capture approver identity at flip time so the proposal card
+        // can render "Approved by <X>" regardless of whether the
+        // background writeback has landed yet.
         const flip = await prisma.docUpdateProposal.updateMany({
           where: { id: proposal.id, status: "open" },
-          data: { status: "applying", applyingAt: new Date() },
+          data: {
+            status: "applying",
+            applyingAt: new Date(),
+            appliedByClerkUserId: request.userId,
+          },
         });
         if (flip.count === 0) {
           return reply.code(409).send({
@@ -355,11 +362,15 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
         if (!proposal || proposal.orgId !== request.org.id) {
           throw new NotFoundError("Proposal not found");
         }
+        // A5 — capture dismisser identity + timestamp so the proposal
+        // card can render "Dismissed by <X> — <Y>".
         const updated = await prisma.docUpdateProposal.update({
           where: { id: proposal.id },
           data: {
             status: "dismissed",
             dismissedReason: body.reason,
+            dismissedByClerkUserId: request.userId,
+            dismissedAt: new Date(),
             ...(body.category ? { dismissedCategory: body.category } : {}),
           },
         });

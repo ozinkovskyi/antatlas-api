@@ -939,6 +939,14 @@ model DocUpdateProposal {
   // ── F3 apply state (set by approve + writeProposalDraftToConfluence) ─
   applyingAt          DateTime?
   appliedAt           DateTime?
+  // A5 — Clerk user id of whoever clicked Approve (proposal flipped to
+  // `applying`). Distinct from `decidedByUserId` on `DocCodeMatch` which
+  // tracks the MATCH-status decision history. Nullable for historic rows
+  // and for proposals applied by background jobs (not user-initiated).
+  appliedByClerkUserId String?
+  // A5 — same attribution story for dismiss.
+  dismissedByClerkUserId String?
+  dismissedAt          DateTime?
   confluenceDraftLink String?
   // Apply error when Confluence write fails or stale-applying reaper fires:
   //   "target-deleted" | "version-conflict" | "auth-failed"
