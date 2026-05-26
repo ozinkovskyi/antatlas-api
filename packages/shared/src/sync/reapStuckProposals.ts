@@ -49,6 +49,11 @@ export async function reapStuckProposals(
     data: {
       status: "open",
       applyingAt: null,
+      // B3 — clear approver attribution when the proposal rolls back
+      // from `applying` to `open`. The original approver clicked but
+      // no Confluence write landed; surfacing them as "Approver" would
+      // mislead reviewers reading the row later.
+      appliedByClerkUserId: null,
       applyError: "stuck-applying-reaped",
     },
   });

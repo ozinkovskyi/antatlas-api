@@ -165,7 +165,7 @@ export async function writeProposalDraftToConfluence(
   if (!proposal.draftBody) {
     await ctx.prisma.docUpdateProposal.update({
       where: { id: proposalId },
-      data: { status: "open", applyingAt: null, applyError: "no-draft-body" },
+      data: { status: "open", applyingAt: null, appliedByClerkUserId: null, applyError: "no-draft-body" },
     });
     ctx.logger.warn({ proposalId }, "writeback: applying row has no draftBody — reset to open");
     return { kind: "noop-no-draft", proposalId };
@@ -175,7 +175,7 @@ export async function writeProposalDraftToConfluence(
   if (proposal.docSource.provider !== "confluence") {
     await ctx.prisma.docUpdateProposal.update({
       where: { id: proposalId },
-      data: { status: "open", applyingAt: null, applyError: "unsupported-provider" },
+      data: { status: "open", applyingAt: null, appliedByClerkUserId: null, applyError: "unsupported-provider" },
     });
     ctx.logger.warn(
       { proposalId, provider: proposal.docSource.provider },
@@ -192,7 +192,7 @@ export async function writeProposalDraftToConfluence(
   } catch (err) {
     await ctx.prisma.docUpdateProposal.update({
       where: { id: proposalId },
-      data: { status: "open", applyingAt: null, applyError: "auth-failed" },
+      data: { status: "open", applyingAt: null, appliedByClerkUserId: null, applyError: "auth-failed" },
     });
     await writeAuditRow(ctx, {
       orgId: proposal.orgId,
@@ -261,6 +261,7 @@ export async function writeProposalDraftToConfluence(
         data: {
           status: "open",
           applyingAt: null,
+          appliedByClerkUserId: null,
           applyError: verification.ok ? "publish-did-not-advance" : "verify-failed",
           applyErrorDetail:
             "Confluence accepted the request but the published version did not advance — likely a draft revision was created instead of publishing live. Open the page in Confluence and resolve any existing draft, then try Approve again.",
@@ -382,7 +383,7 @@ export async function writeProposalDraftToConfluence(
   if (writeResult.kind === "auth-failed") {
     await ctx.prisma.docUpdateProposal.update({
       where: { id: proposalId },
-      data: { status: "open", applyingAt: null, applyError: "auth-failed" },
+      data: { status: "open", applyingAt: null, appliedByClerkUserId: null, applyError: "auth-failed" },
     });
     await writeAuditRow(ctx, {
       orgId: proposal.orgId,
@@ -400,7 +401,7 @@ export async function writeProposalDraftToConfluence(
   if (writeResult.kind === "rate-limited") {
     await ctx.prisma.docUpdateProposal.update({
       where: { id: proposalId },
-      data: { status: "open", applyingAt: null, applyError: "rate-limited" },
+      data: { status: "open", applyingAt: null, appliedByClerkUserId: null, applyError: "rate-limited" },
     });
     await writeAuditRow(ctx, {
       orgId: proposal.orgId,
@@ -418,7 +419,7 @@ export async function writeProposalDraftToConfluence(
   if (writeResult.kind === "version-conflict") {
     await ctx.prisma.docUpdateProposal.update({
       where: { id: proposalId },
-      data: { status: "open", applyingAt: null, applyError: "version-conflict" },
+      data: { status: "open", applyingAt: null, appliedByClerkUserId: null, applyError: "version-conflict" },
     });
     await writeAuditRow(ctx, {
       orgId: proposal.orgId,
@@ -446,6 +447,7 @@ export async function writeProposalDraftToConfluence(
       data: {
         status: "open",
         applyingAt: null,
+        appliedByClerkUserId: null,
         applyError,
         applyErrorDetail: detail,
       },
@@ -483,6 +485,7 @@ export async function writeProposalDraftToConfluence(
       data: {
         status: "open",
         applyingAt: null,
+        appliedByClerkUserId: null,
         applyError,
         applyErrorDetail: detail,
       },

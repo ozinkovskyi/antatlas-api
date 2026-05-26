@@ -202,6 +202,7 @@ describe("writeProposalDraftToConfluence — guard branches (F1)", () => {
     expect(prisma.updates[0]?.data).toEqual({
       status: "open",
       applyingAt: null,
+      appliedByClerkUserId: null,
       applyError: "no-draft-body",
     });
     expect(cf.updatePage).not.toHaveBeenCalled();
@@ -219,6 +220,7 @@ describe("writeProposalDraftToConfluence — guard branches (F1)", () => {
     expect(prisma.updates[0]?.data).toEqual({
       status: "open",
       applyingAt: null,
+      appliedByClerkUserId: null,
       applyError: "unsupported-provider",
     });
     expect(cf.updatePage).not.toHaveBeenCalled();
