@@ -11,6 +11,7 @@ import {
 } from "@antatlas/shared";
 import { config } from "../config.js";
 import { orgContext } from "../middleware/orgContext.js";
+import { recordAuditEvent } from "../lib/audit.js";
 import {
   githubQueue,
   confluenceQueue,
@@ -159,6 +160,19 @@ export async function settingsRoutes(fastify: FastifyInstance) {
         update: { webhookUrl: encryptedUrl, channelName: body.channelName },
       });
 
+      // A7 — audit (best-effort). Webhook URL is intentionally NOT in
+      // metadata: it's encrypted at rest and would leak via the audit
+      // trail otherwise. We log only the channel name + presence flag.
+      await recordAuditEvent({
+        prisma,
+        orgId: request.org.id,
+        userId: request.userId ?? null,
+        action: "settings.slack.updated",
+        metadata: {
+          hasChannelName: typeof body.channelName === "string" && body.channelName.length > 0,
+        },
+      });
+
       return reply.send({ success: true });
     });
 
@@ -168,6 +182,16 @@ export async function settingsRoutes(fastify: FastifyInstance) {
 
       const champion = await prisma.champion.create({
         data: { orgId: request.org.id, ...body },
+      });
+
+      await recordAuditEvent({
+        prisma,
+        orgId: request.org.id,
+        userId: request.userId ?? null,
+        action: "champion.created",
+        entityType: "champion",
+        entityId: champion.id,
+        metadata: { serviceName: body.serviceName, clerkUserId: body.clerkUserId },
       });
 
       return reply.code(201).send({ champion });
@@ -184,6 +208,17 @@ export async function settingsRoutes(fastify: FastifyInstance) {
         if (!existing) throw new NotFoundError("Champion not found");
 
         await prisma.champion.delete({ where: { id: request.params.id } });
+
+        await recordAuditEvent({
+          prisma,
+          orgId: request.org.id,
+          userId: request.userId ?? null,
+          action: "champion.deleted",
+          entityType: "champion",
+          entityId: existing.id,
+          metadata: { serviceName: existing.serviceName, clerkUserId: existing.clerkUserId },
+        });
+
         return reply.code(204).send();
       },
     );
@@ -273,6 +308,16 @@ export async function settingsRoutes(fastify: FastifyInstance) {
         where: { orgId: request.org.id },
         create: { orgId: request.org.id, ...data },
         update: data,
+      });
+
+      // A7 — audit the touched-fields list (not the values themselves;
+      // categoryWeights/threshold/etc. are queryable directly).
+      await recordAuditEvent({
+        prisma,
+        orgId: request.org.id,
+        userId: request.userId ?? null,
+        action: "settings.freshness.updated",
+        metadata: { changedFields: Object.keys(data) },
       });
 
       const settings = await prisma.organizationSettings.findUnique({
@@ -468,6 +513,14 @@ export async function settingsRoutes(fastify: FastifyInstance) {
         await freshnessQueue.add(JOBS.COMPUTE_FRESHNESS, { orgId: request.org.id });
         jobs.push("freshness_computation");
       }
+
+      await recordAuditEvent({
+        prisma,
+        orgId: request.org.id,
+        userId: request.userId ?? null,
+        action: "sync.requested",
+        metadata: { scope: "org", jobs },
+      });
 
       return reply.code(202).send({ status: "sync_started", jobs });
     });

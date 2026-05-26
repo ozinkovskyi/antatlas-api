@@ -53,8 +53,37 @@ model Organization {
   retentionSweepRuns           RetentionSweepRun[]
   coverageGapDismissals        CoverageGapDismissal[]
   members                      OrganizationMember[]
+  auditEvents                  OrgAuditEvent[]
 
   @@map("organizations")
+}
+
+// A7 — per-org audit trail for mutations beyond match-decision-log + gap
+// dismissals (which have their own dedicated tables). One row per
+// settings PUT and per sync trigger. Action vocabulary is a stable
+// string namespace (e.g. `settings.slack.updated`) so the UI/log can
+// group by prefix. `metadata` is open-ended JSON for any per-action
+// detail (the new slack URL is NOT logged — encrypted at rest already;
+// metadata captures things like target repoId for /repos/:id/sync).
+//
+// Index: (orgId, createdAt DESC) is the dominant read pattern for the
+// "recent activity" panel on Settings; secondary index on userId for
+// future "what did <user> do?" filters.
+model OrgAuditEvent {
+  id          String   @id @default(uuid())
+  orgId       String
+  userId      String?
+  action      String
+  entityType  String?
+  entityId    String?
+  metadata    Json?
+  createdAt   DateTime @default(now())
+
+  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, createdAt(sort: Desc)])
+  @@index([userId])
+  @@map("org_audit_events")
 }
 
 // Tier A pilot patch — one row per (org, Clerk user) pair. We track
