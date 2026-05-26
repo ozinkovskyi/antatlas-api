@@ -48,8 +48,35 @@ model Organization {
   settings                     OrganizationSettings?
   retentionSweepRuns           RetentionSweepRun[]
   coverageGapDismissals        CoverageGapDismissal[]
+  members                      OrganizationMember[]
 
   @@map("organizations")
+}
+
+// Tier A pilot patch — one row per (org, Clerk user) pair. We track
+// membership in our own table rather than relying on a join to Clerk
+// at request time because (a) `orgContext` runs on every request and
+// can't take a Clerk round-trip, (b) we need a soft-delete state
+// (`deactivatedAt`) that survives the user being removed from Clerk
+// so historical decision-log refs still resolve to a display name.
+//
+// `role` is a free-text column for now — Tier A only writes "owner"
+// (creator backfill) and "member" (webhook upsert). Tier B will
+// migrate to a Postgres enum; keep this column nullable-tolerant in
+// reads.
+model OrganizationMember {
+  id             String    @id @default(uuid())
+  orgId          String
+  clerkUserId    String
+  role           String    @default("member")
+  joinedAt       DateTime  @default(now())
+  deactivatedAt  DateTime?
+
+  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, clerkUserId])
+  @@index([clerkUserId])
+  @@map("organization_members")
 }
 
 // ============================================================
