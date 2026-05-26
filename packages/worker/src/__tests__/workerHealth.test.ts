@@ -222,4 +222,59 @@ describe("workerHealth heartbeat (S5.1 + S5.2)", () => {
     );
     expect(healthCalls).toHaveLength(1);
   });
+
+  // ──────────────────────────────────────────────────────────────────
+  // Per-pid health key (`antatlas:worker:health:<pid>`) — distinct
+  // from the singleton-guard key. Powers the /api/v1/health/worker
+  // `workers[]` surface which is what the dashboard's multi-worker
+  // pill renders against. Removing the SET call from
+  // writeHealthSnapshot would silently make the endpoint forever
+  // fall through to the legacy single-writer key path, hiding
+  // multi-worker state from the UI.
+  // ──────────────────────────────────────────────────────────────────
+
+  it("writes the per-pid HEALTH key alongside the legacy key on every heartbeat", async () => {
+    const perPidHealthKey = `antatlas:worker:health:${process.pid}`;
+    const perPidCallsAt = () =>
+      redisMock.set.mock.calls.filter((c) => c[0] === perPidHealthKey);
+
+    const first = await startWorkerHealthHeartbeat();
+    expect(perPidCallsAt()).toHaveLength(1);
+
+    // Payload must be the same JSON as the legacy key write — same
+    // bootedAt, same gitSha, same waitingCount etc. Without this,
+    // the endpoint's MGET would surface a different shape than the
+    // legacy GET, breaking back-compat semantics.
+    const args = perPidCallsAt()[0]!;
+    const payload = JSON.parse(args[1] as string);
+    expect(payload.pid).toBe(process.pid);
+    expect(payload.bootedAt).toBe(first.bootedAt);
+    expect(payload.lastHeartbeatAt).toBe(first.lastHeartbeatAt);
+
+    // Same TTL semantics as legacy: PX (ms) + KEY_TTL_MS. Different
+    // from the singleton-guard key which uses EX (seconds).
+    expect(args[2]).toBe("PX");
+    expect(args[3]).toBe(__test_only.KEY_TTL_MS);
+
+    // Advance one full interval — heartbeat must refresh the per-pid
+    // health key too, not only the legacy one.
+    await vi.advanceTimersByTimeAsync(__test_only.HEARTBEAT_INTERVAL_MS + 100);
+    expect(perPidCallsAt()).toHaveLength(2);
+  });
+
+  it("stop() deletes BOTH the legacy AND per-pid health keys", async () => {
+    // Without dual-DEL, the per-pid key lingers for up to 90s post-
+    // shutdown causing the dashboard to render a phantom worker that
+    // doesn't exist. The endpoint's per-pid scan would still see it
+    // until the TTL fires.
+    const perPidHealthKey = `antatlas:worker:health:${process.pid}`;
+
+    await startWorkerHealthHeartbeat();
+    await stopWorkerHealthHeartbeat();
+
+    expect(redisMock.del).toHaveBeenCalledWith("antatlas:worker:health");
+    expect(redisMock.del).toHaveBeenCalledWith(perPidHealthKey);
+    // Exactly 2 DELs — no other keys cleaned up on shutdown.
+    expect(redisMock.del).toHaveBeenCalledTimes(2);
+  });
 });
