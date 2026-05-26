@@ -378,11 +378,12 @@ export async function githubRoutes(fastify: FastifyInstance) {
         fastify.log.warn({ err }, "Could not fetch installation details from GitHub, using fallback values");
       }
 
-      // A4 — attribute the connection to the user who completed this
-      // OAuth callback. On reconnect we overwrite (the most recent OAuth
-      // is the one whose token is live). `lastTokenRefreshAt` stays
-      // distinct from `updatedAt` so we can show "last refreshed Xd ago"
-      // without conflating with installation-event upserts.
+      // A4 — split attribution. `originallyConnectedByClerkUserId` is set
+      // only in the create path so it captures the FIRST initiator and
+      // never moves — that's the "at-risk-on-departure" signal. The
+      // `lastRefreshedByClerkUserId` and `lastTokenRefreshAt` update on
+      // every OAuth completion so Settings UI can show "Last refreshed by
+      // X — Yd ago" without losing the original connector.
       const nowOauth = new Date();
       await prisma.gitHubConnection.upsert({
         where: { orgId: request.org.id },
@@ -392,7 +393,8 @@ export async function githubRoutes(fastify: FastifyInstance) {
           accountLogin,
           accountType,
           permissions: body.permissions,
-          connectedByClerkUserId: request.userId,
+          originallyConnectedByClerkUserId: request.userId,
+          lastRefreshedByClerkUserId: request.userId,
           lastTokenRefreshAt: nowOauth,
         },
         update: {
@@ -400,7 +402,7 @@ export async function githubRoutes(fastify: FastifyInstance) {
           accountLogin,
           accountType,
           permissions: body.permissions,
-          connectedByClerkUserId: request.userId,
+          lastRefreshedByClerkUserId: request.userId,
           lastTokenRefreshAt: nowOauth,
         },
       });

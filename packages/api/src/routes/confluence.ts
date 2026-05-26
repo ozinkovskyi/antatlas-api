@@ -55,12 +55,14 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
       const state = generateStateToken();
       // A4 — pack the requesting user id alongside orgId so the unauthed
       // OAuth callback can attribute the new connection to whoever
-      // initiated the flow. Format `<userId>:<orgId>`; older state
-      // strings (just orgId) are still tolerated by the callback.
+      // initiated the flow. JSON-encoded so it can't collide with any
+      // delimiter Clerk might one day adopt in user ids. The callback
+      // also tolerates the older bare-orgId shape for in-flight OAuths
+      // started before this code shipped.
       await redis.setex(
         `confluence_state:${state}`,
         STATE_TTL_SECONDS,
-        `${request.userId}:${request.org.id}`,
+        JSON.stringify({ userId: request.userId, orgId: request.org.id }),
       );
       const url = generateAuthUrl(state);
       return reply.send({ url });
@@ -234,17 +236,31 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
         return reply.code(400).send({ error: "Missing code or state parameter" });
       }
 
-      // Validate state token from Redis. A4 stores `<userId>:<orgId>`;
-      // older state values were just the orgId, so handle both shapes
-      // (an in-flight pre-A4 OAuth completing post-deploy must not 400).
+      // Validate state token from Redis. A4 stores JSON
+      // `{userId, orgId}`; older state values were the bare orgId, so we
+      // try JSON first and fall back to the legacy shape for pre-A4
+      // OAuths still in flight after the deploy.
       const stateValue = await redis.get(`confluence_state:${state}`);
       if (!stateValue) {
         return reply.code(400).send({ error: "Invalid or expired state token" });
       }
       await redis.del(`confluence_state:${state}`);
-      const colonIdx = stateValue.indexOf(":");
-      const initiatorUserId = colonIdx > 0 ? stateValue.slice(0, colonIdx) : null;
-      const orgId = colonIdx > 0 ? stateValue.slice(colonIdx + 1) : stateValue;
+      let initiatorUserId: string | null = null;
+      let orgId: string;
+      if (stateValue.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(stateValue) as { userId?: string; orgId?: string };
+          if (!parsed.orgId) {
+            return reply.code(400).send({ error: "Invalid state payload" });
+          }
+          initiatorUserId = parsed.userId ?? null;
+          orgId = parsed.orgId;
+        } catch {
+          return reply.code(400).send({ error: "Invalid state payload" });
+        }
+      } else {
+        orgId = stateValue;
+      }
 
       try {
         const tokens = await exchangeCodeForTokens(code);
@@ -256,10 +272,9 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
 
         const existing = await prisma.confluenceConnection.findUnique({ where: { orgId }, select: { id: true } });
 
-        // A4 — attribute the connection to whoever completed this OAuth.
-        // On reconnect we overwrite. `lastTokenRefreshAt` is wall-clock of
-        // the OAuth completion and is what Settings UI shows; `updatedAt`
-        // would conflate with background token-refresh writes.
+        // A4 — split attribution. `originally` set only in create path
+        // (the first initiator stays even after re-OAuth); `lastRefreshed`
+        // + `lastTokenRefreshAt` move on every successful callback.
         const nowOauth = new Date();
         await prisma.confluenceConnection.upsert({
           where: { orgId },
@@ -271,7 +286,8 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
             refreshToken: encryptedRefresh,
             tokenExpiresAt,
             scopes: tokens.scope.split(" "),
-            connectedByClerkUserId: initiatorUserId,
+            originallyConnectedByClerkUserId: initiatorUserId,
+            lastRefreshedByClerkUserId: initiatorUserId,
             lastTokenRefreshAt: nowOauth,
           },
           update: {
@@ -281,7 +297,7 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
             refreshToken: encryptedRefresh,
             tokenExpiresAt,
             scopes: tokens.scope.split(" "),
-            connectedByClerkUserId: initiatorUserId,
+            lastRefreshedByClerkUserId: initiatorUserId,
             lastTokenRefreshAt: nowOauth,
           },
         });

@@ -255,16 +255,17 @@ model GitHubConnection {
   permissions    Json
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
-  // A4 — Clerk user id of whoever completed the most recent OAuth callback
-  // for this org's GitHub install. Nullable so existing connections without
-  // an attributed actor still load; the OAuth callback path populates this
-  // going forward. Surfaced in Settings UI so teams can see "Connected by
-  // <X> — last refreshed <Y>" and identify the at-risk-on-departure user.
-  connectedByClerkUserId String?
+  // A4 — attribution split: `originally` is set ONCE on first OAuth and
+  // never overwritten (the at-risk-on-departure signal — "if this person
+  // leaves, the install token still belongs to their account in Clerk").
+  // `lastRefreshed` updates on every OAuth completion (the "who refreshed
+  // most recently" signal). One column would conflate the two questions.
+  originallyConnectedByClerkUserId String?
+  lastRefreshedByClerkUserId       String?
   // Wall-clock of the most recent successful OAuth callback for this row.
   // Distinct from `updatedAt` which Prisma bumps on every write (including
   // installation-event upserts that don't represent a fresh OAuth).
-  lastTokenRefreshAt     DateTime?
+  lastTokenRefreshAt               DateTime?
 
   org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
 
@@ -382,11 +383,12 @@ model ConfluenceConnection {
   refreshToken          String
   tokenExpiresAt        DateTime
   scopes                String[]
-  // A4 — Clerk user id of whoever completed the most recent OAuth callback.
-  // Same semantics as GitHubConnection.connectedByClerkUserId. Nullable for
-  // historic rows; OAuth callback populates it going forward.
-  connectedByClerkUserId String?
-  lastTokenRefreshAt     DateTime?
+  // A4 — same split as GitHubConnection. `originally` captures the first
+  // OAuth initiator (at-risk-on-departure signal); `lastRefreshed` updates
+  // on every successful OAuth.
+  originallyConnectedByClerkUserId String?
+  lastRefreshedByClerkUserId       String?
+  lastTokenRefreshAt               DateTime?
   lastSyncedAt          DateTime?
   syncStage             String    @default("idle")
   syncStartedAt         DateTime?

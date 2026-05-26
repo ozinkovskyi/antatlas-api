@@ -351,10 +351,12 @@ describe("POST /api/v1/github/callback", () => {
     await app.close();
   });
 
-  // A4 — track who connected for "Connected by <X>" UI and to flag
-  // at-risk-on-departure orgs. Both create and update paths set it,
-  // so a reconnect re-attributes to the latest OAuth completer.
-  it("attributes the connection to the requesting Clerk user (connectedByClerkUserId + lastTokenRefreshAt)", async () => {
+  // A4 — split attribution. The CREATE path captures both
+  // `originallyConnectedByClerkUserId` and `lastRefreshedByClerkUserId`
+  // (first OAuth is by definition both). The UPDATE path moves only
+  // `lastRefreshed*` — preserving the original connector so the
+  // at-risk-on-departure signal survives a reconnect by a different user.
+  it("attributes original + last-refresh on create, last-refresh only on update", async () => {
     mockPrisma.gitHubConnection.upsert.mockResolvedValue(MOCK_CONNECTION);
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
@@ -365,9 +367,12 @@ describe("POST /api/v1/github/callback", () => {
     });
 
     const upsertCall = mockPrisma.gitHubConnection.upsert.mock.calls[0][0];
-    expect(upsertCall.create.connectedByClerkUserId).toBe(MOCK_USER_ID);
-    expect(upsertCall.update.connectedByClerkUserId).toBe(MOCK_USER_ID);
+    expect(upsertCall.create.originallyConnectedByClerkUserId).toBe(MOCK_USER_ID);
+    expect(upsertCall.create.lastRefreshedByClerkUserId).toBe(MOCK_USER_ID);
     expect(upsertCall.create.lastTokenRefreshAt).toBeInstanceOf(Date);
+    // Update path: NO originallyConnectedByClerkUserId — that's the whole point.
+    expect(upsertCall.update.originallyConnectedByClerkUserId).toBeUndefined();
+    expect(upsertCall.update.lastRefreshedByClerkUserId).toBe(MOCK_USER_ID);
     expect(upsertCall.update.lastTokenRefreshAt).toBeInstanceOf(Date);
     await app.close();
   });
