@@ -19,6 +19,7 @@ import {
 } from "../services/confluence.service.js";
 import { confluenceQueue, webhookQueue } from "../services/queue.service.js";
 import { orgContext, resolveOrg } from "../middleware/orgContext.js";
+import { requireRole } from "../middleware/requireRole.js";
 import { recordAuditEvent } from "../lib/audit.js";
 
 // P2.2 — Atlassian REST-API webhook event names we react to. Anything else
@@ -51,8 +52,8 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
     app.addHook("onRequest", app.authenticate);
     app.addHook("onRequest", orgContext);
 
-    // GET /api/v1/confluence/auth-url
-    app.get("/api/v1/confluence/auth-url", async (request, reply) => {
+    // GET /api/v1/confluence/auth-url — Owner-only (initiates org-level OAuth)
+    app.get("/api/v1/confluence/auth-url", { preHandler: requireRole("Owner") }, async (request, reply) => {
       const state = generateStateToken();
       // A4 — pack the requesting user id alongside orgId so the unauthed
       // OAuth callback can attribute the new connection to whoever

@@ -150,7 +150,7 @@ describe("GET /api/v1/proposals", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "Owner", joinedAt: new Date(), clerkUserId: "test" }] }]);
     // vi.clearAllMocks wipes mock implementations — re-install the
     // passthrough so the route's withEphemeralFetch call still works.
     sharedMocks.withEphemeralFetch.mockImplementation(async (_ctx, fetcher, processor) => {
@@ -235,7 +235,7 @@ describe("GET /api/v1/proposals/:id (C1 detail)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "Owner", joinedAt: new Date(), clerkUserId: "test" }] }]);
     // vi.clearAllMocks wipes mock implementations — re-install the
     // passthrough so the route's withEphemeralFetch call still works.
     sharedMocks.withEphemeralFetch.mockImplementation(async (_ctx, fetcher, processor) => {
@@ -470,7 +470,7 @@ describe("POST /api/v1/proposals/:id/approve (C2 F3a-only)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "Owner", joinedAt: new Date(), clerkUserId: "test" }] }]);
     // vi.clearAllMocks wipes mock implementations — re-install the
     // passthrough so the route's withEphemeralFetch call still works.
     sharedMocks.withEphemeralFetch.mockImplementation(async (_ctx, fetcher, processor) => {
@@ -645,7 +645,7 @@ describe("POST /api/v1/proposals/:id/approve — F3b enqueue branch (F2)", () =>
   beforeEach(() => {
     vi.clearAllMocks();
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "Owner", joinedAt: new Date(), clerkUserId: "test" }] }]);
     sharedMocks.withEphemeralFetch.mockImplementation(async (_ctx, fetcher, processor) => {
       const content = await fetcher();
       return processor(content);
@@ -719,7 +719,7 @@ describe("POST /api/v1/proposals/:id/dismiss", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "Owner", joinedAt: new Date(), clerkUserId: "test" }] }]);
     // vi.clearAllMocks wipes mock implementations — re-install the
     // passthrough so the route's withEphemeralFetch call still works.
     sharedMocks.withEphemeralFetch.mockImplementation(async (_ctx, fetcher, processor) => {
@@ -881,7 +881,7 @@ describe("GET /api/v1/diagnostics/drafter-outcomes — A1 cache telemetry", () =
   beforeEach(() => {
     vi.clearAllMocks();
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "Owner", joinedAt: new Date(), clerkUserId: "test" }] }]);
   });
 
   /** Build a DrafterRunLog row with sensible defaults. */

@@ -11,6 +11,7 @@ import {
 } from "@antatlas/shared";
 import { config } from "../config.js";
 import { orgContext } from "../middleware/orgContext.js";
+import { requireRole } from "../middleware/requireRole.js";
 import { recordAuditEvent } from "../lib/audit.js";
 import { resolveClerkUsers } from "../services/clerkUsers.service.js";
 import {
@@ -176,7 +177,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     });
 
     // PUT /api/v1/settings/slack
-    app.put("/api/v1/settings/slack", async (request, reply) => {
+    app.put("/api/v1/settings/slack", { preHandler: requireRole("Owner") }, async (request, reply) => {
       const body = slackSchema.parse(request.body);
       const encryptedUrl = encrypt(body.webhookUrl, config.ENCRYPTION_KEY);
 
@@ -207,7 +208,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     });
 
     // POST /api/v1/settings/champions
-    app.post("/api/v1/settings/champions", async (request, reply) => {
+    app.post("/api/v1/settings/champions", { preHandler: requireRole("Owner") }, async (request, reply) => {
       const body = championSchema.parse(request.body);
 
       const champion = await prisma.champion.create({
@@ -230,6 +231,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     // DELETE /api/v1/settings/champions/:id
     app.delete<{ Params: { id: string } }>(
       "/api/v1/settings/champions/:id",
+      { preHandler: requireRole("Owner") },
       async (request, reply) => {
         const existing = await prisma.champion.findFirst({
           where: { id: request.params.id, orgId: request.org.id },
@@ -292,7 +294,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     // PUT /api/v1/settings/freshness-config — write per-org overrides.
     // Only the fields present in the body are written; `null` reverts that
     // field to the shared default.
-    app.put("/api/v1/settings/freshness-config", async (request, reply) => {
+    app.put("/api/v1/settings/freshness-config", { preHandler: requireRole("Owner") }, async (request, reply) => {
       const body = freshnessConfigSchema.parse(request.body);
       const data: {
         categoryWeights?: Prisma.InputJsonValue | typeof Prisma.JsonNull;
@@ -387,7 +389,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     // org-level LLM fields. Only sent keys are written (partial update).
     // docBodyToLLM is a SEPARATE consent from noLLMMode — see system
     // design memo §2.
-    app.put("/api/v1/settings/llm-features", async (request, reply) => {
+    app.put("/api/v1/settings/llm-features", { preHandler: requireRole("Owner") }, async (request, reply) => {
       const body = llmFeaturesSchema.parse(request.body ?? {});
       const data: {
         docBodyToLLM?: boolean;
@@ -478,6 +480,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     // org's docs.
     app.put<{ Params: { id: string }; Body: { evergreen: boolean } }>(
       "/api/v1/settings/doc-sources/:id/evergreen",
+      { preHandler: requireRole("Owner") },
       async (request, reply) => {
         const evergreen = z.boolean().parse(request.body?.evergreen);
         const ds = await prisma.docSource.findFirst({
@@ -509,6 +512,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     // Org-scoped — same cross-org guard as evergreen.
     app.put<{ Params: { id: string }; Body: { allowMacroStrip: boolean } }>(
       "/api/v1/settings/doc-sources/:id/allow-macro-strip",
+      { preHandler: requireRole("Owner") },
       async (request, reply) => {
         const allowMacroStrip = z.boolean().parse(request.body?.allowMacroStrip);
         const ds = await prisma.docSource.findFirst({
@@ -534,7 +538,7 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     );
 
     // POST /api/v1/sync — trigger manual full re-sync
-    app.post("/api/v1/sync", async (request, reply) => {
+    app.post("/api/v1/sync", { preHandler: requireRole("Approver") }, async (request, reply) => {
       // Duplicate guard — reject if an org-wide sync is already active
       const existing = await prisma.syncJob.findFirst({
         where: { orgId: request.org.id, scope: "org", status: SYNC_STATUS.ACTIVE },

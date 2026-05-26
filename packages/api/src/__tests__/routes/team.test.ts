@@ -87,14 +87,14 @@ describe("GET /api/v1/team/members", () => {
       {
         id: "m-2",
         clerkUserId: "user_bob",
-        role: "member",
+        role: "Owner",
         joinedAt: new Date("2026-02-01T00:00:00Z"),
         deactivatedAt: null,
       },
       {
         id: "m-3",
         clerkUserId: "user_alice",
-        role: "member",
+        role: "Owner",
         joinedAt: new Date("2026-03-01T00:00:00Z"),
         deactivatedAt: new Date("2026-04-01T00:00:00Z"),
       },

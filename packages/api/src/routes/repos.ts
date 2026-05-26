@@ -3,6 +3,7 @@ import { FreshnessSkipReason, MatchStatus } from "@prisma/client";
 import { z } from "zod";
 import { NotFoundError, JOBS, SYNC_STATUS } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
+import { requireRole } from "../middleware/requireRole.js";
 import { githubQueue, validateIngestReposPayload } from "../services/queue.service.js";
 import { recordAuditEvent } from "../lib/audit.js";
 
@@ -150,7 +151,7 @@ export async function reposRoutes(fastify: FastifyInstance) {
     );
 
     // DELETE /api/v1/repos/:id — remove repo and all its data
-    app.delete<{ Params: { id: string } }>("/api/v1/repos/:id", async (request, reply) => {
+    app.delete<{ Params: { id: string } }>("/api/v1/repos/:id", { preHandler: requireRole("Owner") }, async (request, reply) => {
       const repo = await prisma.repository.findFirst({
         where: { id: request.params.id, orgId: request.org.id },
       });
@@ -174,7 +175,7 @@ export async function reposRoutes(fastify: FastifyInstance) {
     });
 
     // POST /api/v1/repos/:id/sync — trigger re-ingestion for a single repo
-    app.post<{ Params: { id: string } }>("/api/v1/repos/:id/sync", async (request, reply) => {
+    app.post<{ Params: { id: string } }>("/api/v1/repos/:id/sync", { preHandler: requireRole("Approver") }, async (request, reply) => {
       const repo = await prisma.repository.findFirst({
         where: { id: request.params.id, orgId: request.org.id },
         include: { org: { include: { githubConnection: true } } },

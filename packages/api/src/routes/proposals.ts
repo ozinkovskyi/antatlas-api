@@ -13,6 +13,7 @@ import {
   type WriteProposalDraftToConfluencePayload,
 } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
+import { requireRole } from "../middleware/requireRole.js";
 import { config } from "../config.js";
 import { llmQueue } from "../services/queue.service.js";
 import { resolveClerkUsers } from "../services/clerkUsers.service.js";
@@ -309,6 +310,7 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
     // so a concurrent click can't double-apply — only one writer sees count=1.
     app.post<{ Params: { id: string } }>(
       "/api/v1/proposals/:id/approve",
+      { preHandler: requireRole("Approver") },
       async (request, reply) => {
         const proposal = await prisma.docUpdateProposal.findUnique({
           where: { id: request.params.id },
@@ -434,6 +436,7 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
     // POST /api/v1/proposals/:id/dismiss — close a proposal with a reason.
     app.post<{ Params: { id: string }; Body: { reason: string } }>(
       "/api/v1/proposals/:id/dismiss",
+      { preHandler: requireRole("Approver") },
       async (request, reply) => {
         const body = dismissSchema.parse(request.body ?? {});
         const proposal = await prisma.docUpdateProposal.findUnique({
@@ -483,6 +486,7 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
     // so abstain-rate analytics correctly attribute retried runs.
     app.post<{ Params: { id: string } }>(
       "/api/v1/proposals/:id/retry-draft",
+      { preHandler: requireRole("Approver") },
       async (request, reply) => {
         const proposal = await prisma.docUpdateProposal.findUnique({
           where: { id: request.params.id },

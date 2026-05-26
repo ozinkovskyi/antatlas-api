@@ -11,6 +11,7 @@ import {
   type CodeownersRule,
 } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
+import { requireRole } from "../middleware/requireRole.js";
 import { confluenceQueue, githubQueue, freshnessQueue, validateIngestReposPayload } from "../services/queue.service.js";
 import { recordAuditEvent } from "../lib/audit.js";
 
@@ -796,7 +797,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
     );
 
     // POST /api/v1/freshness/refresh — re-ingest Confluence and recompute freshness
-    app.post("/api/v1/freshness/refresh", async (request, reply) => {
+    app.post("/api/v1/freshness/refresh", { preHandler: requireRole("Approver") }, async (request, reply) => {
       const confluence = await prisma.confluenceConnection.findUnique({
         where: { orgId: request.org.id },
         select: { id: true },
@@ -975,7 +976,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
     // and bails BEFORE starting the next chunk. In-flight Claude calls,
     // Confluence fetches, and DB writes COMPLETE — there is no kill
     // signal, just a request to stop after the current step.
-    app.post("/api/v1/freshness/refresh/cancel", async (request, reply) => {
+    app.post("/api/v1/freshness/refresh/cancel", { preHandler: requireRole("Approver") }, async (request, reply) => {
       const confluence = await prisma.confluenceConnection.findUnique({
         where: { orgId: request.org.id },
         select: { id: true, syncStage: true, syncCancelRequestedAt: true },

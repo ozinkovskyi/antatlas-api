@@ -91,7 +91,7 @@ const baseMatch = {
 
 function setupAuth() {
   mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "Owner", joinedAt: new Date(), clerkUserId: "test" }] }]);
 }
 
 describe("GET /api/v1/matches/:id/evidence", () => {

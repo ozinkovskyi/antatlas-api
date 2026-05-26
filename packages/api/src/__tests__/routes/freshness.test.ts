@@ -97,7 +97,7 @@ const MOCK_ORG = {
 
 function setupAuth() {
   mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
-    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "Owner", joinedAt: new Date(), clerkUserId: "test" }] }]);
   mockPrisma.docFreshnessState.count.mockResolvedValue(0);
   mockPrisma.docFreshnessState.findMany.mockResolvedValue([]);
   mockPrisma.docFreshnessState.findUnique.mockResolvedValue(null);

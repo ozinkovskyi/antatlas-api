@@ -17,6 +17,7 @@ import {
   freshnessQueue,
 } from "../services/queue.service.js";
 import { orgContext, resolveOrg } from "../middleware/orgContext.js";
+import { requireRole } from "../middleware/requireRole.js";
 import { recordAuditEvent } from "../lib/audit.js";
 import type {
   GitHubInstallationPayload,
@@ -266,7 +267,7 @@ export async function githubRoutes(fastify: FastifyInstance) {
     });
 
     // POST /api/v1/github/sync-repos — reconcile DB repos with current GitHub installation access
-    app.post("/api/v1/github/sync-repos", async (request, reply) => {
+    app.post("/api/v1/github/sync-repos", { preHandler: requireRole("Approver") }, async (request, reply) => {
       const connection = await prisma.gitHubConnection.findUnique({ where: { orgId: request.org.id } });
       if (!connection) return reply.code(400).send({ error: "GitHub not connected" });
 
@@ -397,7 +398,7 @@ export async function githubRoutes(fastify: FastifyInstance) {
     app.addHook("onRequest", app.authenticate);
     app.addHook("onRequest", orgContext);
 
-    app.post("/api/v1/github/callback", async (request, reply) => {
+    app.post("/api/v1/github/callback", { preHandler: requireRole("Owner") }, async (request, reply) => {
       const body = callbackSchema.parse(request.body);
 
       // Fetch real account info from GitHub API

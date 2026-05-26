@@ -92,7 +92,7 @@ describe("POST /api/v1/orgs", () => {
       updatedAt: new Date(),
     };
     mockPrisma.organization.findFirst.mockResolvedValue(existing);
-    mockPrisma.organization.findMany.mockResolvedValue([{ ...existing, members: [{ role: "member", joinedAt: new Date(), clerkUserId: "test" }] }]);
+    mockPrisma.organization.findMany.mockResolvedValue([{ ...existing, members: [{ role: "Owner", joinedAt: new Date(), clerkUserId: "test" }] }]);
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({
