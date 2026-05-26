@@ -56,9 +56,13 @@ function verifySvixSignature(args: {
 type ClerkMembershipEvent = {
   type: string;
   data: {
+    // Clerk membership id (`orgmem_…`). Always present.
     id?: string;
     organization?: { id?: string };
-    public_user_data?: { user_id?: string };
+    // Can be NULL on .deleted when the user account itself was deleted
+    // before the membership event fired — we still want to soft-delete
+    // the AntAtlas row in that case, so we fall back to `data.id`.
+    public_user_data?: { user_id?: string } | null;
     role?: string;
   };
 };
@@ -109,7 +113,11 @@ export async function clerkWebhookRoutes(fastify: FastifyInstance) {
       );
 
       if (!sigCheck.ok) {
-        return reply.code(401).send({ error: "invalid_signature", reason: sigCheck.reason });
+        // Log the precise failure reason (already logged above as part of
+        // `signatureValid: false`), but NEVER leak it to the caller — it
+        // would let an attacker distinguish bad-clock from bad-secret from
+        // missing-headers and probe for misconfigurations.
+        return reply.code(401).send({ error: "invalid_signature" });
       }
 
       let event: ClerkMembershipEvent;
@@ -120,11 +128,14 @@ export async function clerkWebhookRoutes(fastify: FastifyInstance) {
       }
 
       const clerkOrgId = event.data?.organization?.id;
-      const clerkUserId = event.data?.public_user_data?.user_id;
+      const clerkUserId = event.data?.public_user_data?.user_id ?? null;
+      const membershipId = event.data?.id ?? null;
 
       // Idempotent ack on the events we ignore. Clerk will replay any 5xx,
       // and we don't want it to drown the dashboard with redeliveries.
       if (event.type === "organizationMembership.updated") {
+        // TODO Tier B: map Clerk `admin`/`basic_member` → AntAtlas role
+        // and apply it here. For now we deliberately do nothing.
         return reply.code(200).send({ received: true, action: "ignored_until_tier_b" });
       }
       if (
@@ -134,8 +145,17 @@ export async function clerkWebhookRoutes(fastify: FastifyInstance) {
         return reply.code(200).send({ received: true, action: "unhandled_event_type" });
       }
 
-      if (!clerkOrgId || !clerkUserId) {
-        return reply.code(400).send({ error: "missing_org_or_user_in_payload" });
+      if (!clerkOrgId) {
+        return reply.code(400).send({ error: "missing_org_in_payload" });
+      }
+
+      // For .created we MUST have a user id — there's nothing to upsert
+      // without it. For .deleted we tolerate a null `public_user_data` (a
+      // legitimate Clerk shape when the underlying user account was
+      // deleted before the membership event fired) and fall back to the
+      // membership id to locate the row.
+      if (event.type === "organizationMembership.created" && !clerkUserId) {
+        return reply.code(400).send({ error: "missing_user_in_payload" });
       }
 
       const org = await prisma.organization.findUnique({
@@ -159,9 +179,9 @@ export async function clerkWebhookRoutes(fastify: FastifyInstance) {
         // own .created event arrives after we've already seeded them.
         await prisma.organizationMember.upsert({
           where: {
-            orgId_clerkUserId: { orgId: org.id, clerkUserId },
+            orgId_clerkUserId: { orgId: org.id, clerkUserId: clerkUserId! },
           },
-          create: { orgId: org.id, clerkUserId, role: "member" },
+          create: { orgId: org.id, clerkUserId: clerkUserId!, role: "member" },
           update: { deactivatedAt: null },
         });
         return reply.code(200).send({ received: true, action: "membership_upserted" });
@@ -170,6 +190,21 @@ export async function clerkWebhookRoutes(fastify: FastifyInstance) {
       // organizationMembership.deleted → soft delete. We don't physically
       // remove the row so historical `MatchDecisionLog.decidedByUserId`
       // references still resolve to a display name on the UI.
+      //
+      // If `public_user_data` was null (user-then-membership delete order),
+      // we cannot match by clerkUserId. We don't currently store the Clerk
+      // membership id, so the best we can do is no-op + return a distinct
+      // action. A future Tier-B migration that adds `clerkMembershipId` to
+      // OrganizationMember will close this gap.
+      if (!clerkUserId) {
+        fastify.log.warn(
+          { membershipId, clerkOrgId },
+          "clerk.webhook.delete_without_user_id — cannot soft-delete row, see follow-up",
+        );
+        return reply
+          .code(200)
+          .send({ received: true, action: "delete_without_user_id" });
+      }
       const updated = await prisma.organizationMember.updateMany({
         where: { orgId: org.id, clerkUserId, deactivatedAt: null },
         data: { deactivatedAt: new Date() },

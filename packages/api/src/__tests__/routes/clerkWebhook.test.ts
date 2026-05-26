@@ -124,7 +124,7 @@ describe("POST /api/v1/webhooks/clerk", () => {
     await app.close();
   });
 
-  it("returns 401 when signature is missing or invalid", async () => {
+  it("returns 401 when signature is missing or invalid (and does NOT leak the failure reason)", async () => {
     const app = await buildTestServer();
     const body = makePayload("organizationMembership.created");
     const res = await app.inject({
@@ -139,7 +139,41 @@ describe("POST /api/v1/webhooks/clerk", () => {
       payload: body,
     });
     expect(res.statusCode).toBe(401);
+    // Response must NOT distinguish "bad sig" from "stale_or_skewed" / "bad_secret"
+    // etc — that would be an oracle. Reason is logged server-side only.
+    const parsed = JSON.parse(res.body);
+    expect(parsed).toEqual({ error: "invalid_signature" });
+    expect(parsed.reason).toBeUndefined();
     expect(mockPrisma.organizationMember.upsert).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it(".deleted with null public_user_data → soft-delete is skipped, route still 200s", async () => {
+    const app = await buildTestServer();
+    const body = JSON.stringify({
+      type: "organizationMembership.deleted",
+      data: {
+        id: "orgmem_userless",
+        organization: { id: ORG_ID },
+        public_user_data: null,
+      },
+    });
+    const ts = Math.floor(Date.now() / 1000);
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/webhooks/clerk",
+      headers: {
+        "content-type": "application/json",
+        "svix-id": "msg_userless",
+        "svix-timestamp": String(ts),
+        "svix-signature": signRequest(body, "msg_userless", ts),
+      },
+      payload: body,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body).action).toBe("delete_without_user_id");
+    // No DB write was possible — we don't store clerkMembershipId yet.
+    expect(mockPrisma.organizationMember.updateMany).not.toHaveBeenCalled();
     await app.close();
   });
 
