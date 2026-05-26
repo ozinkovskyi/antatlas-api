@@ -1,10 +1,9 @@
 import type { FastifyInstance } from "fastify";
-import { PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import { orgContext } from "../middleware/orgContext.js";
 import { resolveClerkUsers } from "../services/clerkUsers.service.js";
 
-const prisma = new PrismaClient();
+import { prisma } from "../lib/prisma.js";
 
 const querySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),

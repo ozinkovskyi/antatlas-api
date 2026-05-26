@@ -1,9 +1,8 @@
 import type { FastifyInstance } from "fastify";
-import { PrismaClient } from "@prisma/client";
 import { NotFoundError } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
 
-const prisma = new PrismaClient();
+import { prisma } from "../lib/prisma.js";
 
 export async function architectureRoutes(fastify: FastifyInstance) {
   fastify.register(async (app) => {

@@ -1,9 +1,8 @@
 import type { FastifyInstance } from "fastify";
-import { PrismaClient } from "@prisma/client";
 import { orgContext } from "../middleware/orgContext.js";
 import { resolveClerkUsers } from "../services/clerkUsers.service.js";
 
-const prisma = new PrismaClient();
+import { prisma } from "../lib/prisma.js";
 
 // A8 — minimal team-members surface for Tier A. Lists every membership
 // row (active + deactivated) for the resolved org. No role gating yet —

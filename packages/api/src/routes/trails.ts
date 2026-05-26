@@ -1,10 +1,9 @@
 import type { FastifyInstance } from "fastify";
-import { PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import { NotFoundError } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
 
-const prisma = new PrismaClient();
+import { prisma } from "../lib/prisma.js";
 
 const trailsQuerySchema = z.object({
   page: z.coerce.number().default(1),

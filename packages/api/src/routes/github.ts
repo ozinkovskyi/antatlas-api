@@ -1,5 +1,4 @@
 import type { FastifyInstance } from "fastify";
-import { PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import {
   JOBS,
@@ -27,7 +26,7 @@ import type {
   PushCommit,
 } from "@antatlas/shared";
 
-const prisma = new PrismaClient();
+import { prisma } from "../lib/prisma.js";
 
 function escapeHtml(value: string): string {
   return value

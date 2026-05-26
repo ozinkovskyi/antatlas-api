@@ -1,11 +1,11 @@
 import type { FastifyInstance } from "fastify";
-import { PrismaClient, FreshnessSkipReason, MatchStatus } from "@prisma/client";
+import { FreshnessSkipReason, MatchStatus } from "@prisma/client";
 import { z } from "zod";
 import { NotFoundError, JOBS, SYNC_STATUS } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
 import { githubQueue, validateIngestReposPayload } from "../services/queue.service.js";
 
-const prisma = new PrismaClient();
+import { prisma } from "../lib/prisma.js";
 
 const repoFilesQuerySchema = z.object({
   extension: z.string().optional(),

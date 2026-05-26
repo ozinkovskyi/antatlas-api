@@ -1,8 +1,7 @@
 import type { FastifyInstance } from "fastify";
-import { PrismaClient } from "@prisma/client";
 import { z } from "zod";
 
-const prisma = new PrismaClient();
+import { prisma } from "../lib/prisma.js";
 
 const createOrgSchema = z.object({
   name: z.string().min(1).max(255),

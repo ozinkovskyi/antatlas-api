@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { PrismaClient } from "@prisma/client";
+
 import { z } from "zod";
 import {
   NotFoundError,
@@ -17,7 +17,7 @@ import { config } from "../config.js";
 import { llmQueue } from "../services/queue.service.js";
 import { resolveClerkUsers } from "../services/clerkUsers.service.js";
 
-const prisma = new PrismaClient();
+import { prisma } from "../lib/prisma.js";
 
 // E3 — `category` is a structured reject reason (`wrong-scope` /
 // `low-confidence` / `out-of-date` / `other`). Kept open as `String?` in

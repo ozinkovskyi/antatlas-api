@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { PrismaClient, type MatchStatus } from "@prisma/client";
+import { type MatchStatus } from "@prisma/client";
 import { z } from "zod";
 import {
   NotFoundError,
@@ -13,7 +13,7 @@ import {
 import { orgContext } from "../middleware/orgContext.js";
 import { confluenceQueue, githubQueue, freshnessQueue, validateIngestReposPayload } from "../services/queue.service.js";
 
-const prisma = new PrismaClient();
+import { prisma } from "../lib/prisma.js";
 
 // S4.1 — server-built one-liner the dashboard row renders verbatim. Keep the
 // wording centralised here so the frontend doesn't have to re-derive it (and

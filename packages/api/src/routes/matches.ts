@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { PrismaClient, Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import { z } from "zod";
 import {
   approveMatch,
@@ -14,7 +14,7 @@ import {
 import { orgContext } from "../middleware/orgContext.js";
 import { freshnessQueue } from "../services/queue.service.js";
 
-const prisma = new PrismaClient();
+import { prisma } from "../lib/prisma.js";
 
 const reasonSchema = z.object({ reason: z.string().optional() });
 const requiredReasonSchema = z.object({ reason: z.string().min(1) });

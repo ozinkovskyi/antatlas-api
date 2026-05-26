@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { PrismaClient } from "@prisma/client";
+
 import { Redis } from "ioredis";
 import {
   encrypt,
@@ -41,7 +41,7 @@ interface ConfluenceWebhookBody {
   };
 }
 
-const prisma = new PrismaClient();
+import { prisma } from "../lib/prisma.js";
 const redis = new Redis({ host: config.REDIS_HOST, port: config.REDIS_PORT });
 const STATE_TTL_SECONDS = 600; // 10 minutes
 

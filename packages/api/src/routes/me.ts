@@ -1,8 +1,7 @@
 import type { FastifyInstance } from "fastify";
-import { PrismaClient } from "@prisma/client";
 import { orgContext } from "../middleware/orgContext.js";
 
-const prisma = new PrismaClient();
+import { prisma } from "../lib/prisma.js";
 
 export async function meRoutes(fastify: FastifyInstance) {
   fastify.register(async (app) => {

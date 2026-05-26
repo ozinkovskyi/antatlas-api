@@ -1,11 +1,10 @@
 import type { FastifyInstance } from "fastify";
-import { PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import { JOBS } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
 import { docGenerationQueue } from "../services/queue.service.js";
 
-const prisma = new PrismaClient();
+import { prisma } from "../lib/prisma.js";
 
 const generateDocsBodySchema = z.object({
   spaceId: z.string(),

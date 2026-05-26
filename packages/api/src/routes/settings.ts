@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { PrismaClient, Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import { z } from "zod";
 import {
   NotFoundError,
@@ -20,7 +20,7 @@ import {
   validateIngestReposPayload,
 } from "../services/queue.service.js";
 
-const prisma = new PrismaClient();
+import { prisma } from "../lib/prisma.js";
 
 const slackSchema = z.object({
   webhookUrl: z.string().url(),

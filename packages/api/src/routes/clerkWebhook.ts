@@ -1,9 +1,8 @@
 import type { FastifyInstance } from "fastify";
-import { PrismaClient } from "@prisma/client";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { config } from "../config.js";
 
-const prisma = new PrismaClient();
+import { prisma } from "../lib/prisma.js";
 
 // Svix signatures use a base64-encoded HMAC-SHA256 over
 // `${svix_id}.${svix_timestamp}.${body}` keyed by the base64-decoded
