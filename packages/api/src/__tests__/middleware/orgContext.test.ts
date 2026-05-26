@@ -1,13 +1,16 @@
 import { vi, describe, it, expect, beforeEach } from "vitest";
 
-// Direct unit tests for `resolveOrg` — the canonical multi-org resolver
-// that's also called by the `orgContext` middleware. Route-level tests
-// exercise this through HTTP, but the helper deserves a focused contract:
-// the lookup precedence (clerkOrgId-first) and the hard NO-silent-fallback
-// guarantee are easier to read and harder to break here.
+// A3 — `resolveOrgFull` and `resolveOrg` are backed by `OrganizationMember`
+// (A1) via a Prisma relation filter on `Organization.members.some`.
+// The four cases the route layer cares about:
+//   - active member resolves
+//   - deactivated → none (no leak via createdBy fallback)
+//   - multi-org without header → ambiguous (400 in orgContext)
+//   - existence-disclosure guard (Clerk-org header matches an org we have
+//     but the user isn't a member → none, indistinguishable from "no org")
 
 const mockPrisma = vi.hoisted(() => ({
-  organization: { findFirst: vi.fn(), findUnique: vi.fn() },
+  organization: { findFirst: vi.fn(), findMany: vi.fn() },
 }));
 
 vi.mock("@prisma/client", () => ({
@@ -15,7 +18,10 @@ vi.mock("@prisma/client", () => ({
 }));
 
 import type { FastifyRequest } from "fastify";
-import { resolveOrg } from "../../middleware/orgContext.js";
+import {
+  resolveOrg,
+  resolveOrgFull,
+} from "../../middleware/orgContext.js";
 
 function makeRequest(input: { userId: string; clerkOrgId?: string | null }): FastifyRequest {
   return input as unknown as FastifyRequest;
@@ -24,7 +30,7 @@ function makeRequest(input: { userId: string; clerkOrgId?: string | null }): Fas
 const ORG_A = {
   id: "org-A",
   name: "Acme",
-  clerkOrgId: null,
+  clerkOrgId: "clerk_org_A",
   createdByClerkUserId: "user-1",
   createdAt: new Date(),
   updatedAt: new Date(),
@@ -33,81 +39,124 @@ const ORG_B = {
   id: "org-B",
   name: "Beta",
   clerkOrgId: "clerk_org_B",
-  createdByClerkUserId: "user-1",
+  createdByClerkUserId: "user-2",
   createdAt: new Date(),
   updatedAt: new Date(),
 };
 
-describe("resolveOrg", () => {
+describe("resolveOrgFull (A3 membership-backed)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  it("clerkOrgId path: looks up by unique clerkOrgId and returns the matching org", async () => {
-    mockPrisma.organization.findUnique.mockResolvedValue(ORG_B);
+  it("clerkOrgId + active membership → ok", async () => {
+    mockPrisma.organization.findFirst.mockResolvedValue(ORG_A);
 
-    const org = await resolveOrg(makeRequest({ userId: "user-1", clerkOrgId: "clerk_org_B" }));
+    const result = await resolveOrgFull(
+      makeRequest({ userId: "user-1", clerkOrgId: "clerk_org_A" }),
+    );
 
-    expect(org).toEqual(ORG_B);
-    expect(mockPrisma.organization.findUnique).toHaveBeenCalledWith({
-      where: { clerkOrgId: "clerk_org_B" },
+    expect(result).toEqual({ status: "ok", org: ORG_A });
+    expect(mockPrisma.organization.findFirst).toHaveBeenCalledWith({
+      where: {
+        clerkOrgId: "clerk_org_A",
+        members: { some: { clerkUserId: "user-1", deactivatedAt: null } },
+      },
     });
-    // Hard guarantee — the legacy fallback was NOT consulted. This is the
-    // bug we're guarding: a multi-org user must never get the wrong org's
-    // data even when both lookups would succeed.
-    expect(mockPrisma.organization.findFirst).not.toHaveBeenCalled();
   });
 
-  it("clerkOrgId path with NO local mapping: returns null and does NOT fall through to findFirst", async () => {
-    // User just switched to a Clerk org we don't have a local Organization
-    // for. Previously this would have leaked the user's "first org" via the
-    // legacy fallback — now it must be a clean miss.
-    mockPrisma.organization.findUnique.mockResolvedValue(null);
+  it("clerkOrgId + DEACTIVATED or missing membership → none (relation filter excludes)", async () => {
+    mockPrisma.organization.findFirst.mockResolvedValue(null);
 
-    const org = await resolveOrg(
+    const result = await resolveOrgFull(
+      makeRequest({ userId: "user-removed", clerkOrgId: "clerk_org_A" }),
+    );
+
+    expect(result).toEqual({ status: "none" });
+    // The findMany path (which lists all of the user's orgs) must NOT
+    // run when a clerkOrgId is present — a deactivated user with a stale
+    // Clerk session must hit a clean miss for THIS org, not be silently
+    // resolved to a different one.
+    expect(mockPrisma.organization.findMany).not.toHaveBeenCalled();
+  });
+
+  it("clerkOrgId points at an org with no matching member → none", async () => {
+    // Same as the deactivated case from the resolver's POV: the relation
+    // filter excludes the row.
+    mockPrisma.organization.findFirst.mockResolvedValue(null);
+
+    const result = await resolveOrgFull(
       makeRequest({ userId: "user-1", clerkOrgId: "clerk_org_unmapped" }),
     );
 
-    expect(org).toBeNull();
-    expect(mockPrisma.organization.findUnique).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({ status: "none" });
+  });
+
+  it("no clerkOrgId, exactly ONE active membership → ok", async () => {
+    mockPrisma.organization.findMany.mockResolvedValue([ORG_A]);
+
+    const result = await resolveOrgFull(
+      makeRequest({ userId: "user-1", clerkOrgId: null }),
+    );
+
+    expect(result).toEqual({ status: "ok", org: ORG_A });
+    expect(mockPrisma.organization.findMany).toHaveBeenCalledWith({
+      where: {
+        members: { some: { clerkUserId: "user-1", deactivatedAt: null } },
+      },
+      take: 2,
+    });
+  });
+
+  it("no clerkOrgId, MULTIPLE active memberships → ambiguous", async () => {
+    mockPrisma.organization.findMany.mockResolvedValue([ORG_A, ORG_B]);
+
+    const result = await resolveOrgFull(
+      makeRequest({ userId: "user-1", clerkOrgId: null }),
+    );
+
+    expect(result.status).toBe("ambiguous");
+  });
+
+  it("no clerkOrgId, ZERO active memberships → none", async () => {
+    mockPrisma.organization.findMany.mockResolvedValue([]);
+
+    const result = await resolveOrgFull(
+      makeRequest({ userId: "user-onboarding", clerkOrgId: null }),
+    );
+
+    expect(result).toEqual({ status: "none" });
+  });
+
+  it("treats clerkOrgId: undefined the same as null (defends the type union)", async () => {
+    mockPrisma.organization.findMany.mockResolvedValue([ORG_A]);
+
+    const result = await resolveOrgFull(
+      makeRequest({ userId: "user-1" }), // clerkOrgId omitted
+    );
+
+    expect(result).toEqual({ status: "ok", org: ORG_A });
     expect(mockPrisma.organization.findFirst).not.toHaveBeenCalled();
   });
+});
 
-  it("legacy path (no clerkOrgId — personal Clerk context): falls back to findFirst by createdByClerkUserId", async () => {
-    // Single-tenant / personal accounts: Clerk's `auth.orgId` is null, so we
-    // resolve "first org owned by this user". Backwards-compat for the
-    // pre-multi-org behaviour — must keep working.
-    mockPrisma.organization.findFirst.mockResolvedValue(ORG_A);
-
-    const org = await resolveOrg(makeRequest({ userId: "user-1", clerkOrgId: null }));
-
-    expect(org).toEqual(ORG_A);
-    expect(mockPrisma.organization.findFirst).toHaveBeenCalledWith({
-      where: { createdByClerkUserId: "user-1" },
-    });
-    expect(mockPrisma.organization.findUnique).not.toHaveBeenCalled();
+describe("resolveOrg (soft-miss wrapper)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
   });
 
-  it("legacy path with no org owned by user: returns null", async () => {
-    mockPrisma.organization.findFirst.mockResolvedValue(null);
-
-    const org = await resolveOrg(makeRequest({ userId: "user-onboarding", clerkOrgId: null }));
-
-    expect(org).toBeNull();
-    expect(mockPrisma.organization.findFirst).toHaveBeenCalledTimes(1);
+  it("returns org on ok", async () => {
+    mockPrisma.organization.findMany.mockResolvedValue([ORG_A]);
+    expect(await resolveOrg(makeRequest({ userId: "user-1" }))).toEqual(ORG_A);
   });
 
-  it("treats `clerkOrgId: undefined` the same as null (legacy path) — defends the type union", async () => {
-    // The Fastify augmentation types clerkOrgId as `string | null` but a
-    // request that never went through `authPlugin` (e.g. an older test
-    // harness path) could leave it undefined. The branching must be
-    // falsey-tolerant, not strictly `=== null`.
-    mockPrisma.organization.findFirst.mockResolvedValue(ORG_A);
+  it("returns null on none", async () => {
+    mockPrisma.organization.findMany.mockResolvedValue([]);
+    expect(await resolveOrg(makeRequest({ userId: "u" }))).toBeNull();
+  });
 
-    const org = await resolveOrg(makeRequest({ userId: "user-1" })); // clerkOrgId omitted
-
-    expect(org).toEqual(ORG_A);
-    expect(mockPrisma.organization.findFirst).toHaveBeenCalled();
-    expect(mockPrisma.organization.findUnique).not.toHaveBeenCalled();
+  it("returns null on ambiguous (status endpoints don't need to distinguish)", async () => {
+    mockPrisma.organization.findMany.mockResolvedValue([ORG_A, ORG_B]);
+    expect(await resolveOrg(makeRequest({ userId: "u" }))).toBeNull();
   });
 });

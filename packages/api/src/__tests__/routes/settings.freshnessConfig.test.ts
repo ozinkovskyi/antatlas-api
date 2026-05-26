@@ -1,7 +1,7 @@
 import { vi, describe, it, expect, beforeEach } from "vitest";
 
 const mockPrisma = vi.hoisted(() => ({
-  organization: { findFirst: vi.fn(), create: vi.fn() },
+  organization: { findFirst: vi.fn(), findMany: vi.fn(), create: vi.fn() },
   organizationSettings: {
     findUnique: vi.fn(),
     upsert: vi.fn(),
@@ -59,6 +59,7 @@ const MOCK_ORG = {
 beforeEach(() => {
   vi.clearAllMocks();
   mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
+    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
 });
 
 describe("GET /api/v1/settings/freshness-config", () => {
@@ -206,6 +207,7 @@ describe("GET /api/v1/settings/retention/last-run (P3.B.7)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
+    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
   });
 
   it("returns 401 without auth", async () => {

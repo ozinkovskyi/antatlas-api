@@ -1,7 +1,9 @@
 import { vi, describe, it, expect, beforeEach } from "vitest";
 
 const mockPrisma = vi.hoisted(() => ({
-  organization: { findFirst: vi.fn(), create: vi.fn() },
+  organization: { findFirst: vi.fn(), findMany: vi.fn(), create: vi.fn() },
+  organizationMember: { create: vi.fn(), upsert: vi.fn(), updateMany: vi.fn() },
+  $transaction: vi.fn(),
   freshnessScore: { groupBy: vi.fn(), findMany: vi.fn(), count: vi.fn(), findFirst: vi.fn() },
   confluencePage: { findMany: vi.fn() },
   repository: { findMany: vi.fn(), findFirst: vi.fn() },
@@ -51,6 +53,7 @@ describe("POST /api/v1/orgs", () => {
 
   it("returns 201 and creates a new org", async () => {
     mockPrisma.organization.findFirst.mockResolvedValue(null);
+    mockPrisma.organization.findMany.mockResolvedValue([null]);
     const created = {
       id: "org-1",
       name: "Acme Corp",
@@ -60,6 +63,11 @@ describe("POST /api/v1/orgs", () => {
       updatedAt: new Date(),
     };
     mockPrisma.organization.create.mockResolvedValue(created);
+    // A3 — org creation now seeds the founding member row in the same tx.
+    // Mock $transaction to run the callback against our mockPrisma, so the
+    // tx.organization.create / tx.organizationMember.create calls are
+    // routed through the same vi.fn() instances as direct prisma calls.
+    mockPrisma.$transaction.mockImplementation(async (cb: (tx: typeof mockPrisma) => unknown) => cb(mockPrisma));
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({
@@ -84,6 +92,7 @@ describe("POST /api/v1/orgs", () => {
       updatedAt: new Date(),
     };
     mockPrisma.organization.findFirst.mockResolvedValue(existing);
+    mockPrisma.organization.findMany.mockResolvedValue([existing]);
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({

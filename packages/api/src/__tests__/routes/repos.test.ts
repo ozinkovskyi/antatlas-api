@@ -1,7 +1,7 @@
 import { vi, describe, it, expect, beforeEach } from "vitest";
 
 const mockPrisma = vi.hoisted(() => ({
-  organization: { findFirst: vi.fn(), create: vi.fn() },
+  organization: { findFirst: vi.fn(), findMany: vi.fn(), create: vi.fn() },
   repository: { findMany: vi.fn(), findFirst: vi.fn(), delete: vi.fn(), findUnique: vi.fn() },
   file: { findMany: vi.fn() },
   gitHubConnection: { findFirst: vi.fn(), upsert: vi.fn(), findUnique: vi.fn() },
@@ -73,6 +73,7 @@ const MOCK_REPO = {
 
 function setupOrgAuth() {
   mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
+    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
 }
 
 describe("GET /api/v1/repos", () => {

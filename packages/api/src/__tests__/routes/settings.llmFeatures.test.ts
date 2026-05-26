@@ -1,7 +1,7 @@
 import { vi, describe, it, expect, beforeEach } from "vitest";
 
 const mockPrisma = vi.hoisted(() => ({
-  organization: { findFirst: vi.fn() },
+  organization: { findFirst: vi.fn(), findMany: vi.fn() },
   organizationSettings: {
     findUnique: vi.fn(),
     upsert: vi.fn(),
@@ -50,6 +50,7 @@ const MOCK_ORG = {
 beforeEach(() => {
   vi.clearAllMocks();
   mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
+    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
 });
 
 describe("GET /api/v1/settings/llm-features (D1)", () => {

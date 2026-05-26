@@ -1,7 +1,7 @@
 import { vi, describe, it, expect, beforeEach } from "vitest";
 
 const mockPrisma = vi.hoisted(() => ({
-  organization: { findFirst: vi.fn() },
+  organization: { findFirst: vi.fn(), findMany: vi.fn() },
   sourceFetchAudit: {
     findMany: vi.fn(),
     count: vi.fn(),
@@ -56,6 +56,7 @@ describe("GET /api/v1/audit/source-fetches", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
+    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
   });
 
   it("returns 401 without auth", async () => {

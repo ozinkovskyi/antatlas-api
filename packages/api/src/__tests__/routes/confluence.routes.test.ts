@@ -1,7 +1,7 @@
 import { vi, describe, it, expect, beforeEach } from "vitest";
 
 const mockPrisma = vi.hoisted(() => ({
-  organization: { findFirst: vi.fn(), findUnique: vi.fn(), create: vi.fn() },
+  organization: { findFirst: vi.fn(), findMany: vi.fn(), findUnique: vi.fn(), create: vi.fn() },
   confluenceConnection: { findFirst: vi.fn(), findUnique: vi.fn(), upsert: vi.fn() },
   confluenceSpace: { findMany: vi.fn() },
   // stubs for other routes
@@ -72,6 +72,7 @@ const MOCK_CONNECTION = {
 
 function setupOrg() {
   mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
+    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
 }
 
 // ─── Auth URL ────────────────────────────────────────────────────────────────
@@ -117,6 +118,7 @@ describe("GET /api/v1/confluence/status", () => {
 
   it("returns connected: false when no org exists", async () => {
     mockPrisma.organization.findFirst.mockResolvedValue(null);
+    mockPrisma.organization.findMany.mockResolvedValue([]);
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({ method: "GET", url: "/api/v1/confluence/status" });
@@ -244,7 +246,9 @@ describe("GET /api/v1/confluence/status", () => {
     // NOT call findFirst when clerkOrgId is set — it must go straight to
     // findUnique({ clerkOrgId }).
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
+    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
     mockPrisma.organization.findUnique.mockResolvedValue(ORG_B);
+    mockPrisma.organization.findFirst.mockResolvedValue(ORG_B);
     mockPrisma.confluenceConnection.findUnique.mockResolvedValue(CONNECTION_B);
 
     const app = await buildTestServer({
@@ -257,11 +261,15 @@ describe("GET /api/v1/confluence/status", () => {
     const body = JSON.parse(res.body);
     expect(body.connected).toBe(true);
     expect(body.siteUrl).toBe("https://beta.atlassian.net");
-    // Hard guarantee: the wrong-org code path (findFirst by user) was not used.
-    expect(mockPrisma.organization.findFirst).not.toHaveBeenCalled();
-    expect(mockPrisma.organization.findUnique).toHaveBeenCalledWith({
-      where: { clerkOrgId: CLERK_ORG_B },
-    });
+    // Hard guarantee: the multi-org listing path (findMany) was not used.
+    expect(mockPrisma.organization.findMany).not.toHaveBeenCalled();
+    // A3 — resolver now uses findFirst with a relation filter requiring
+    // an active OrganizationMember; verify the clerkOrgId was queried.
+    expect(mockPrisma.organization.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ clerkOrgId: CLERK_ORG_B }),
+      }),
+    );
     expect(mockPrisma.confluenceConnection.findUnique).toHaveBeenCalledWith(
       expect.objectContaining({ where: { orgId: "org-B" } }),
     );
@@ -305,6 +313,7 @@ describe("GET /api/v1/confluence/status", () => {
     it("returns 404 ORG_NOT_FOUND when the user has no Organization (orgContext miss)", async () => {
       // No clerkOrgId → falls through to findFirst → returns null → orgContext 404s.
       mockPrisma.organization.findFirst.mockResolvedValue(null);
+    mockPrisma.organization.findMany.mockResolvedValue([]);
       const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
       const res = await app.inject({ method: "GET", url: "/api/v1/confluence/spaces/diagnostic" });
       expect(res.statusCode).toBe(404);
@@ -439,7 +448,9 @@ describe("GET /api/v1/confluence/status", () => {
     // The previous "first org owned by user" fallback would silently leak
     // org A's payload here. Correct behaviour: connected:false.
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
+    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
     mockPrisma.organization.findUnique.mockResolvedValue(null);
+    mockPrisma.organization.findFirst.mockResolvedValue(null);
 
     const app = await buildTestServer({
       getUserId: () => MOCK_USER_ID,
@@ -450,7 +461,7 @@ describe("GET /api/v1/confluence/status", () => {
     expect(res.statusCode).toBe(200);
     expect(JSON.parse(res.body).connected).toBe(false);
     // Must NOT fall through to the wrong org.
-    expect(mockPrisma.organization.findFirst).not.toHaveBeenCalled();
+    expect(mockPrisma.organization.findMany).not.toHaveBeenCalled();
     await app.close();
   });
 });

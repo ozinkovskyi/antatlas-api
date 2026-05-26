@@ -2,7 +2,7 @@ import { vi, describe, it, expect, beforeEach } from "vitest";
 
 vi.mock("@prisma/client", () => {
   const m = {
-    organization: { findFirst: vi.fn(), create: vi.fn() },
+    organization: { findFirst: vi.fn(), findMany: vi.fn(), create: vi.fn() },
     freshnessScore: { groupBy: vi.fn(), findMany: vi.fn(), count: vi.fn(), findFirst: vi.fn() },
     confluencePage: { findMany: vi.fn() },
     repository: { findMany: vi.fn(), findFirst: vi.fn() },

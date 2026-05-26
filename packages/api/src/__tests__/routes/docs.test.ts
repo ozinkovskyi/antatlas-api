@@ -10,7 +10,7 @@ import { vi, describe, it, expect, beforeEach } from "vitest";
 // dashboard click is treated as the explicit publish intent it is.
 
 const mockPrisma = vi.hoisted(() => ({
-  organization: { findFirst: vi.fn() },
+  organization: { findFirst: vi.fn(), findMany: vi.fn() },
   confluenceSpace: { findFirst: vi.fn() },
   docGeneration: { findFirst: vi.fn() },
   // Belt-and-suspenders for other routes that register on the test server.
@@ -58,6 +58,7 @@ const MOCK_SPACE = { id: "space-1", orgId: "org-1", confluenceSpaceId: "spc-1", 
 
 function setupHappyPath() {
   mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
+    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
   mockPrisma.confluenceSpace.findFirst.mockResolvedValue(MOCK_SPACE);
   mockPrisma.docGeneration.findFirst.mockResolvedValue(null);
 }

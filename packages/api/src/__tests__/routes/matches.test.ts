@@ -1,7 +1,7 @@
 import { vi, describe, it, expect, beforeEach } from "vitest";
 
 const mockPrisma = vi.hoisted(() => ({
-  organization: { findFirst: vi.fn() },
+  organization: { findFirst: vi.fn(), findMany: vi.fn() },
   docCodeMatch: {
     findUnique: vi.fn(),
     update: vi.fn(),
@@ -91,6 +91,7 @@ const baseMatch = {
 
 function setupAuth() {
   mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
+    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
 }
 
 describe("GET /api/v1/matches/:id/evidence", () => {

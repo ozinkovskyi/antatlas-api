@@ -1,7 +1,7 @@
 import { vi, describe, it, expect, beforeEach } from "vitest";
 
 const mockPrisma = vi.hoisted(() => ({
-  organization: { findFirst: vi.fn(), create: vi.fn() },
+  organization: { findFirst: vi.fn(), findMany: vi.fn(), create: vi.fn() },
   freshnessScore: { groupBy: vi.fn(), findMany: vi.fn(), count: vi.fn(), findFirst: vi.fn() },
   docFreshnessState: { count: vi.fn(), findMany: vi.fn(), findUnique: vi.fn() },
   // S4.1 — append-only state transition log queried alongside DocFreshnessState
@@ -97,6 +97,7 @@ const MOCK_ORG = {
 
 function setupAuth() {
   mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
+    mockPrisma.organization.findMany.mockResolvedValue([MOCK_ORG]);
   mockPrisma.docFreshnessState.count.mockResolvedValue(0);
   mockPrisma.docFreshnessState.findMany.mockResolvedValue([]);
   mockPrisma.docFreshnessState.findUnique.mockResolvedValue(null);
