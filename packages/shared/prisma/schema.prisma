@@ -58,6 +58,23 @@ model Organization {
   @@map("organizations")
 }
 
+// B6 — webhook delivery dedup. Svix delivery ids are unique-per-message;
+// Clerk redelivers on 5xx and sometimes on transient network errors.
+// Without this guard, redelivery causes duplicate side effects (audit
+// rows, future Slack notifications) even when the underlying upsert is
+// idempotent. One row per `(provider, svixId)`; reaped at 24h via
+// `reapRetention` since Svix won't re-attempt past ~12h anyway.
+model ProcessedWebhookEvent {
+  id         String   @id @default(uuid())
+  provider   String   // "clerk" today; "github"/"stripe"/etc. extend the namespace
+  svixId     String
+  receivedAt DateTime @default(now())
+
+  @@unique([provider, svixId])
+  @@index([receivedAt])
+  @@map("processed_webhook_events")
+}
+
 // A7 — per-org audit trail for mutations beyond match-decision-log + gap
 // dismissals (which have their own dedicated tables). One row per
 // settings PUT and per sync trigger. Action vocabulary is a stable

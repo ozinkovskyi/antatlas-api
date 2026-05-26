@@ -119,6 +119,28 @@ export async function clerkWebhookRoutes(fastify: FastifyInstance) {
         return reply.code(401).send({ error: "invalid_signature" });
       }
 
+      // B6 — webhook delivery dedup. Insert before processing; the unique
+      // (provider, svixId) constraint surfaces redeliveries as a P2002
+      // which we ack with 200 (idempotent no-op). Guards future side
+      // effects (audit rows, Slack pings) from firing twice when Clerk
+      // retries on a transient 5xx.
+      try {
+        await prisma.processedWebhookEvent.create({
+          data: { provider: "clerk", svixId: svixId! },
+        });
+      } catch (err) {
+        const isDuplicate =
+          typeof err === "object" &&
+          err !== null &&
+          "code" in err &&
+          (err as { code: string }).code === "P2002";
+        if (isDuplicate) {
+          fastify.log.info({ svixId }, "clerk.webhook.duplicate_delivery_acked");
+          return reply.code(200).send({ received: true, action: "duplicate" });
+        }
+        throw err;
+      }
+
       let event: ClerkMembershipEvent;
       try {
         event = JSON.parse(rawBody);

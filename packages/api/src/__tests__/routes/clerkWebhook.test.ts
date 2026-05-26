@@ -36,6 +36,9 @@ const mockPrisma = vi.hoisted(() => ({
     upsert: vi.fn(),
     updateMany: vi.fn().mockResolvedValue({ count: 0 }),
   },
+  processedWebhookEvent: {
+    create: vi.fn().mockResolvedValue({ id: "pwe-1" }),
+  },
   // The test server still wires every route — give them the stubs they
   // touch on import so we don't crash bootstrap. We only assert on the
   // ones above.
@@ -108,6 +111,7 @@ describe("POST /api/v1/webhooks/clerk", () => {
     mockPrisma.organization.findUnique.mockResolvedValue({ id: "antatlas-org-1" });
     mockPrisma.organizationMember.upsert.mockResolvedValue({});
     mockPrisma.organizationMember.updateMany.mockResolvedValue({ count: 1 });
+    mockPrisma.processedWebhookEvent.create.mockResolvedValue({ id: "pwe-1" });
   });
 
   it("returns 503 when CLERK_WEBHOOK_SECRET is not set", async () => {
@@ -287,7 +291,7 @@ describe("POST /api/v1/webhooks/clerk", () => {
     await app.close();
   });
 
-  it("idempotency — a redelivered .created event hits the same upsert (no second row)", async () => {
+  it("B6 dedup — redelivered svix-id is acked once; side effects fire exactly once", async () => {
     const app = await buildTestServer();
     const body = makePayload("organizationMembership.created");
     const ts = Math.floor(Date.now() / 1000);
@@ -298,15 +302,19 @@ describe("POST /api/v1/webhooks/clerk", () => {
       "svix-timestamp": String(ts),
       "svix-signature": sig,
     };
+    // First delivery: dedup insert succeeds; downstream upsert runs.
     const a = await app.inject({ method: "POST", url: "/api/v1/webhooks/clerk", headers, payload: body });
-    const b = await app.inject({ method: "POST", url: "/api/v1/webhooks/clerk", headers, payload: body });
     expect(a.statusCode).toBe(200);
+
+    // Second delivery (Clerk retry): dedup insert throws P2002; we ack
+    // with 200/duplicate and DO NOT call the downstream upsert again.
+    mockPrisma.processedWebhookEvent.create.mockRejectedValueOnce({ code: "P2002" });
+    const b = await app.inject({ method: "POST", url: "/api/v1/webhooks/clerk", headers, payload: body });
     expect(b.statusCode).toBe(200);
-    expect(mockPrisma.organizationMember.upsert).toHaveBeenCalledTimes(2);
-    // Both calls hit the same composite key — Prisma's upsert handles dedup
-    // at the DB layer; we only need to verify our route called it correctly.
-    const calls = mockPrisma.organizationMember.upsert.mock.calls;
-    expect(calls[0][0].where).toEqual(calls[1][0].where);
+    expect(JSON.parse(b.body).action).toBe("duplicate");
+
+    // The upsert fired exactly once across the two deliveries.
+    expect(mockPrisma.organizationMember.upsert).toHaveBeenCalledTimes(1);
     await app.close();
   });
 
