@@ -55,15 +55,46 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
     // GET /api/v1/proposals — list proposals for the org. Extended in C1 to
     // surface F3 draft metadata fields. `draftBody` is NEVER on the list
     // payload (~100KB × N rows); fetch via GET /:id when needed.
-    app.get<{ Querystring: { matchId?: string; status?: "open" | "dismissed" | "applied" | "applying" | "superseded" } }>(
+    app.get<{ Querystring: { matchId?: string; status?: "open" | "dismissed" | "applied" | "applying" | "superseded"; assignedTo?: "me" } }>(
       "/api/v1/proposals",
       async (request, reply) => {
-        const { matchId, status } = request.query;
+        const { matchId, status, assignedTo } = request.query;
+
+        // B14 — `?assignedTo=me` filter: only proposals on services where
+        // the requesting user is a Champion. Two-step lookup because the
+        // Champion → ServiceNode link is by NAME (not id) per the existing
+        // schema; we keep it explicit to avoid surprising nested filter
+        // semantics. Empty result when user isn't a Champion of anything —
+        // that's intentional (no Champion ↔ no "my queue").
+        //
+        // Owners and other Approvers still see ALL proposals on the
+        // default tab; this filter is for "what's mine to review."
+        let serviceNameFilter: string[] | undefined;
+        if (assignedTo === "me") {
+          const championships = await prisma.champion.findMany({
+            where: { orgId: request.org.id, clerkUserId: request.userId },
+            select: { serviceName: true },
+          });
+          serviceNameFilter = championships.map((c) => c.serviceName);
+          if (serviceNameFilter.length === 0) {
+            // Short-circuit: not a Champion → empty list. Skips a
+            // pointless DB round-trip with an impossible relation filter.
+            return reply.send({ proposals: [] });
+          }
+        }
+
         const proposals = await prisma.docUpdateProposal.findMany({
           where: {
             orgId: request.org.id,
             ...(matchId ? { matchId } : {}),
             status: status ?? "open",
+            ...(serviceNameFilter
+              ? {
+                  match: {
+                    service: { name: { in: serviceNameFilter } },
+                  },
+                }
+              : {}),
           },
           orderBy: { createdAt: "desc" },
           omit: { draftBody: true },
