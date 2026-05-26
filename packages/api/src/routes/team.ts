@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { PrismaClient } from "@prisma/client";
 import { orgContext } from "../middleware/orgContext.js";
+import { resolveClerkUsers } from "../services/clerkUsers.service.js";
 
 const prisma = new PrismaClient();
 
@@ -19,7 +20,7 @@ export async function teamRoutes(fastify: FastifyInstance) {
     app.addHook("onRequest", orgContext);
 
     app.get("/api/v1/team/members", async (request, reply) => {
-      const members = await prisma.organizationMember.findMany({
+      const rows = await prisma.organizationMember.findMany({
         where: { orgId: request.org.id },
         select: {
           id: true,
@@ -33,6 +34,15 @@ export async function teamRoutes(fastify: FastifyInstance) {
         // joinedAt + a secondary sort on deactivatedAt.
         orderBy: [{ deactivatedAt: "asc" }, { joinedAt: "asc" }],
       });
+      // B1 — bulk-resolve Clerk display names so the UI doesn't render
+      // raw `user_xxx` ids. Single Clerk round-trip per request; cached
+      // for 5 minutes across requests.
+      const names = await resolveClerkUsers(rows.map((r) => r.clerkUserId));
+      const members = rows.map((r) => ({
+        ...r,
+        displayName: names.get(r.clerkUserId)?.displayName ?? r.clerkUserId,
+        email: names.get(r.clerkUserId)?.email ?? null,
+      }));
       return reply.send({ members });
     });
   });

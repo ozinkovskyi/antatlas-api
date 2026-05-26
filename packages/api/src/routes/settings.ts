@@ -12,6 +12,7 @@ import {
 import { config } from "../config.js";
 import { orgContext } from "../middleware/orgContext.js";
 import { recordAuditEvent } from "../lib/audit.js";
+import { resolveClerkUsers } from "../services/clerkUsers.service.js";
 import {
   githubQueue,
   confluenceQueue,
@@ -137,9 +138,38 @@ export async function settingsRoutes(fastify: FastifyInstance) {
         }),
       ]);
 
+      // B1 — bulk-resolve Clerk display names for every attribution id
+      // surfaced on this page (GitHub + Confluence originally/lastRefreshed).
+      // Champion rows already carry displayName at write-time, so they
+      // don't need the resolver.
+      const attributionIds = [
+        github?.originallyConnectedByClerkUserId,
+        github?.lastRefreshedByClerkUserId,
+        confluence?.originallyConnectedByClerkUserId,
+        confluence?.lastRefreshedByClerkUserId,
+      ];
+      const names = await resolveClerkUsers(attributionIds);
+      const enrich = (id: string | null | undefined) =>
+        id ? { clerkUserId: id, displayName: names.get(id)?.displayName ?? id } : null;
+
       return reply.send({
-        github: github ? { connected: true, ...github, installationId: Number(github.installationId) } : { connected: false },
-        confluence: confluence ? { connected: true, ...confluence } : { connected: false },
+        github: github
+          ? {
+              connected: true,
+              ...github,
+              installationId: Number(github.installationId),
+              originallyConnectedBy: enrich(github.originallyConnectedByClerkUserId),
+              lastRefreshedBy: enrich(github.lastRefreshedByClerkUserId),
+            }
+          : { connected: false },
+        confluence: confluence
+          ? {
+              connected: true,
+              ...confluence,
+              originallyConnectedBy: enrich(confluence.originallyConnectedByClerkUserId),
+              lastRefreshedBy: enrich(confluence.lastRefreshedByClerkUserId),
+            }
+          : { connected: false },
         slack: slack ? { connected: true, channelName: slack.channelName } : { connected: false },
         champions,
       });

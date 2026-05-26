@@ -15,6 +15,7 @@ import {
 import { orgContext } from "../middleware/orgContext.js";
 import { config } from "../config.js";
 import { llmQueue } from "../services/queue.service.js";
+import { resolveClerkUsers } from "../services/clerkUsers.service.js";
 
 const prisma = new PrismaClient();
 
@@ -69,7 +70,30 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
             match: { select: { id: true, status: true, repoId: true, specId: true, serviceId: true } },
           },
         });
-        return reply.send({ proposals });
+        // B1 — resolve approver / dismisser display names so the
+        // ProposalRow doesn't render raw `user_xxx`.
+        const names = await resolveClerkUsers([
+          ...proposals.map((p) => p.appliedByClerkUserId),
+          ...proposals.map((p) => p.dismissedByClerkUserId),
+        ]);
+        const enriched = proposals.map((p) => ({
+          ...p,
+          appliedBy: p.appliedByClerkUserId
+            ? {
+                clerkUserId: p.appliedByClerkUserId,
+                displayName:
+                  names.get(p.appliedByClerkUserId)?.displayName ?? p.appliedByClerkUserId,
+              }
+            : null,
+          dismissedBy: p.dismissedByClerkUserId
+            ? {
+                clerkUserId: p.dismissedByClerkUserId,
+                displayName:
+                  names.get(p.dismissedByClerkUserId)?.displayName ?? p.dismissedByClerkUserId,
+              }
+            : null,
+        }));
+        return reply.send({ proposals: enriched });
       },
     );
 
@@ -234,8 +258,29 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
         const sanitizedCurrentBody = currentBody
           ? stripTrailingSourcesFooters(currentBody)
           : currentBody;
+        // B1 — same attribution enrichment as the list response.
+        const detailNames = await resolveClerkUsers([
+          proposal.appliedByClerkUserId,
+          proposal.dismissedByClerkUserId,
+        ]);
+        const appliedBy = proposal.appliedByClerkUserId
+          ? {
+              clerkUserId: proposal.appliedByClerkUserId,
+              displayName:
+                detailNames.get(proposal.appliedByClerkUserId)?.displayName ??
+                proposal.appliedByClerkUserId,
+            }
+          : null;
+        const dismissedBy = proposal.dismissedByClerkUserId
+          ? {
+              clerkUserId: proposal.dismissedByClerkUserId,
+              displayName:
+                detailNames.get(proposal.dismissedByClerkUserId)?.displayName ??
+                proposal.dismissedByClerkUserId,
+            }
+          : null;
         return reply.send({
-          proposal: { ...proposal, draftBody: sanitizedDraftBody },
+          proposal: { ...proposal, draftBody: sanitizedDraftBody, appliedBy, dismissedBy },
           draftBody: sanitizedDraftBody,
           currentBody: sanitizedCurrentBody,
           currentBodyError,
