@@ -340,6 +340,22 @@ export async function githubRoutes(fastify: FastifyInstance) {
         select: { id: true, name: true, fullName: true, language: true, fileCount: true, lastSyncedAt: true },
       });
 
+      // C4 — audit only when an actual sync was queued (no-op reconcile
+      // doesn't need a row; the staleRepoIds case is just a read).
+      if (queued) {
+        await recordAuditEvent({
+          prisma,
+          orgId: request.org.id,
+          userId: request.userId ?? null,
+          action: "github.sync.requested",
+          metadata: {
+            newRepoCount: newGithubRepoIds.length,
+            syncJobId,
+            staleRepoCount: staleRepoIds.length,
+          },
+        });
+      }
+
       return reply.send({
         repos,
         queued,

@@ -489,6 +489,15 @@ export async function settingsRoutes(fastify: FastifyInstance) {
           where: { id: ds.id },
           data: { evergreen },
         });
+        await recordAuditEvent({
+          prisma,
+          orgId: request.org.id,
+          userId: request.userId ?? null,
+          action: "doc_source.evergreen.toggled",
+          entityType: "doc_source",
+          entityId: ds.id,
+          metadata: { evergreen },
+        });
         return reply.send({ id: ds.id, evergreen });
       },
     );
@@ -510,6 +519,15 @@ export async function settingsRoutes(fastify: FastifyInstance) {
         await prisma.docSource.update({
           where: { id: ds.id },
           data: { allowMacroStrip },
+        });
+        await recordAuditEvent({
+          prisma,
+          orgId: request.org.id,
+          userId: request.userId ?? null,
+          action: "doc_source.macro_strip.toggled",
+          entityType: "doc_source",
+          entityId: ds.id,
+          metadata: { allowMacroStrip },
         });
         return reply.send({ id: ds.id, allowMacroStrip });
       },

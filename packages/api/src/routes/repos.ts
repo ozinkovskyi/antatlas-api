@@ -4,6 +4,7 @@ import { z } from "zod";
 import { NotFoundError, JOBS, SYNC_STATUS } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
 import { githubQueue, validateIngestReposPayload } from "../services/queue.service.js";
+import { recordAuditEvent } from "../lib/audit.js";
 
 import { prisma } from "../lib/prisma.js";
 
@@ -156,6 +157,19 @@ export async function reposRoutes(fastify: FastifyInstance) {
       if (!repo) throw new NotFoundError("Repository not found");
 
       await prisma.repository.delete({ where: { id: repo.id } });
+
+      // C1 — audit repo deletion. Includes fullName + githubRepoId so an
+      // operator can identify the repo later even though the row is gone.
+      await recordAuditEvent({
+        prisma,
+        orgId: request.org.id,
+        userId: request.userId ?? null,
+        action: "repo.deleted",
+        entityType: "repository",
+        entityId: repo.id,
+        metadata: { fullName: repo.fullName, githubRepoId: Number(repo.githubRepoId) },
+      });
+
       return reply.code(204).send();
     });
 
@@ -186,6 +200,16 @@ export async function reposRoutes(fastify: FastifyInstance) {
       };
       validateIngestReposPayload(enqueuePayload);
       await githubQueue.add(JOBS.INGEST_REPOS, enqueuePayload);
+
+      await recordAuditEvent({
+        prisma,
+        orgId: request.org.id,
+        userId: request.userId ?? null,
+        action: "repo.sync.requested",
+        entityType: "repository",
+        entityId: repo.id,
+        metadata: { fullName: repo.fullName, syncJobId: syncJob.id },
+      });
 
       return reply.code(202).send({ status: "sync_started", syncJobId: syncJob.id });
     });

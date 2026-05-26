@@ -12,6 +12,7 @@ import {
 } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
 import { confluenceQueue, githubQueue, freshnessQueue, validateIngestReposPayload } from "../services/queue.service.js";
+import { recordAuditEvent } from "../lib/audit.js";
 
 import { prisma } from "../lib/prisma.js";
 
@@ -909,6 +910,14 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         { delay: 60_000 },
       );
 
+      await recordAuditEvent({
+        prisma,
+        orgId: request.org.id,
+        userId: request.userId ?? null,
+        action: "confluence.sync.requested",
+        metadata: { trigger: "freshness.refresh" },
+      });
+
       return reply.code(202).send({ status: "refresh_started" });
     });
 
@@ -992,6 +1001,12 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
       await prisma.confluenceConnection.update({
         where: { orgId: request.org.id },
         data: { syncCancelRequestedAt: new Date() },
+      });
+      await recordAuditEvent({
+        prisma,
+        orgId: request.org.id,
+        userId: request.userId ?? null,
+        action: "confluence.sync.cancelled",
       });
       return reply.code(202).send({ status: "cancel_requested" });
     });
