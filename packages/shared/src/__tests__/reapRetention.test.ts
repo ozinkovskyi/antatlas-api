@@ -19,11 +19,16 @@ function fakePrisma() {
       deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
       count: vi.fn().mockResolvedValue(0),
     },
+    orgAuditEvent: {
+      deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
+      count: vi.fn().mockResolvedValue(0),
+    },
   } as unknown as ReaperPrisma & {
     repoChangeEvent: { deleteMany: ReturnType<typeof vi.fn>; count: ReturnType<typeof vi.fn> };
     trailEvent: { deleteMany: ReturnType<typeof vi.fn>; count: ReturnType<typeof vi.fn> };
     sourceFetchAudit: { deleteMany: ReturnType<typeof vi.fn>; count: ReturnType<typeof vi.fn> };
     matchDecisionLog: { deleteMany: ReturnType<typeof vi.fn>; count: ReturnType<typeof vi.fn> };
+    orgAuditEvent: { deleteMany: ReturnType<typeof vi.fn>; count: ReturnType<typeof vi.fn> };
   };
 }
 
@@ -57,6 +62,7 @@ describe("reapRetention — defaults", () => {
       trailEventDeleted: 0,
       sourceFetchAuditDeleted: 0,
       matchDecisionLogDeleted: 0,
+      orgAuditEventDeleted: 0,
     });
   });
 });
@@ -134,6 +140,7 @@ describe("reapRetention — overrides", () => {
       trailEventDeleted: 3,
       sourceFetchAuditDeleted: 99,
       matchDecisionLogDeleted: 1,
+      orgAuditEventDeleted: 0,
     });
   });
 });
@@ -163,6 +170,7 @@ describe("reapRetention — P3.C.3 dry-run", () => {
       trailEventDeleted: 2,
       sourceFetchAuditDeleted: 11,
       matchDecisionLogDeleted: 0,
+      orgAuditEventDeleted: 0,
     });
   });
 

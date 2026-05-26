@@ -228,6 +228,10 @@ model OrganizationSettings {
   retainTrailEventDays        Int?
   retainSourceFetchAuditDays  Int?
   retainMatchDecisionLogDays  Int?
+  // B7 — OrgAuditEvent retention. Default 365 (shared constant) keeps a
+  // year of activity available to the customer's compliance team without
+  // unbounded growth. `null` = use default; `0` = keep forever.
+  retainOrgAuditEventDays     Int?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

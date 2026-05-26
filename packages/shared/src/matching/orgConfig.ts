@@ -29,6 +29,10 @@ export interface FreshnessConfig {
   retainTrailEventDays: number;
   retainSourceFetchAuditDays: number;
   retainMatchDecisionLogDays: number | null;
+  // B7 — OrgAuditEvent retention TTL in days. `null` resolves to the
+  // default 365 in the reaper; positive integers override; `0` is the
+  // "keep forever" sentinel (same convention as matchDecisionLog).
+  retainOrgAuditEventDays: number | null;
 }
 
 export const DEFAULT_FRESHNESS_CONFIG: FreshnessConfig = {
@@ -40,6 +44,7 @@ export const DEFAULT_FRESHNESS_CONFIG: FreshnessConfig = {
   retainTrailEventDays: 365,
   retainSourceFetchAuditDays: 90,
   retainMatchDecisionLogDays: null,    // indefinite by default
+  retainOrgAuditEventDays: 365,        // 1 year of activity by default
 };
 
 // Shape of the OrganizationSettings row a caller passes in. Keep this
@@ -53,6 +58,7 @@ export interface OrgSettingsLike {
   retainTrailEventDays?: number | null;
   retainSourceFetchAuditDays?: number | null;
   retainMatchDecisionLogDays?: number | null;
+  retainOrgAuditEventDays?: number | null;
 }
 
 /** Merge a settings row with defaults. NULL/undefined fields fall through. */
@@ -89,6 +95,15 @@ export function resolveFreshnessConfig(settings: OrgSettingsLike | null | undefi
       settings.retainMatchDecisionLogDays > 0
         ? settings.retainMatchDecisionLogDays
         : DEFAULT_FRESHNESS_CONFIG.retainMatchDecisionLogDays,
+    // B7 — OrgAuditEvent retention. `0` keeps the value (means "forever"
+    // sentinel honored by the reaper), positive ints override the default,
+    // null/undefined falls through to the 365d default.
+    retainOrgAuditEventDays:
+      typeof settings.retainOrgAuditEventDays === "number" &&
+      Number.isInteger(settings.retainOrgAuditEventDays) &&
+      settings.retainOrgAuditEventDays >= 0
+        ? settings.retainOrgAuditEventDays
+        : DEFAULT_FRESHNESS_CONFIG.retainOrgAuditEventDays,
   };
 }
 

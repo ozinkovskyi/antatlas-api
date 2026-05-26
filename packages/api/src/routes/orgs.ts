@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 
 import { prisma } from "../lib/prisma.js";
+import { recordAuditEvent } from "../lib/audit.js";
 
 const createOrgSchema = z.object({
   name: z.string().min(1).max(255),
@@ -46,6 +47,18 @@ export async function orgsRoutes(fastify: FastifyInstance) {
           },
         });
         return created;
+      });
+
+      // B7 — audit org creation. Includes the org id so other audit reads
+      // can join across the lifecycle (created → connected → first proposal).
+      await recordAuditEvent({
+        prisma,
+        orgId: org.id,
+        userId: request.userId,
+        action: "org.created",
+        entityType: "organization",
+        entityId: org.id,
+        metadata: { name: org.name, clerkOrgId: org.clerkOrgId },
       });
 
       return reply.code(201).send({ org });

@@ -421,6 +421,19 @@ export async function settingsRoutes(fastify: FastifyInstance) {
         create: { orgId: request.org.id, ...data },
         update: data,
       });
+
+      // B7 — audit LLM-features changes. Security-relevant: docBodyToLLM
+      // flips consent for sending Confluence page bodies to Claude. The
+      // changed-fields list is the auditable signal; values are queryable
+      // directly from the OrganizationSettings table.
+      await recordAuditEvent({
+        prisma,
+        orgId: request.org.id,
+        userId: request.userId ?? null,
+        action: "settings.llm_features.updated",
+        metadata: { changedFields: Object.keys(data) },
+      });
+
       const settings = await prisma.organizationSettings.findUnique({
         where: { orgId: request.org.id },
         select: {

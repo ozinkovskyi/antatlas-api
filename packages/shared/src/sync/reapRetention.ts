@@ -25,6 +25,10 @@ export interface RetentionReapResult {
   trailEventDeleted: number;
   sourceFetchAuditDeleted: number;
   matchDecisionLogDeleted: number;
+  // B7 — OrgAuditEvent reaping. Distinct from sourceFetchAuditDeleted
+  // (that's the source-content-fetch trail). orgAuditEvent rows record
+  // mutation events (settings PUTs, syncs, proposal approvals, etc.).
+  orgAuditEventDeleted: number;
 }
 
 export interface RetentionReapOptions {
@@ -52,6 +56,10 @@ export interface ReaperPrisma {
   matchDecisionLog: {
     deleteMany(args: DateColWhere<"decidedAt">): Promise<{ count: number }>;
     count(args: DateColWhere<"decidedAt">): Promise<number>;
+  };
+  orgAuditEvent: {
+    deleteMany(args: DateColWhere<"createdAt">): Promise<{ count: number }>;
+    count(args: DateColWhere<"createdAt">): Promise<number>;
   };
 }
 
@@ -83,6 +91,7 @@ export async function reapRetention(
     trailEventDeleted: 0,
     sourceFetchAuditDeleted: 0,
     matchDecisionLogDeleted: 0,
+    orgAuditEventDeleted: 0,
   };
 
   const eventCutoff = new Date(now.getTime() - cfg.retainRepoChangeEventDays * MS_PER_DAY);
@@ -114,6 +123,20 @@ export async function reapRetention(
     result.matchDecisionLogDeleted = await reapTable(
       prisma.matchDecisionLog,
       { where: { orgId, decidedAt: { lt: logCutoff } } },
+      dryRun,
+    );
+  }
+
+  // B7 — OrgAuditEvent retention. Distinct default (365d) from the
+  // freshness defaults; lives in OrgSettings as `retainOrgAuditEventDays`.
+  // `0` is the "keep forever" sentinel, mirroring matchDecisionLog.
+  const orgAuditTTL =
+    cfg.retainOrgAuditEventDays !== null ? cfg.retainOrgAuditEventDays : 365;
+  if (orgAuditTTL > 0) {
+    const orgAuditCutoff = new Date(now.getTime() - orgAuditTTL * MS_PER_DAY);
+    result.orgAuditEventDeleted = await reapTable(
+      prisma.orgAuditEvent,
+      { where: { orgId, createdAt: { lt: orgAuditCutoff } } },
       dryRun,
     );
   }

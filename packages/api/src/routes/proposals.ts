@@ -16,6 +16,7 @@ import { orgContext } from "../middleware/orgContext.js";
 import { config } from "../config.js";
 import { llmQueue } from "../services/queue.service.js";
 import { resolveClerkUsers } from "../services/clerkUsers.service.js";
+import { recordAuditEvent } from "../lib/audit.js";
 
 import { prisma } from "../lib/prisma.js";
 
@@ -409,6 +410,20 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
           }
         }
 
+        // B7 — audit approve. proposal.approved fires at the open→applying
+        // flip regardless of whether the worker writeback eventually
+        // succeeds. proposal.apply.failed / proposal.applied complete the
+        // lifecycle in the worker (B3 + future).
+        await recordAuditEvent({
+          prisma,
+          orgId: request.org.id,
+          userId: request.userId ?? null,
+          action: "proposal.approved",
+          entityType: "proposal",
+          entityId: proposal.id,
+          metadata: { matchId: proposal.matchId, docSourceId: proposal.docSourceId },
+        });
+
         return reply.code(202).send({
           applying: true,
           writebackEnabled: config.ENABLE_CONFLUENCE_DRAFT_WRITEBACK,
@@ -439,6 +454,16 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
             ...(body.category ? { dismissedCategory: body.category } : {}),
           },
         });
+        await recordAuditEvent({
+          prisma,
+          orgId: request.org.id,
+          userId: request.userId ?? null,
+          action: "proposal.dismissed",
+          entityType: "proposal",
+          entityId: proposal.id,
+          metadata: { category: body.category ?? null, matchId: proposal.matchId },
+        });
+
         return reply.send(updated);
       },
     );
@@ -483,6 +508,15 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
           orgId: proposal.orgId,
           proposalId: proposal.id,
         });
+        await recordAuditEvent({
+          prisma,
+          orgId: request.org.id,
+          userId: request.userId ?? null,
+          action: "proposal.draft.retried",
+          entityType: "proposal",
+          entityId: request.params.id,
+        });
+
         return reply.code(202).send({ status: "retry_enqueued" });
       },
     );

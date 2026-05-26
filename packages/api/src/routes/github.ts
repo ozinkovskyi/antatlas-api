@@ -17,6 +17,7 @@ import {
   freshnessQueue,
 } from "../services/queue.service.js";
 import { orgContext, resolveOrg } from "../middleware/orgContext.js";
+import { recordAuditEvent } from "../lib/audit.js";
 import type {
   GitHubInstallationPayload,
   GitHubInstallationRepositoriesPayload,
@@ -434,6 +435,22 @@ export async function githubRoutes(fastify: FastifyInstance) {
       };
       validateIngestReposPayload(enqueuePayload);
       await githubQueue.add(JOBS.INGEST_REPOS, enqueuePayload);
+
+      // B7 — audit github connect. Security-relevant: identifies who
+      // brought a Github account under AntAtlas's control for this org.
+      await recordAuditEvent({
+        prisma,
+        orgId: request.org.id,
+        userId: request.userId,
+        action: "github.connected",
+        entityType: "github_connection",
+        metadata: {
+          installationId: body.installationId,
+          accountLogin,
+          accountType,
+          syncJobId: syncJob.id,
+        },
+      });
 
       return reply.code(202).send({ status: "ingestion_started", syncJobId: syncJob.id });
     });

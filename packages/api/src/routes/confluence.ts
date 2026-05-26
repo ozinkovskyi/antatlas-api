@@ -19,6 +19,7 @@ import {
 } from "../services/confluence.service.js";
 import { confluenceQueue, webhookQueue } from "../services/queue.service.js";
 import { orgContext, resolveOrg } from "../middleware/orgContext.js";
+import { recordAuditEvent } from "../lib/audit.js";
 
 // P2.2 — Atlassian REST-API webhook event names we react to. Anything else
 // is logged and dropped at the route boundary — keeping our trust surface
@@ -311,6 +312,18 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
         });
 
         await confluenceQueue.add(JOBS.INGEST_CONFLUENCE, { orgId });
+
+        // B7 — audit confluence connect. Initiator was packed into Redis
+        // state by `auth-url` (A4); fall back to null when older state
+        // values are accepted.
+        await recordAuditEvent({
+          prisma,
+          orgId,
+          userId: initiatorUserId,
+          action: existing ? "confluence.reconnected" : "confluence.connected",
+          entityType: "confluence_connection",
+          metadata: { cloudId: resource.id, siteUrl: resource.url },
+        });
 
         // Reconnect from settings → go back to settings; fresh connect → continue onboarding
         const redirectTo = existing
