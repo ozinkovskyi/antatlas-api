@@ -29,7 +29,15 @@ const logger = pino({ name: "reapRetention" });
 
 export async function processReapRetention(_job: Job): Promise<{
   orgsSwept: number;
-  totalDeleted: { repoChangeEvent: number; trailEvent: number; sourceFetchAudit: number; matchDecisionLog: number };
+  totalDeleted: {
+    repoChangeEvent: number;
+    trailEvent: number;
+    sourceFetchAudit: number;
+    matchDecisionLog: number;
+    // B7 — distinct from sourceFetchAudit; this is the mutation-event log
+    // (settings PUTs, sync triggers, proposal lifecycle).
+    orgAuditEvent: number;
+  };
   stuckSyncsReaped: number;
   stuckSyncJobsReaped: number;
 }> {
@@ -55,7 +63,13 @@ export async function processReapRetention(_job: Job): Promise<{
   }
 
   const orgs = await prisma.organization.findMany({ select: { id: true } });
-  const totals = { repoChangeEvent: 0, trailEvent: 0, sourceFetchAudit: 0, matchDecisionLog: 0 };
+  const totals = {
+    repoChangeEvent: 0,
+    trailEvent: 0,
+    sourceFetchAudit: 0,
+    matchDecisionLog: 0,
+    orgAuditEvent: 0,
+  };
   const dryRun = config.RETENTION_DRY_RUN;
   if (dryRun) {
     logger.warn(
@@ -75,11 +89,13 @@ export async function processReapRetention(_job: Job): Promise<{
       totals.trailEvent += r.trailEventDeleted;
       totals.sourceFetchAudit += r.sourceFetchAuditDeleted;
       totals.matchDecisionLog += r.matchDecisionLogDeleted;
+      totals.orgAuditEvent += r.orgAuditEventDeleted;
       if (
         r.repoChangeEventDeleted +
           r.trailEventDeleted +
           r.sourceFetchAuditDeleted +
-          r.matchDecisionLogDeleted >
+          r.matchDecisionLogDeleted +
+          r.orgAuditEventDeleted >
         0
       ) {
         logger.info(
@@ -127,7 +143,8 @@ export async function processReapRetention(_job: Job): Promise<{
           r.repoChangeEventDeleted +
             r.trailEventDeleted +
             r.sourceFetchAuditDeleted +
-            r.matchDecisionLogDeleted >
+            r.matchDecisionLogDeleted +
+            r.orgAuditEventDeleted >
             0)
       ) {
         try {

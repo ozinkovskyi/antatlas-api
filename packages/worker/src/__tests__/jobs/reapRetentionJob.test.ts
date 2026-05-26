@@ -7,6 +7,11 @@ const mockPrisma = vi.hoisted(() => ({
   trailEvent: { deleteMany: vi.fn(), count: vi.fn() },
   sourceFetchAudit: { deleteMany: vi.fn(), count: vi.fn() },
   matchDecisionLog: { deleteMany: vi.fn(), count: vi.fn() },
+  // B7 — OrgAuditEvent retention; reapRetention deletes here too.
+  orgAuditEvent: {
+    deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
+    count: vi.fn().mockResolvedValue(0),
+  },
   // P3.B.4 — defense-in-depth stuck-sync reapers run before the per-org sweep.
   confluenceConnection: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) },
   syncJob: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) },
@@ -80,6 +85,7 @@ describe("reapRetentionJob (P2.7)", () => {
       sourceFetchAudit: 17,
       // org-1 has indefinite default → no MatchDecisionLog deletes; org-2 has finite → 4
       matchDecisionLog: 4,
+      orgAuditEvent: 0,
     });
 
     // Cross-org leak guard: every delete carried an orgId scope; verify by
@@ -133,6 +139,7 @@ describe("reapRetentionJob (P2.7)", () => {
       trailEvent: 0,
       sourceFetchAudit: 0,
       matchDecisionLog: 0,
+      orgAuditEvent: 0,
     });
     expect(mockPrisma.repoChangeEvent.deleteMany).not.toHaveBeenCalled();
   });
@@ -257,6 +264,7 @@ describe("reapRetentionJob (P2.7)", () => {
       trailEvent: 3,
       sourceFetchAudit: 8,
       matchDecisionLog: 0,
+      orgAuditEvent: 0,
     });
   });
 

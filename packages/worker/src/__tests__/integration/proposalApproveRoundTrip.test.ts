@@ -132,12 +132,27 @@ describe.skipIf(SKIP)("Approve → write-back round-trip (F3)", () => {
       cloudId: "cloud-1",
       siteUrl: "https://acme.atlassian.net",
     });
-    vi.mocked(getCurrentPageVersion).mockResolvedValue({
-      ok: true,
-      version: 3,
-      title: "API Reference",
-      pageStatus: "current",
-    });
+    // C5 — getCurrentPageVersion is called TWICE in the happy path:
+    //   1. pre-write read → versionBeforePut (used as the optimistic-
+    //      concurrency token on the PUT call)
+    //   2. post-write verify → must show a bumped version, otherwise the
+    //      writeback path interprets it as "publish did not advance" and
+    //      rolls back to `open` (writeProposalDraftToConfluence.ts:253-292)
+    // Mocking a single value made the verification false. Use Once-chain
+    // so the second call returns the expected bump 3 → 4.
+    vi.mocked(getCurrentPageVersion)
+      .mockResolvedValueOnce({
+        ok: true,
+        version: 3,
+        title: "API Reference",
+        pageStatus: "current",
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        version: 4,
+        title: "API Reference",
+        pageStatus: "current",
+      });
     vi.mocked(updatePage).mockResolvedValue({
       ok: true,
       status: 200,
@@ -208,12 +223,31 @@ describe.skipIf(SKIP)("Approve → write-back round-trip (F3)", () => {
       cloudId: "cloud-1",
       siteUrl: "https://acme.atlassian.net",
     });
-    vi.mocked(getCurrentPageVersion).mockResolvedValue({
-      ok: true,
-      version: 4,
-      title: "API Reference",
-      pageStatus: "current",
-    });
+    // C5 — 409 round-trip: getCurrentPageVersion is called THREE times:
+    //   1. pre-write read v4 → first PUT (409 conflict, version stale)
+    //   2. refetch v5 → second PUT (200 OK, versionBeforePut = 5)
+    //   3. post-write verify → must show v6 (bumped) so verification
+    //      passes and we land on `applied`. Without the third Once,
+    //      `getCurrentPageVersion` returns undefined on the verify call.
+    vi.mocked(getCurrentPageVersion)
+      .mockResolvedValueOnce({
+        ok: true,
+        version: 4,
+        title: "API Reference",
+        pageStatus: "current",
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        version: 5,
+        title: "API Reference",
+        pageStatus: "current",
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        version: 6,
+        title: "API Reference",
+        pageStatus: "current",
+      });
     vi.mocked(updatePage)
       .mockResolvedValueOnce({ ok: false, status: 409, body: null, errorBody: "conflict" })
       .mockResolvedValueOnce({
@@ -240,7 +274,8 @@ describe.skipIf(SKIP)("Approve → write-back round-trip (F3)", () => {
 
     expect(outcome.kind).toBe("applied");
     expect(vi.mocked(updatePage)).toHaveBeenCalledTimes(2);
-    expect(vi.mocked(getCurrentPageVersion)).toHaveBeenCalledTimes(2);
+    // C5 — 3 calls: pre-write read (409 → refetch), refetched read, post-write verify
+    expect(vi.mocked(getCurrentPageVersion)).toHaveBeenCalledTimes(3);
     const final = await prisma.docUpdateProposal.findUniqueOrThrow({ where: { id: proposal.id } });
     expect(final.status).toBe("applied");
   });
