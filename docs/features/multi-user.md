@@ -38,7 +38,25 @@ service. When a service has no Champion, the gate degrades gracefully — any
 Approver+ can approve. This lets customers introduce Champions incrementally,
 one service at a time, without locking the entire approval flow on day one.
 
-Champions are set in **Settings → Champions**.
+Champions are stored in the `Champion` table and surfaced read-only on the
+Settings page (via `useSettings().champions`). A dedicated **Settings →
+Champions** management UI is not yet shipped for this pilot — Owners
+set Champions via the API for now:
+
+```sh
+# Assign Alice as Champion of the "billing" service.
+curl -X POST https://<api-host>/api/v1/settings/champions \
+  -H "Authorization: Bearer $CLERK_SESSION_JWT" \
+  -H "Content-Type: application/json" \
+  -d '{"clerkUserId":"user_alice","serviceName":"billing"}'
+
+# Remove a Champion by row id.
+curl -X DELETE https://<api-host>/api/v1/settings/champions/<champion-id> \
+  -H "Authorization: Bearer $CLERK_SESSION_JWT"
+```
+
+Tracked for UI follow-up in `tasks/multi-user-tier-c-backlog.md`. If a
+pilot customer needs this on day one, escalate.
 
 ## Inviting a teammate
 
@@ -107,8 +125,9 @@ When a proposal needs review:
      see an empty My queue.
 3. An Approver+ opens the proposal, reads the diff, and either:
    - **Approves & publishes** — the writeback worker applies it to Confluence.
-     The attribution footer on the page reads "Approved by &lt;Name&gt; in
-     AntAtlas".
+     The attribution footer on the page reads "Updated via AntAtlas. Approved
+     by &lt;Name&gt; on &lt;date&gt;." (rendered in provider-native syntax —
+     see `packages/shared/src/docProviders/footer.ts`).
    - **Rejects** with a structured category (`wrong-scope`, `low-confidence`,
      `out-of-date`, `other`) and free-text reason.
 4. The decision lands in the `OrgAuditEvent` log.
@@ -126,7 +145,8 @@ the UX polish.
 | Approve / Reject buttons on a proposal | yes | yes (gated by Champion if assigned) | no |
 | Settings → Members list | yes | yes (read-only) | yes (read-only) |
 | Settings → Members **promote / demote / remove** | yes | no | no |
-| Settings → Champions | yes (CRUD) | yes (read) | yes (read) |
+| Settings → Champions list | yes | yes (read-only) | yes (read-only) |
+| Champions CRUD (API today, UI tracked) | yes | no | no |
 | Settings → Advanced (Freshness tuning, Drafter budget, Retention) | yes | hidden | hidden |
 | Settings → AI-drafts consent toggle | yes (toggle) | read-only chip | read-only chip |
 | Repository delete | yes | no | no |
@@ -138,12 +158,38 @@ just removes the dangling affordance.
 ## Audit log
 
 Every mutation is recorded in `OrgAuditEvent` with the actor's Clerk user ID,
-the action, and metadata. Surfaced in **Settings → Recent Activity**
-(reverse-chronological, last 20). Today AntAtlas does not expose a date-range
-search or CSV export — open an issue if your audit team needs that.
+the action, and metadata. Surfaced in **Settings → Recent Activity**, which
+pages 20 rows by default (configurable up to 100 per request via the
+`pageSize` query param — see `packages/api/src/routes/audit.ts`). Today
+AntAtlas does not expose a date-range search or CSV export. Tracked for
+follow-up in `tasks/multi-user-tier-c-backlog.md`.
 
 Retention: 365 days by default, configurable via the Retention panel in
 Advanced settings.
+
+## Admin smoke test (run on day one)
+
+A customer admin can run these five steps to verify the multi-user
+plumbing is working in their environment:
+
+1. **Clerk webhook fires.** Invite a teammate from Clerk dashboard,
+   then within 30s check `Settings → Members` in AntAtlas — they
+   appear with role Viewer (or Owner if they came in as Clerk admin).
+2. **Promotion works.** As Owner, promote the new Viewer to Approver.
+   Check `Settings → Recent Activity` for a row reading
+   `member.role.changed` with your name as the actor.
+3. **Champion enforcement works.** Assign Alice as Champion of one
+   service (via the curl recipe above). When Bob (Approver, not
+   Champion of that service) opens a proposal on that service and
+   clicks Approve, the API returns 403 `NOT_CHAMPION_OF_SERVICE`.
+4. **Graceful degradation works.** When the proposal targets a
+   service with NO Champion assigned, Bob's Approve succeeds.
+5. **Soft-delete revokes sessions.** Remove a teammate from
+   `Settings → Members`. They get 404 / unauthorized on their next
+   API call within ~10 seconds.
+
+If any step fails, the multi-user plumbing isn't healthy — escalate
+before the pilot rolls out further.
 
 ## Known limitations (Tier C, not yet shipped)
 
