@@ -12,6 +12,7 @@ import {
   JOBS,
 } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
+import { requireRole } from "../middleware/requireRole.js";
 import { freshnessQueue } from "../services/queue.service.js";
 
 import { prisma } from "../lib/prisma.js";
@@ -243,6 +244,7 @@ export async function matchesRoutes(fastify: FastifyInstance) {
     // POST /api/v1/matches/:id/approve
     app.post<{ Params: { id: string }; Body: { reason?: string } }>(
       "/api/v1/matches/:id/approve",
+      { preHandler: requireRole("Approver") },
       async (request, reply) => {
         const body = reasonSchema.parse(request.body ?? {});
         await approveMatch(prisma, {
@@ -259,6 +261,7 @@ export async function matchesRoutes(fastify: FastifyInstance) {
     // POST /api/v1/matches/:id/reject
     app.post<{ Params: { id: string }; Body: { reason: string } }>(
       "/api/v1/matches/:id/reject",
+      { preHandler: requireRole("Approver") },
       async (request, reply) => {
         const body = requiredReasonSchema.parse(request.body ?? {});
         await rejectMatch(prisma, {
@@ -275,6 +278,7 @@ export async function matchesRoutes(fastify: FastifyInstance) {
     // POST /api/v1/matches/:id/defer
     app.post<{ Params: { id: string }; Body: { reason?: string } }>(
       "/api/v1/matches/:id/defer",
+      { preHandler: requireRole("Approver") },
       async (request, reply) => {
         const body = reasonSchema.parse(request.body ?? {});
         await deferMatch(prisma, {
@@ -294,6 +298,7 @@ export async function matchesRoutes(fastify: FastifyInstance) {
     // ConflictError. See RESTORABLE_STATUSES in matchReview.ts.
     app.post<{ Params: { id: string }; Body: { reason?: string } }>(
       "/api/v1/matches/:id/revive",
+      { preHandler: requireRole("Approver") },
       async (request, reply) => {
         const body = reasonSchema.parse(request.body ?? {});
         await reviveMatch(prisma, {
@@ -315,6 +320,7 @@ export async function matchesRoutes(fastify: FastifyInstance) {
     // ends at needs_review.
     app.post<{ Params: { id: string }; Body: { reason?: string } }>(
       "/api/v1/matches/:id/unconfirm",
+      { preHandler: requireRole("Approver") },
       async (request, reply) => {
         const body = reasonSchema.parse(request.body ?? {});
         await unconfirmMatch(prisma, {
@@ -331,6 +337,7 @@ export async function matchesRoutes(fastify: FastifyInstance) {
     // POST /api/v1/matches/:id/edit
     app.post<{ Params: { id: string }; Body: z.infer<typeof editSchema> }>(
       "/api/v1/matches/:id/edit",
+      { preHandler: requireRole("Approver") },
       async (request, reply) => {
         const body = editSchema.parse(request.body ?? {});
         const updated = await editMatch(prisma, {

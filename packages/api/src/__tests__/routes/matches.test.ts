@@ -1059,3 +1059,68 @@ describe("GET /api/v1/matches/queue/summary (canonical bucket reconciliation)", 
     await app.close();
   });
 });
+
+// S2.4-extension — requireRole("Approver") gating on the six matches.ts
+// write routes. A Viewer must hit 403 before the underlying mutation runs;
+// otherwise the Review queue is a hole around the otherwise-enforced role
+// model.
+describe("requireRole — Viewer is blocked on every matches.ts write route", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
+    mockPrisma.organization.findMany.mockResolvedValue([
+      {
+        ...MOCK_ORG,
+        members: [{ role: "Viewer", joinedAt: new Date(), clerkUserId: "test" }],
+      },
+    ]);
+    mockPrisma.docCodeMatch.findUnique.mockResolvedValue(baseMatch);
+  });
+
+  const cases = [
+    { url: "/api/v1/matches/match-1/approve", payload: { reason: "x" }, helper: "approveMatch" },
+    { url: "/api/v1/matches/match-1/reject", payload: { reason: "x" }, helper: "rejectMatch" },
+    { url: "/api/v1/matches/match-1/defer", payload: {}, helper: "deferMatch" },
+    { url: "/api/v1/matches/match-1/revive", payload: {}, helper: "reviveMatch" },
+    { url: "/api/v1/matches/match-1/unconfirm", payload: {}, helper: "unconfirmMatch" },
+    {
+      url: "/api/v1/matches/match-1/edit",
+      payload: { target: { kind: "repo", id: "r" }, reason: "x" },
+      helper: "editMatch",
+    },
+  ] as const;
+
+  for (const c of cases) {
+    it(`POST ${c.url} → 403 INSUFFICIENT_ROLE, helper not invoked`, async () => {
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({ method: "POST", url: c.url, payload: c.payload });
+
+      expect(res.statusCode).toBe(403);
+      const body = res.json();
+      expect(body.error).toBe("INSUFFICIENT_ROLE");
+      expect(body.required).toBe("Approver");
+      expect(body.actual).toBe("Viewer");
+      expect(sharedHelpers[c.helper]).not.toHaveBeenCalled();
+      await app.close();
+    });
+  }
+
+  it("Approver IS allowed (sanity check the gate is role-conditional, not blanket-off)", async () => {
+    mockPrisma.organization.findMany.mockResolvedValue([
+      {
+        ...MOCK_ORG,
+        members: [{ role: "Approver", joinedAt: new Date(), clerkUserId: "test" }],
+      },
+    ]);
+    sharedHelpers.approveMatch.mockResolvedValue({ ...baseMatch, status: "confirmed" });
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/matches/match-1/approve",
+      payload: { reason: "ok" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(sharedHelpers.approveMatch).toHaveBeenCalled();
+    await app.close();
+  });
+});

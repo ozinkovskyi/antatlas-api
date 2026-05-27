@@ -292,10 +292,92 @@ describe("GET /api/v1/proposals", () => {
     const body = res.json() as { proposals: { isYours: boolean }[] };
     expect(body.proposals).toHaveLength(1);
     expect(body.proposals[0]!.isYours).toBe(true);
-    // Only one championship lookup per request even though both the
-    // filter and the isYours stamp need it.
+    // One championship lookup per request — either reused from the
+    // filter step (Viewer path) or the standalone isYours lookup
+    // (Owner/Approver path, post-2026-05-27).
     expect(mockPrisma.champion.findMany).toHaveBeenCalledTimes(1);
     await app.close();
+  });
+
+  // S2.1-extension (2026-05-27) — Owner + Approver get the org-wide open
+  // list on `?assignedTo=me` even with zero Championships. The empty My
+  // queue was a pilot blocker: an org without Champions had no work
+  // surfaced to its acting roles. Viewer keeps the Champion-only
+  // semantic; without a championship the response stays empty by design
+  // (Viewer can't act on rows anyway, so a populated queue would be
+  // misleading).
+  describe("S2.1-extension — assignedTo=me by role", () => {
+    function withRole(role: "Owner" | "Approver" | "Viewer") {
+      mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
+      mockPrisma.organization.findMany.mockResolvedValue([
+        { ...MOCK_ORG, members: [{ role, joinedAt: new Date(), clerkUserId: "test" }] },
+      ]);
+    }
+
+    it("Owner with 0 Championships still gets the org-wide open list", async () => {
+      withRole("Owner");
+      mockPrisma.champion.findMany.mockResolvedValue([]);
+      mockPrisma.docUpdateProposal.findMany.mockResolvedValue([baseProposal]);
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({ method: "GET", url: "/api/v1/proposals?assignedTo=me" });
+      expect(res.statusCode).toBe(200);
+      const body = res.json() as { proposals: { id: string; isYours: boolean }[] };
+      expect(body.proposals).toHaveLength(1);
+      // No Championship → no row carries the badge, but the row is still listed.
+      expect(body.proposals[0]!.isYours).toBe(false);
+      // Crucially: the prisma WHERE must NOT include a service-name filter
+      // for Owner — verify the query is org-wide.
+      expect(mockPrisma.docUpdateProposal.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.not.objectContaining({
+            match: expect.anything(),
+          }),
+        }),
+      );
+      await app.close();
+    });
+
+    it("Approver with 0 Championships also gets the org-wide open list", async () => {
+      withRole("Approver");
+      mockPrisma.champion.findMany.mockResolvedValue([]);
+      mockPrisma.docUpdateProposal.findMany.mockResolvedValue([baseProposal]);
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({ method: "GET", url: "/api/v1/proposals?assignedTo=me" });
+      expect(res.statusCode).toBe(200);
+      const body = res.json() as { proposals: unknown[] };
+      expect(body.proposals).toHaveLength(1);
+      await app.close();
+    });
+
+    it("Viewer with 0 Championships still short-circuits to empty (read-only role, nothing to act on)", async () => {
+      withRole("Viewer");
+      mockPrisma.champion.findMany.mockResolvedValue([]);
+      // Even if findMany would return rows, the short-circuit fires first.
+      mockPrisma.docUpdateProposal.findMany.mockResolvedValue([baseProposal]);
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({ method: "GET", url: "/api/v1/proposals?assignedTo=me" });
+      expect(res.statusCode).toBe(200);
+      const body = res.json() as { proposals: unknown[] };
+      expect(body.proposals).toHaveLength(0);
+      // Sanity: we never reached the proposals findMany because the
+      // short-circuit returned before it.
+      expect(mockPrisma.docUpdateProposal.findMany).not.toHaveBeenCalled();
+      await app.close();
+    });
+
+    it("Viewer who IS a Champion still gets their Champion-filtered list (regression: don't blanket-block Viewer)", async () => {
+      withRole("Viewer");
+      mockPrisma.champion.findMany.mockResolvedValue([{ serviceName: "billing" }]);
+      mockPrisma.docUpdateProposal.findMany.mockResolvedValue([
+        { ...baseProposal, match: { ...baseProposal.match, service: { name: "billing" } } },
+      ]);
+      const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+      const res = await app.inject({ method: "GET", url: "/api/v1/proposals?assignedTo=me" });
+      const body = res.json() as { proposals: { isYours: boolean }[] };
+      expect(body.proposals).toHaveLength(1);
+      expect(body.proposals[0]!.isYours).toBe(true);
+      await app.close();
+    });
   });
 });
 

@@ -64,26 +64,33 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
       async (request, reply) => {
         const { matchId, status, assignedTo } = request.query;
 
-        // B14 — `?assignedTo=me` filter: only proposals on services where
-        // the requesting user is a Champion. Two-step lookup because the
-        // Champion → ServiceNode link is by NAME (not id) per the existing
-        // schema; we keep it explicit to avoid surprising nested filter
-        // semantics. Empty result when user isn't a Champion of anything —
-        // that's intentional (no Champion ↔ no "my queue").
-        //
-        // Owners and other Approvers still see ALL proposals on the
-        // default tab; this filter is for "what's mine to review."
+        // B14 — `?assignedTo=me` filter. Originally Champion-only for
+        // every role, but pilot feedback (2026-05-27): an org with no
+        // Champions assigned saw an empty My queue for Owner + Approver,
+        // even though there were open proposals waiting on them. Acting
+        // roles (Owner / Approver) now get the org-wide open list on
+        // this filter — My queue is their primary "what needs my
+        // attention" surface. Viewer keeps the Champion-only semantic
+        // (typically empty), since Viewer cannot act on rows anyway.
+        // `isYours` (computed below) still flags Champion-owned rows so
+        // an Owner who happens to be Champion of a service can still
+        // visually pick out their own queue.
         let serviceNameFilter: string[] | undefined;
         if (assignedTo === "me") {
-          const championships = await prisma.champion.findMany({
-            where: { orgId: request.org.id, clerkUserId: request.userId },
-            select: { serviceName: true },
-          });
-          serviceNameFilter = championships.map((c) => c.serviceName);
-          if (serviceNameFilter.length === 0) {
-            // Short-circuit: not a Champion → empty list. Skips a
-            // pointless DB round-trip with an impossible relation filter.
-            return reply.send({ proposals: [] });
+          const callerRole = request.membership?.role as OrgMemberRole | undefined;
+          const actingRole = callerRole === "Owner" || callerRole === "Approver";
+          if (!actingRole) {
+            const championships = await prisma.champion.findMany({
+              where: { orgId: request.org.id, clerkUserId: request.userId },
+              select: { serviceName: true },
+            });
+            serviceNameFilter = championships.map((c) => c.serviceName);
+            if (serviceNameFilter.length === 0) {
+              // Short-circuit: Viewer without Championships → empty
+              // list. Skips a pointless DB round-trip with an impossible
+              // relation filter.
+              return reply.send({ proposals: [] });
+            }
           }
         }
 

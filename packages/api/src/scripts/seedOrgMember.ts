@@ -161,15 +161,28 @@ async function main() {
     // 4) Audit row so the Settings → Recent Activity panel surfaces this
     // for traceability (you can see "vlad seeded bob as Viewer at 18:42").
     // Best-effort; orgAuditEvent table might be missing on a partial schema.
+    //
+    // Actor (userId field on OrgAuditEvent) is the ORG OWNER, not the
+    // seeded user. Before 2026-05-27 we wrote userId=clerkUserId of the
+    // target, which surfaced as "by Anton seeded Anton" — misleading.
+    // Seed is a local dev tool; the operator running it is typically the
+    // org's Owner, so attribute to the Owner. Target user lives in
+    // metadata.{email,displayName} for the UI to surface separately.
+    const owner = await prisma.organizationMember.findFirst({
+      where: { orgId: org.id, role: "Owner", deactivatedAt: null },
+      orderBy: { joinedAt: "asc" },
+      select: { clerkUserId: true },
+    });
     try {
       await prisma.orgAuditEvent.create({
         data: {
           orgId: org.id,
-          userId: clerkUserId,
+          userId: owner?.clerkUserId ?? null,
           action: "org.member.seeded",
           entityType: "organization_member",
           entityId: row.id,
           metadata: {
+            targetClerkUserId: clerkUserId,
             email: args.email,
             displayName,
             role: args.role,
