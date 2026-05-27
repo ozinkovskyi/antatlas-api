@@ -23,6 +23,11 @@ const mockPrisma = vi.hoisted(() => ({
   drafterRunLog: {
     findMany: vi.fn(),
   },
+  // S2.6 — list endpoint always reads the requesting user's
+  // championships so it can stamp `isYours` on each row.
+  champion: {
+    findMany: vi.fn(),
+  },
 }));
 
 vi.mock("@prisma/client", () => ({
@@ -145,7 +150,17 @@ const baseProposal = {
     provider: "confluence" as const,
     externalId: "page-1",
   },
-  match: { id: "match-1", status: "auto_linked", repoId: "repo-1", specId: null, serviceId: null, score: 87 },
+  match: {
+    id: "match-1",
+    status: "auto_linked",
+    repoId: "repo-1",
+    specId: null,
+    serviceId: null,
+    score: 87,
+    // S2.6 — list-route include adds `service: { name }`; default to null
+    // (match has no linked service node).
+    service: null as { name: string } | null,
+  },
 };
 
 describe("GET /api/v1/proposals", () => {
@@ -153,6 +168,9 @@ describe("GET /api/v1/proposals", () => {
     vi.clearAllMocks();
     mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
     mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "Owner", joinedAt: new Date(), clerkUserId: "test" }] }]);
+    // S2.6 — default the requesting user to NOT a Champion of anything;
+    // assignedTo=me + isYours tests below override per-case.
+    mockPrisma.champion.findMany.mockResolvedValue([]);
     // vi.clearAllMocks wipes mock implementations — re-install the
     // passthrough so the route's withEphemeralFetch call still works.
     sharedMocks.withEphemeralFetch.mockImplementation(async (_ctx, fetcher, processor) => {
@@ -229,6 +247,54 @@ describe("GET /api/v1/proposals", () => {
         where: expect.objectContaining({ status: "applying" }),
       }),
     );
+    await app.close();
+  });
+
+  // S2.6 — `isYours` is stamped on every row based on whether the
+  // requesting user Champions the matched service.
+  it("stamps isYours=true on rows whose matched service the user Champions", async () => {
+    mockPrisma.champion.findMany.mockResolvedValue([{ serviceName: "billing" }]);
+    mockPrisma.docUpdateProposal.findMany.mockResolvedValue([
+      { ...baseProposal, id: "p-yours", match: { ...baseProposal.match, service: { name: "billing" } } },
+      { ...baseProposal, id: "p-not-yours", match: { ...baseProposal.match, service: { name: "auth" } } },
+      { ...baseProposal, id: "p-no-service", match: { ...baseProposal.match, service: null } },
+    ]);
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/proposals" });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { proposals: { id: string; isYours: boolean }[] };
+    const byId = Object.fromEntries(body.proposals.map((p) => [p.id, p.isYours]));
+    expect(byId["p-yours"]).toBe(true);
+    expect(byId["p-not-yours"]).toBe(false);
+    expect(byId["p-no-service"]).toBe(false);
+    await app.close();
+  });
+
+  it("isYours=false on every row when the user Champions nothing", async () => {
+    mockPrisma.champion.findMany.mockResolvedValue([]);
+    mockPrisma.docUpdateProposal.findMany.mockResolvedValue([
+      { ...baseProposal, match: { ...baseProposal.match, service: { name: "billing" } } },
+    ]);
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/proposals" });
+    const body = res.json() as { proposals: { isYours: boolean }[] };
+    expect(body.proposals[0]!.isYours).toBe(false);
+    await app.close();
+  });
+
+  it("on assignedTo=me reuses the same championship set (no second findMany call) and stamps isYours=true on every returned row", async () => {
+    mockPrisma.champion.findMany.mockResolvedValue([{ serviceName: "billing" }]);
+    mockPrisma.docUpdateProposal.findMany.mockResolvedValue([
+      { ...baseProposal, match: { ...baseProposal.match, service: { name: "billing" } } },
+    ]);
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/proposals?assignedTo=me" });
+    const body = res.json() as { proposals: { isYours: boolean }[] };
+    expect(body.proposals).toHaveLength(1);
+    expect(body.proposals[0]!.isYours).toBe(true);
+    // Only one championship lookup per request even though both the
+    // filter and the isYours stamp need it.
+    expect(mockPrisma.champion.findMany).toHaveBeenCalledTimes(1);
     await app.close();
   });
 });

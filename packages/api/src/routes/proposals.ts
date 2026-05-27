@@ -87,6 +87,24 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
           }
         }
 
+        // S2.6 — resolve the requesting user's championships once so we
+        // can stamp `isYours` on every row in the list. Skipped (empty
+        // set) on the assignedTo=me path since the filter already ran
+        // its own championship query above; reusing it saves a round
+        // trip on the my-queue surface where every row is "yours" by
+        // definition.
+        const myChampionedServices =
+          serviceNameFilter ??
+          (request.userId
+            ? (
+                await prisma.champion.findMany({
+                  where: { orgId: request.org.id, clerkUserId: request.userId },
+                  select: { serviceName: true },
+                })
+              ).map((c) => c.serviceName)
+            : []);
+        const myChampionedSet = new Set(myChampionedServices);
+
         const proposals = await prisma.docUpdateProposal.findMany({
           where: {
             orgId: request.org.id,
@@ -104,7 +122,18 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
           omit: { draftBody: true },
           include: {
             docSource: { select: { id: true, title: true, url: true } },
-            match: { select: { id: true, status: true, repoId: true, specId: true, serviceId: true } },
+            // S2.6 — join service.name so the API can compute isYours
+            // server-side without a separate lookup on each row.
+            match: {
+              select: {
+                id: true,
+                status: true,
+                repoId: true,
+                specId: true,
+                serviceId: true,
+                service: { select: { name: true } },
+              },
+            },
           },
         });
         // B1 — resolve approver / dismisser display names so the
@@ -129,6 +158,13 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
                   names.get(p.dismissedByClerkUserId)?.displayName ?? p.dismissedByClerkUserId,
               }
             : null,
+          // S2.6 — true when the requesting user is Champion of the
+          // matched service. False when there's no matched service or
+          // no championship match. UI uses this to surface a "Yours"
+          // badge across any view that mounts ProposalRow.
+          isYours:
+            p.match?.service?.name != null &&
+            myChampionedSet.has(p.match.service.name),
         }));
         return reply.send({ proposals: enriched });
       },
