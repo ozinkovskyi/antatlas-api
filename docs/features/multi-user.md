@@ -61,7 +61,9 @@ pilot customer needs this on day one, escalate.
 ## Inviting a teammate
 
 AntAtlas uses Clerk for identity. New members are invited through the Clerk
-dashboard, not from inside AntAtlas. The flow:
+dashboard, not from inside AntAtlas. **Before the first invite, the Clerk
+webhook must be registered against the deployed API** — see
+`docs/runbooks/clerk-setup.md` for the one-time setup. The flow:
 
 1. Open the Clerk dashboard (Organizations → your AntAtlas org → Members).
 2. Click **Invite member**. Choose either `admin` or `basic_member`.
