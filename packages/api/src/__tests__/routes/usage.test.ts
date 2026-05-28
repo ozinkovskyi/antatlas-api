@@ -64,7 +64,13 @@ const mockPrisma = vi.hoisted(() => ({
     findUnique: vi.fn(),
   },
   orgUsageCounter: { findUnique: vi.fn() },
-  aiUsageEvent: { groupBy: vi.fn() },
+  aiUsageEvent: {
+    groupBy: vi.fn(),
+    findFirst: vi.fn().mockResolvedValue(null),
+    findMany: vi.fn().mockResolvedValue([]),
+    count: vi.fn().mockResolvedValue(0),
+    aggregate: vi.fn(),
+  },
   // Stubs for unrelated routes wired by the test server bootstrap.
   freshnessScore: { groupBy: vi.fn(), findMany: vi.fn(), count: vi.fn(), findFirst: vi.fn() },
   confluencePage: { findMany: vi.fn() },
@@ -135,6 +141,7 @@ describe("GET /api/v1/usage", () => {
   it("returns zero usage for an org with no recorded calls this period", async () => {
     mockPrisma.orgUsageCounter.findUnique.mockResolvedValue(null);
     mockPrisma.aiUsageEvent.groupBy.mockResolvedValue([]);
+    mockPrisma.aiUsageEvent.findFirst.mockResolvedValue(null);
 
     const app = await buildTestServer({ getUserId: () => USER_ID });
     const res = await app.inject({ method: "GET", url: "/api/v1/usage" });
@@ -145,15 +152,57 @@ describe("GET /api/v1/usage", () => {
       used: 0,
       quota: 5_000_000, // env-default fallback when settings.monthlyTokenQuota is null
       hardCap: 10_000_000,
+      pctUsed: 0,
       overageEnabled: false,
       pilotMode: true,
       callCount: 0,
       costUsdEstimated: "0.0000",
+      lastCallAt: null,
       memberCap: 5,
       membersActive: 3,
       breakdownByRole: [],
     });
     expect(body.periodStart).toMatch(/^\d{4}-\d{2}-01T00:00:00.000Z$/);
+    await app.close();
+  });
+
+  it("computes pctUsed and surfaces lastCallAt", async () => {
+    const lastCallDate = new Date("2026-05-15T12:30:00.000Z");
+    mockPrisma.orgUsageCounter.findUnique.mockResolvedValue({
+      totalTokens: 1_237_400, // 24.748% of 5M
+      totalCostMicros: 1500,
+      callCount: 5,
+      updatedAt: new Date(),
+    });
+    mockPrisma.aiUsageEvent.groupBy.mockResolvedValue([]);
+    mockPrisma.aiUsageEvent.findFirst.mockResolvedValue({ createdAt: lastCallDate });
+
+    const app = await buildTestServer({ getUserId: () => USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/usage" });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.pctUsed).toBe(24.75); // rounded to 2 decimals
+    expect(body.lastCallAt).toBe(lastCallDate.toISOString());
+    await app.close();
+  });
+
+  it("clamps pctUsed at hardCapMultiplier × 100% (no infinite overage display)", async () => {
+    mockPrisma.orgUsageCounter.findUnique.mockResolvedValue({
+      totalTokens: 50_000_000, // 1000% of 5M quota — well above hardCap
+      totalCostMicros: 1,
+      callCount: 1,
+      updatedAt: new Date(),
+    });
+    mockPrisma.aiUsageEvent.groupBy.mockResolvedValue([]);
+    mockPrisma.aiUsageEvent.findFirst.mockResolvedValue(null);
+
+    const app = await buildTestServer({ getUserId: () => USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/usage" });
+
+    const body = JSON.parse(res.body);
+    // Default hardCapMultiplier=2 → clamp at 200%
+    expect(body.pctUsed).toBe(200);
     await app.close();
   });
 

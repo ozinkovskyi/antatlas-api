@@ -194,8 +194,18 @@ export async function callClaudeWithUsage(
   };
 }
 
-/** Text-only convenience wrapper. Preserved for existing callsites; new
- *  code that needs usage/cost accounting should use `callClaudeWithUsage`. */
+/**
+ * @deprecated As of 2026-05-28 no production code path calls this directly —
+ * all four LLM roles (linker / summarizer / drafter / docgen) route through
+ * `makeRoleCaller` / `makeExtendedRoleCaller` so the metered recorder runs
+ * and a row lands in `AiUsageEvent`. Calling `callClaude` directly BYPASSES
+ * usage accounting — tokens billed by Anthropic, zero rows in our DB.
+ *
+ * Kept exported for operator/one-off scripts that need a raw fetch and
+ * don't have an orgId in scope. New production code MUST go through
+ * `makeRoleCaller`. The `llmInputSurface.audit.test.ts` invariant counts
+ * direct invocations and fails if a new one appears outside the seam.
+ */
 export async function callClaude(
   systemPrompt: string,
   userMessage: string,
@@ -511,12 +521,15 @@ export async function* streamClaude(
 // ---- Extended call for larger outputs ----
 
 /**
- * Same `Promise<string>` contract as before, but now streams under the
- * hood — eliminates the undici 5-min cliff on long generations. Callers
- * see no behavioral change other than reliability.
+ * @deprecated Same caveat as `callClaude` above — bypasses the metered
+ * recorder. Stream-based variant kept for parity. All four LLM roles
+ * now route through `makeRoleCaller` / `makeExtendedRoleCaller` / the
+ * drafter runner's metered closure. Calling this directly silently
+ * loses the AiUsageEvent row. New production code MUST go through the
+ * metered seam.
  *
- * For mid-flight progress visibility or cancellation, use `streamClaude`
- * directly (separate follow-up will plumb that into the drafter).
+ * Same `Promise<string>` contract as before, but now streams under the
+ * hood — eliminates the undici 5-min cliff on long generations.
  */
 export async function callClaudeExtended(
   systemPrompt: string,

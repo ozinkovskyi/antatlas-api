@@ -35,6 +35,7 @@ import {
 import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
 
 import {
+  DEFAULT_DRAFTER_POLICY,
   generateDocUpdateDraft,
   makeDrafterContext,
   type PageBodyFetcher,
@@ -138,6 +139,13 @@ export async function processProposalDraft(
       return result;
     },
     ledger,
+    // Env-driven override on the match-score gate. Default 30 (in
+    // DEFAULT_DRAFTER_POLICY); LLM_DRAFTER_MATCH_SCORE_THRESHOLD in .env
+    // lets operators tune without code change.
+    policy: {
+      ...DEFAULT_DRAFTER_POLICY,
+      matchScoreThreshold: config.LLM_DRAFTER_MATCH_SCORE_THRESHOLD,
+    },
     now: () => new Date(),
     logger,
   });

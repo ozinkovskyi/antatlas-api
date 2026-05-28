@@ -80,7 +80,14 @@ export interface DrafterPolicy {
 }
 
 export const DEFAULT_DRAFTER_POLICY: DrafterPolicy = {
-  matchScoreThreshold: 70,         // matches AUTO_LINKED_THRESHOLD from match_decision_engine
+  // Drafter abstains "low-confidence" below this. Lowered from 70 to 30
+  // (sprint 2026-05): auto-link uses 70, but the drafter has additional
+  // safety gates (consent, missing-target, evergreen, validator, body-
+  // size) so a stricter score gate just blocked the drafter from running
+  // on pilot setups with moderate matches. Runner now reads
+  // `config.LLM_DRAFTER_MATCH_SCORE_THRESHOLD` and overrides at context
+  // construction — change the .env var to tune without code.
+  matchScoreThreshold: 30,
   tokenBudgetPerHour: 10_000,
   tokenBudgetWindowMs: 60 * 60 * 1000,
   draftMaxBytes: MAX_DRAFT_BODY_BYTES,

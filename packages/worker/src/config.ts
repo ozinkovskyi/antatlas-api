@@ -85,6 +85,21 @@ const envSchema = z.object({
   LLM_DRAFTER_FAST_MODEL: z.string().min(1).default("claude-haiku-4-5-20251001"),
   LLM_LINKER_MODEL: z.string().min(1).default("claude-haiku-4-5-20251001"),
   LLM_SUMMARIZER_MODEL: z.string().min(1).default("claude-haiku-4-5-20251001"),
+
+  // Drafter's match-score gate. Below this value the drafter abstains
+  // with "low-confidence" before calling Claude — protects against
+  // garbage drafts on weak matches. Auto-link threshold (70) is a
+  // different concept; consent + validator already cover bad-content
+  // risk so this can sit lower. Default 30 lets pilot setups with
+  // moderate match scores actually exercise the drafter.
+  LLM_DRAFTER_MATCH_SCORE_THRESHOLD: z
+    .string()
+    .default("30")
+    .transform((v) => {
+      const n = Number.parseInt(v, 10);
+      if (!Number.isFinite(n)) return 30;
+      return Math.max(0, Math.min(100, n));
+    }),
 });
 
 const result = envSchema.safeParse(process.env);

@@ -334,14 +334,28 @@ describe("generateDocUpdateDraft — abstain gates", () => {
     if (result.outcome === "abstained") expect(result.reason).toBe("no-consent");
   });
 
-  it("abstains with 'low-confidence' when match.score < 70", async () => {
+  it("abstains with 'low-confidence' when match.score < threshold", async () => {
+    // Default threshold lowered to 30 (sprint 2026-05); use a score
+    // clearly below it so the assertion stays threshold-agnostic.
     const state = baseState({
-      match: { ...baseState().match, score: 55 },
+      match: { ...baseState().match, score: 20 },
     });
     const { ctx } = buildCtx(state);
     const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
     expect(result.outcome).toBe("abstained");
     if (result.outcome === "abstained") expect(result.reason).toBe("low-confidence");
+  });
+
+  it("DOES draft when match.score is at or above threshold (post-2026-05 default 30)", async () => {
+    // Sanity for the threshold drop: score 35 used to abstain at 70 but
+    // now drafts (assuming all other gates pass). Locks the new default
+    // so a future revert is loud.
+    const state = baseState({
+      match: { ...baseState().match, score: 35 },
+    });
+    const { ctx } = buildCtx(state);
+    const result = await generateDocUpdateDraft(ctx, PROPOSAL_ID);
+    expect(result.outcome).not.toBe("abstained");
   });
 
   it("abstains with 'missing-target' when match has neither repoId nor specId", async () => {
@@ -942,7 +956,7 @@ describe("generateDocUpdateDraft — trust-gate invariants", () => {
 
   it("never fetches the page when match score is below threshold", async () => {
     const state = baseState({
-      match: { ...baseState().match, score: 50 },
+      match: { ...baseState().match, score: 20 }, // below default 30
     });
     const fetchPageBody = vi.fn(async () => "<p>x</p>");
     const { ctx } = buildCtx(state, { fetchPageBody });

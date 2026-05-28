@@ -19,6 +19,7 @@ import { docsRoutes } from "../../routes/docs.js";
 import { clerkWebhookRoutes } from "../../routes/clerkWebhook.js";
 import { teamRoutes } from "../../routes/team.js";
 import { usageRoutes } from "../../routes/usage.js";
+import { usageEventsRoutes } from "../../routes/usageEvents.js";
 
 export type AuthMock = {
   getUserId: () => string | null;
@@ -66,6 +67,7 @@ export async function buildTestServer(auth: AuthMock = { getUserId: () => null }
   await fastify.register(clerkWebhookRoutes);
   await fastify.register(teamRoutes);
   await fastify.register(usageRoutes);
+  await fastify.register(usageEventsRoutes);
 
   return fastify;
 }

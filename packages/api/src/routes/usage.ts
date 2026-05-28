@@ -27,7 +27,7 @@ export async function usageRoutes(fastify: FastifyInstance) {
       const orgId = request.org.id;
       const periodStart = getCurrentPeriodStart(new Date());
 
-      const [counter, breakdownRows, membersActive] = await Promise.all([
+      const [counter, breakdownRows, membersActive, lastEvent] = await Promise.all([
         prisma.orgUsageCounter.findUnique({
           where: { orgId_periodStart: { orgId, periodStart } },
           select: {
@@ -51,6 +51,14 @@ export async function usageRoutes(fastify: FastifyInstance) {
         }),
         prisma.organizationMember.count({
           where: { orgId, deactivatedAt: null },
+        }),
+        // "Last LLM call" — answers "is anything actually firing?" without
+        // needing to open the history view. Scoped to the current period
+        // so a 30-day-old call doesn't show on a fresh month.
+        prisma.aiUsageEvent.findFirst({
+          where: { orgId, createdAt: { gte: periodStart } },
+          orderBy: { createdAt: "desc" },
+          select: { createdAt: true },
         }),
       ]);
 
@@ -77,16 +85,29 @@ export async function usageRoutes(fastify: FastifyInstance) {
 
       const used = counter?.totalTokens ?? 0;
       const costMicros = counter?.totalCostMicros ?? 0;
+      const hardCap = quota * hardCapMultiplier;
+      // Percentage of QUOTA used. Clamped at (hardCapMultiplier × 100)%
+      // because anything above the hard cap is silently capped server-side
+      // anyway; the chart shouldn't claim 350%. Computed server-side so
+      // the UI stays purely presentational and we control the rounding.
+      const pctUsed =
+        quota > 0
+          ? Math.round(
+              Math.min(hardCapMultiplier * 100, (used / quota) * 100) * 100,
+            ) / 100
+          : 0;
 
       return reply.send({
         periodStart: periodStart.toISOString(),
         used,
         quota,
-        hardCap: quota * hardCapMultiplier,
+        hardCap,
+        pctUsed,
         overageEnabled,
         pilotMode,
         callCount: counter?.callCount ?? 0,
         costUsdEstimated: (costMicros / 1_000_000).toFixed(4),
+        lastCallAt: lastEvent?.createdAt?.toISOString() ?? null,
         breakdownByRole,
         memberCap,
         membersActive,
