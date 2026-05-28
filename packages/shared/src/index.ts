@@ -26,6 +26,11 @@ export * from "./utils/processInfo.js";
 export * from "./utils/codeowners.js";
 export * from "./utils/sourcesFooter.js";
 
+// Feature toggles (ADR-004)
+export * from "./featureToggles/registry.js";
+export * from "./featureToggles/resolve.js";
+export type * from "./featureToggles/types.js";
+
 // Matching
 export * from "./matching/match_decision_engine.js";
 export * from "./matching/matchReview.js";

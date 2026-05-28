@@ -56,6 +56,7 @@ model Organization {
   auditEvents                  OrgAuditEvent[]
   aiUsageEvents                AiUsageEvent[]
   usageCounters                OrgUsageCounter[]
+  featureToggleOverrides       FeatureToggleOverride[]
 
   @@map("organizations")
 }
@@ -1551,4 +1552,38 @@ model OrgUsageCounter {
 
   @@unique([orgId, periodStart])
   @@map("org_usage_counters")
+}
+
+// ============================================================
+// FEATURE TOGGLE OVERRIDES (ADR-004)
+// ============================================================
+// Per-org override row for any toggle declared in the shared
+// TOGGLES registry (`packages/shared/src/featureToggles/registry.ts`).
+// Read order in `resolveToggle`: this row → legacyColumn on
+// OrganizationSettings (Phase 1 dual-read for migrated toggles) →
+// envOverride → registry defaultValue.
+//
+// `value` is Json so the same table holds boolean / number / string
+// toggles without future migrations. The registry declares each key's
+// valueType and the resolver enforces it on read AND the route enforces
+// it on write. `enabled` mirrors `value` for boolean toggles so the
+// hot-path query `WHERE key=? AND enabled=true` stays indexable; NULL
+// for non-boolean toggles.
+model FeatureToggleOverride {
+  id                    String   @id @default(uuid())
+  orgId                 String
+  key                   String
+  value                 Json
+  enabled               Boolean?
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+  createdByClerkUserId  String?
+  updatedByClerkUserId  String?
+
+  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, key])
+  @@index([key, enabled])
+  @@index([orgId])
+  @@map("feature_toggle_overrides")
 }
