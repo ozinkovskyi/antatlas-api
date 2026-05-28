@@ -138,6 +138,22 @@ async function runLink(job: Job<LinkDocsToCodePayload>) {
 
   logger.info({ pageCount: pages.length }, "Processing pages for linking");
 
+  // Per-job telemetry. Answers the recurring question "why didn't this
+  // re-sync incur any AI cost?" — the breakdown shows where each page
+  // exited the pipeline (Win #13 hash skip vs strong deterministic
+  // match vs LLM-invoked vs LLM-failed). Logged once at the end of the
+  // run alongside "Doc-code linking complete". Re-syncs over a stable
+  // Confluence corpus are dominated by `skippedHashUnchanged`.
+  const stats = {
+    skippedHashUnchanged: 0,    // Win #13 — contentHash matches prior link
+    skippedNoDocSource: 0,      // page lacks docSourceId — engine pipeline skipped
+    strongDeterministic: 0,     // distinctRepoCount >= 2 → LLM bypassed
+    llmInvoked: 0,              // distinctRepoCount < 2 → Claude called
+    llmSucceeded: 0,
+    llmFailed: 0,
+    processed: 0,               // pages that fully ran writeLegacyRefs + decision
+  };
+
   // Legacy DocCodeRef rows are replaced per-page inside writeLegacyRefs() in a
   // single transaction. We deliberately do NOT bulk-deleteMany up-front: a
   // concurrent computeFreshness reader would otherwise observe an empty-refs
@@ -173,6 +189,7 @@ async function runLink(job: Job<LinkDocsToCodePayload>) {
       page.contentHash &&
       page.contentHash === page.lastLinkedAtContentHash
     ) {
+      stats.skippedHashUnchanged += 1;
       return;
     }
 
@@ -207,7 +224,11 @@ async function runLink(job: Job<LinkDocsToCodePayload>) {
 
     let llmSignals: SignalForPersistence[] = [];
     const distinctRepoCount = new Set(deterministic.map((s) => s.repoId).filter(Boolean)).size;
+    if (distinctRepoCount >= 2) {
+      stats.strongDeterministic += 1;
+    }
     if (distinctRepoCount < 2 && !cfg.noLLMMode) {
+      stats.llmInvoked += 1;
       try {
         const repoSummary = repos.map((r) => ({
           name: r.name,
@@ -234,7 +255,9 @@ ${repoSummary.map((r) => `- ${r.name}: ${r.topLevelDirs.join(", ")}`).join("\n")
             "LLM returned repo names not in our repository set — dropped",
           );
         }
+        stats.llmSucceeded += 1;
       } catch (err) {
+        stats.llmFailed += 1;
         logger.warn({ err, pageId: page.id }, "LLM linking failed, skipping");
       }
     }
@@ -248,10 +271,12 @@ ${repoSummary.map((r) => `- ${r.name}: ${r.topLevelDirs.join(", ")}`).join("\n")
 
     // New pipeline — only runs when the page has a docSource (Confluence ingest backfills this).
     if (!page.docSourceId) {
+      stats.skippedNoDocSource += 1;
       logger.warn({ pageId: page.id }, "Page has no docSource — skipping engine pipeline");
       return;
     }
 
+    stats.processed += 1;
     const decision = decide(allSignals);
     await persistMatchDecision(prisma, {
       orgId,
@@ -330,7 +355,10 @@ ${repoSummary.map((r) => `- ${r.name}: ${r.topLevelDirs.join(", ")}`).join("\n")
   await freshnessQueue.add(JOBS.COMPUTE_FRESHNESS, computePayload);
   await freshnessQueue.close();
 
-  logger.info({ orgId, targeted: !!pageIds }, "Doc-code linking complete");
+  logger.info(
+    { orgId, targeted: !!pageIds, stats },
+    "Doc-code linking complete",
+  );
 }
 
 interface LegacyRefRow {
