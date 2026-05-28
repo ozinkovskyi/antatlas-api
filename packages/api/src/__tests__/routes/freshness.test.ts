@@ -1331,13 +1331,12 @@ describe("GET /api/v1/freshness/undocumented", () => {
     await app.close();
   });
 
-  it("excludes repos with an in-flight or completed doc generation", async () => {
-    // A "Generate doc" click writes a DocGeneration row. While it's
-    // pending/generating/created, the repo shouldn't show up as
-    // undocumented (the user already started the doc).
+  it("excludes repos with a COMPLETED doc generation (created), via repoId or serviceNode", async () => {
+    // A finished generation closes the gap — the repo IS documented now.
+    // Pending/generating do NOT exclude — see the next test.
     mockPrisma.repository.findMany.mockResolvedValue([]);
     mockPrisma.docGeneration.findMany.mockResolvedValue([
-      { repoId: "repo-generating", serviceNodeId: null },
+      { repoId: "repo-completed", serviceNodeId: null },
       { repoId: null, serviceNodeId: "node-via-service" },
     ]);
     mockPrisma.serviceNode.findMany.mockResolvedValue([
@@ -1350,10 +1349,32 @@ describe("GET /api/v1/freshness/undocumented", () => {
     const findArg = mockPrisma.repository.findMany.mock.calls[0]![0] as {
       where: { id?: { notIn: string[] } };
     };
-    // Excludes both: directly via repoId AND indirectly via the
-    // serviceNodeId → repo lookup (DocGeneration.repoId may be null
-    // when ServiceNode.repoId was stale at generation time).
-    expect(findArg.where.id?.notIn).toEqual(expect.arrayContaining(["repo-generating", "repo-via-service"]));
+    expect(findArg.where.id?.notIn).toEqual(
+      expect.arrayContaining(["repo-completed", "repo-via-service"]),
+    );
+    await app.close();
+  });
+
+  it("queries DocGeneration with status='created' only (pending/generating remain visible)", async () => {
+    // Bug fix: a "Generate doc" click writes a pending DocGeneration row.
+    // Excluding pending/generating made the row vanish from Coverage gaps,
+    // hiding the user's own click. Now only `created` rows close the gap;
+    // pending/generating stay so the UI can render the progress bar.
+    mockPrisma.repository.findMany.mockResolvedValue([]);
+    mockPrisma.docGeneration.findMany.mockResolvedValue([]);
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    await app.inject({ method: "GET", url: "/api/v1/freshness/undocumented" });
+
+    const docGenCalls = mockPrisma.docGeneration.findMany.mock.calls;
+    // First call is the one inside the gaps handler (other calls may be
+    // unrelated mocks). Find by `status.in` shape.
+    const completedFilter = docGenCalls.find(
+      (c) => (c[0] as { where?: { status?: { in?: string[] } } })?.where?.status?.in,
+    )?.[0] as { where: { status: { in: string[] } } } | undefined;
+    expect(completedFilter?.where.status.in).toEqual(["created"]);
+    expect(completedFilter?.where.status.in).not.toContain("pending");
+    expect(completedFilter?.where.status.in).not.toContain("generating");
     await app.close();
   });
 

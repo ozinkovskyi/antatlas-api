@@ -515,26 +515,35 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
       });
       const documentedRepoIds = documentedRefs.map((r) => r.repoId).filter(Boolean) as string[];
 
-      // Also exclude repos with a doc generation in progress or already created.
-      // Match by repoId directly OR by serviceNodeId→repo (DocGeneration.repoId may be null
-      // when ServiceNode.repoId was stale at generation time).
-      const activeGenerations = await prisma.docGeneration.findMany({
-        where: { orgId: request.org.id, status: { in: ["pending", "generating", "created"] } },
+      // Exclude repos whose doc generation has COMPLETED (status="created").
+      // Pending + generating rows DO surface so the user can see "Generating
+      // 35%" progress + percentage on the gap row (UndocumentedTable already
+      // renders the in-progress state — UndocumentedTable.tsx:236-248). Before
+      // this change, the row vanished from the table the moment the user
+      // clicked Generate, which looked like the click had failed.
+      // Failed/skipped rows also stay visible so the user can retry.
+      //
+      // Match by repoId directly OR by serviceNodeId→repo (DocGeneration.repoId
+      // may be null when ServiceNode.repoId was stale at generation time).
+      const completedGenerations = await prisma.docGeneration.findMany({
+        where: { orgId: request.org.id, status: { in: ["created"] } },
         select: { repoId: true, serviceNodeId: true },
       });
-      const generatingRepoIds = activeGenerations.map((g) => g.repoId).filter(Boolean) as string[];
+      const completedDocRepoIds = completedGenerations
+        .map((g) => g.repoId)
+        .filter(Boolean) as string[];
 
-      const activeServiceNodeIds = new Set(
-        activeGenerations.map((g) => g.serviceNodeId).filter(Boolean) as string[]
+      const completedServiceNodeIds = new Set(
+        completedGenerations.map((g) => g.serviceNodeId).filter(Boolean) as string[]
       );
-      const serviceNodeRepoIds = allServiceNodes
-        .filter((n) => n.repoId && activeServiceNodeIds.has(n.id))
+      const completedDocViaServiceNodeRepoIds = allServiceNodes
+        .filter((n) => n.repoId && completedServiceNodeIds.has(n.id))
         .map((n) => n.repoId as string);
 
       const excludedRepoIds = [...new Set([
         ...documentedRepoIds,
-        ...generatingRepoIds,
-        ...serviceNodeRepoIds,
+        ...completedDocRepoIds,
+        ...completedDocViaServiceNodeRepoIds,
         ...dismissedRepoIds,    // item 2 — explicitly silenced gaps
       ])];
 
