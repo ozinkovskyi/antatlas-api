@@ -13,6 +13,7 @@ import { config } from "../config.js";
 import { orgContext } from "../middleware/orgContext.js";
 import { requireRole } from "../middleware/requireRole.js";
 import { recordAuditEvent } from "../lib/audit.js";
+import { resolveToggleForOrg } from "../lib/featureToggles.js";
 import { resolveClerkUsers } from "../services/clerkUsers.service.js";
 import {
   githubQueue,
@@ -367,21 +368,25 @@ export async function settingsRoutes(fastify: FastifyInstance) {
     //     re-checks the flag and returns 503 if the env flag flips off
     //     between page-load and click.
     app.get("/api/v1/settings/llm-features", async (request, reply) => {
-      const settings = await prisma.organizationSettings.findUnique({
-        where: { orgId: request.org.id },
-        select: {
-          docBodyToLLM: true,
-          drafterTokenBudgetPerHour: true,
-          drafterMaxBodyBytes: true,
-          drafterDebugLogRawOnFailure: true,
-        },
-      });
+      const [settings, writebackEnabled] = await Promise.all([
+        prisma.organizationSettings.findUnique({
+          where: { orgId: request.org.id },
+          select: {
+            docBodyToLLM: true,
+            drafterTokenBudgetPerHour: true,
+            drafterMaxBodyBytes: true,
+            drafterDebugLogRawOnFailure: true,
+          },
+        }),
+        // ADR-004 — read via the toggle resolver instead of `config.*`.
+        resolveToggleForOrg(prisma, request.org.id, "CONFLUENCE_DRAFT_WRITEBACK"),
+      ]);
       return reply.send({
         docBodyToLLM: settings?.docBodyToLLM ?? false,
         drafterTokenBudgetPerHour: settings?.drafterTokenBudgetPerHour ?? 10000,
         drafterMaxBodyBytes: settings?.drafterMaxBodyBytes ?? 100000,
         drafterDebugLogRawOnFailure: settings?.drafterDebugLogRawOnFailure ?? false,
-        confluenceWritebackEnabled: config.ENABLE_CONFLUENCE_DRAFT_WRITEBACK,
+        confluenceWritebackEnabled: writebackEnabled,
       });
     });
 

@@ -22,6 +22,7 @@ import { llmQueue } from "../services/queue.service.js";
 import { resolveClerkUsers } from "../services/clerkUsers.service.js";
 import { recordAuditEvent } from "../lib/audit.js";
 import { canApproveForService } from "../lib/championGuard.js";
+import { resolveToggleForOrg } from "../lib/featureToggles.js";
 
 import { prisma } from "../lib/prisma.js";
 
@@ -508,11 +509,17 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
           });
         }
 
-        // F2 — when the env flag is on, enqueue the actual write-back.
+        // F2 — when the toggle is on, enqueue the actual write-back.
         // Otherwise the row sits in `applying` until the stuck-applying
         // reaper (B4) sweeps it back to `open` after 10 minutes. That's
-        // the F3a → F3b gating boundary: ops flips the flag per G2 runbook.
-        if (config.ENABLE_CONFLUENCE_DRAFT_WRITEBACK) {
+        // the F3a → F3b gating boundary: ops flips the toggle per G2 runbook.
+        // ADR-004 — read via the toggle resolver instead of `config.*`.
+        const writebackEnabled = await resolveToggleForOrg(
+          prisma,
+          request.org.id,
+          "CONFLUENCE_DRAFT_WRITEBACK",
+        );
+        if (writebackEnabled) {
           try {
             await llmQueue.add(JOBS.WRITE_PROPOSAL_DRAFT_TO_CONFLUENCE, {
               orgId: request.org.id,
@@ -568,7 +575,7 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
 
         return reply.code(202).send({
           applying: true,
-          writebackEnabled: config.ENABLE_CONFLUENCE_DRAFT_WRITEBACK,
+          writebackEnabled,
         });
       },
     );

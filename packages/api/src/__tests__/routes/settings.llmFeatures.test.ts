@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeEach } from "vitest";
+import { vi, describe, it, expect, beforeEach, afterEach } from "vitest";
 
 const mockPrisma = vi.hoisted(() => ({
   organization: { findFirst: vi.fn(), findMany: vi.fn() },
@@ -51,6 +51,14 @@ beforeEach(() => {
   vi.clearAllMocks();
   mockPrisma.organization.findFirst.mockResolvedValue(MOCK_ORG);
     mockPrisma.organization.findMany.mockResolvedValue([{ ...MOCK_ORG, members: [{ role: "Owner", joinedAt: new Date(), clerkUserId: "test" }] }]);
+  // ADR-004 — `confluenceWritebackEnabled` now flows through the toggle
+  // resolver which reads process.env. Pin the env var to "false" so the
+  // host env (potentially "true") can't leak into these tests.
+  vi.stubEnv("ENABLE_CONFLUENCE_DRAFT_WRITEBACK", "false");
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
 });
 
 describe("GET /api/v1/settings/llm-features (D1)", () => {

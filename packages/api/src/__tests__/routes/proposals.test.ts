@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeEach } from "vitest";
+import { vi, describe, it, expect, beforeEach, afterEach } from "vitest";
 
 const mockPrisma = vi.hoisted(() => ({
   organization: { findFirst: vi.fn(), findMany: vi.fn() },
@@ -627,6 +627,14 @@ describe("POST /api/v1/proposals/:id/approve (C2 F3a-only)", () => {
       const content = await fetcher();
       return processor(content);
     });
+    // ADR-004 — the F3a describe asserts writebackEnabled=false. The
+    // resolver now reads process.env, so the host env (which may have
+    // ENABLE_CONFLUENCE_DRAFT_WRITEBACK=true) needs to be masked.
+    vi.stubEnv("ENABLE_CONFLUENCE_DRAFT_WRITEBACK", "false");
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   it("returns 404 when the proposal does not exist", async () => {
@@ -750,8 +758,10 @@ describe("POST /api/v1/proposals/:id/approve (C2 F3a-only)", () => {
 
   // F2 — env flag OFF (default): even with consent + draft, NO enqueue.
   // The proposal sits in `applying` until the stuck reaper sweeps it.
+  // ADR-004 — flag now flows through the toggle resolver which reads
+  // process.env, not the legacy `config` import.
   it("F3a (writeback OFF) — flips to applying + returns writebackEnabled=false, does NOT enqueue", async () => {
-    configMock.config.ENABLE_CONFLUENCE_DRAFT_WRITEBACK = false;
+    vi.stubEnv("ENABLE_CONFLUENCE_DRAFT_WRITEBACK", "false");
     mockPrisma.docUpdateProposal.findUnique.mockResolvedValue(draftedProposal);
     mockPrisma.organizationSettings.findUnique.mockResolvedValue({ docBodyToLLM: true });
     mockPrisma.docUpdateProposal.updateMany.mockResolvedValue({ count: 1 });
@@ -806,7 +816,13 @@ describe("POST /api/v1/proposals/:id/approve — F3b enqueue branch (F2)", () =>
       const content = await fetcher();
       return processor(content);
     });
-    configMock.config.ENABLE_CONFLUENCE_DRAFT_WRITEBACK = true;
+    // ADR-004 — flag now flows through the toggle resolver which reads
+    // process.env, not the legacy `config` import.
+    vi.stubEnv("ENABLE_CONFLUENCE_DRAFT_WRITEBACK", "true");
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   it("enqueues WRITE_PROPOSAL_DRAFT_TO_CONFLUENCE with {orgId, proposalId} when flag is ON", async () => {
