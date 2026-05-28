@@ -8,11 +8,13 @@
 // renders directly from it without joining other endpoints.
 
 import type { FastifyInstance } from "fastify";
-import { getCurrentPeriodStart } from "@antatlas/shared";
+import {
+  getCurrentPeriodStart,
+  getDefaultMonthlyTokenQuota,
+} from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
 import { prisma } from "../lib/prisma.js";
 
-const DEFAULT_QUOTA = 10_000_000;
 const DEFAULT_MEMBER_CAP = 5;
 const DEFAULT_HARD_CAP_MULT = 2;
 
@@ -53,7 +55,10 @@ export async function usageRoutes(fastify: FastifyInstance) {
       ]);
 
       const settings = request.org.settings;
-      const quota = settings?.monthlyTokenQuota ?? DEFAULT_QUOTA;
+      // monthlyTokenQuota is nullable per-row — null means "use the
+      // env-configurable default" (DEFAULT_MONTHLY_TOKEN_QUOTA_TOKENS).
+      const quota =
+        settings?.monthlyTokenQuota ?? getDefaultMonthlyTokenQuota();
       const memberCap = settings?.memberCap ?? DEFAULT_MEMBER_CAP;
       const overageEnabled = settings?.overageEnabled ?? false;
       const hardCapMultiplier =

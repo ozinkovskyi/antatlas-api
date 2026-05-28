@@ -16,7 +16,9 @@ export type ResolvedOrg = {
   // schema.prisma (monthlyTokenQuota=10_000_000, memberCap=5, etc.).
   settings: {
     memberCap: number;
-    monthlyTokenQuota: number;
+    // null = use env-driven default (getDefaultMonthlyTokenQuota in
+    // @antatlas/shared). Set to a number to lock a per-org override.
+    monthlyTokenQuota: number | null;
     overageEnabled: boolean;
     overageHardCapMultiplier: number;
     pilotMode: boolean;

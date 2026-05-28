@@ -62,6 +62,21 @@ export const SYNC_STATUS = {
 
 export const SYNC_STALE_MINUTES = 10;
 
+// Per-org monthly token quota fallback. `OrganizationSettings.monthlyTokenQuota`
+// is nullable — when null, callers resolve to this value (env-overridable).
+// Set `DEFAULT_MONTHLY_TOKEN_QUOTA_TOKENS=8000000` in .env + restart to
+// raise the cap for every org that doesn't have an explicit per-row override.
+export const DEFAULT_MONTHLY_TOKEN_QUOTA_TOKENS = 5_000_000;
+
+export function getDefaultMonthlyTokenQuota(): number {
+  const raw = process.env.DEFAULT_MONTHLY_TOKEN_QUOTA_TOKENS;
+  if (raw) {
+    const n = Number.parseInt(raw, 10);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return DEFAULT_MONTHLY_TOKEN_QUOTA_TOKENS;
+}
+
 export type QueueName = (typeof QUEUES)[keyof typeof QUEUES];
 export type JobName = (typeof JOBS)[keyof typeof JOBS];
 export type SyncStatus = (typeof SYNC_STATUS)[keyof typeof SYNC_STATUS];

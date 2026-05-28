@@ -41,7 +41,9 @@ const ORG_WITH_SETTINGS = {
   ],
   settings: {
     memberCap: 5,
-    monthlyTokenQuota: 10_000_000,
+    // null on the row = falls through to the env-driven default
+    // (5_000_000 unless DEFAULT_MONTHLY_TOKEN_QUOTA_TOKENS is set).
+    monthlyTokenQuota: null,
     overageEnabled: false,
     overageHardCapMultiplier: 2,
     pilotMode: true,
@@ -141,8 +143,8 @@ describe("GET /api/v1/usage", () => {
     const body = JSON.parse(res.body);
     expect(body).toMatchObject({
       used: 0,
-      quota: 10_000_000,
-      hardCap: 20_000_000,
+      quota: 5_000_000, // env-default fallback when settings.monthlyTokenQuota is null
+      hardCap: 10_000_000,
       overageEnabled: false,
       pilotMode: true,
       callCount: 0,
@@ -234,11 +236,67 @@ describe("GET /api/v1/usage", () => {
 
     expect(res.statusCode).toBe(200);
     const body = JSON.parse(res.body);
-    expect(body.quota).toBe(10_000_000);
+    // settings is null entirely → falls through to env-default 5M.
+    expect(body.quota).toBe(5_000_000);
     expect(body.memberCap).toBe(5);
     expect(body.overageEnabled).toBe(false);
     expect(body.pilotMode).toBe(true);
     await app.close();
+  });
+
+  it("honors a per-org override on monthlyTokenQuota (non-null in settings)", async () => {
+    mockPrisma.organization.findMany.mockResolvedValue([
+      {
+        ...ORG_WITH_SETTINGS,
+        settings: { ...ORG_WITH_SETTINGS.settings, monthlyTokenQuota: 25_000_000 },
+      },
+    ]);
+    mockPrisma.organization.findFirst.mockResolvedValue({
+      ...ORG_WITH_SETTINGS,
+      settings: { ...ORG_WITH_SETTINGS.settings, monthlyTokenQuota: 25_000_000 },
+    });
+    mockPrisma.orgUsageCounter.findUnique.mockResolvedValue(null);
+    mockPrisma.aiUsageEvent.groupBy.mockResolvedValue([]);
+
+    const app = await buildTestServer({ getUserId: () => USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/usage" });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.quota).toBe(25_000_000);
+    expect(body.hardCap).toBe(50_000_000);
+    await app.close();
+  });
+
+  it("env DEFAULT_MONTHLY_TOKEN_QUOTA_TOKENS overrides the shared constant default", async () => {
+    const original = process.env.DEFAULT_MONTHLY_TOKEN_QUOTA_TOKENS;
+    process.env.DEFAULT_MONTHLY_TOKEN_QUOTA_TOKENS = "7500000";
+    try {
+      mockPrisma.organization.findMany.mockResolvedValue([
+        { ...ORG_WITH_SETTINGS, settings: null },
+      ]);
+      mockPrisma.organization.findFirst.mockResolvedValue({
+        ...ORG_WITH_SETTINGS,
+        settings: null,
+      });
+      mockPrisma.orgUsageCounter.findUnique.mockResolvedValue(null);
+      mockPrisma.aiUsageEvent.groupBy.mockResolvedValue([]);
+
+      const app = await buildTestServer({ getUserId: () => USER_ID });
+      const res = await app.inject({ method: "GET", url: "/api/v1/usage" });
+
+      expect(res.statusCode).toBe(200);
+      const body = JSON.parse(res.body);
+      expect(body.quota).toBe(7_500_000);
+      expect(body.hardCap).toBe(15_000_000);
+      await app.close();
+    } finally {
+      if (original === undefined) {
+        delete process.env.DEFAULT_MONTHLY_TOKEN_QUOTA_TOKENS;
+      } else {
+        process.env.DEFAULT_MONTHLY_TOKEN_QUOTA_TOKENS = original;
+      }
+    }
   });
 
   it("scopes the period to the current UTC month start", async () => {
