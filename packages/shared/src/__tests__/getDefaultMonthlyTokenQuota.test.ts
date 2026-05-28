@@ -21,8 +21,8 @@ describe("getDefaultMonthlyTokenQuota", () => {
   });
 
   it("returns the baked-in default (5M) when env var is unset", () => {
-    expect(getDefaultMonthlyTokenQuota()).toBe(5_000_000);
-    expect(DEFAULT_MONTHLY_TOKEN_QUOTA_TOKENS).toBe(5_000_000);
+    expect(getDefaultMonthlyTokenQuota()).toBe(10_000_000);
+    expect(DEFAULT_MONTHLY_TOKEN_QUOTA_TOKENS).toBe(10_000_000);
   });
 
   it("honors a numeric env override", () => {
@@ -32,14 +32,14 @@ describe("getDefaultMonthlyTokenQuota", () => {
 
   it("ignores a non-numeric env value and falls back to default", () => {
     process.env.DEFAULT_MONTHLY_TOKEN_QUOTA_TOKENS = "not-a-number";
-    expect(getDefaultMonthlyTokenQuota()).toBe(5_000_000);
+    expect(getDefaultMonthlyTokenQuota()).toBe(10_000_000);
   });
 
   it("ignores zero and negative env values (positive required)", () => {
     process.env.DEFAULT_MONTHLY_TOKEN_QUOTA_TOKENS = "0";
-    expect(getDefaultMonthlyTokenQuota()).toBe(5_000_000);
+    expect(getDefaultMonthlyTokenQuota()).toBe(10_000_000);
     process.env.DEFAULT_MONTHLY_TOKEN_QUOTA_TOKENS = "-1000000";
-    expect(getDefaultMonthlyTokenQuota()).toBe(5_000_000);
+    expect(getDefaultMonthlyTokenQuota()).toBe(10_000_000);
   });
 
   it("re-reads env on every call (no boot-time caching)", () => {

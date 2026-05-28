@@ -267,7 +267,7 @@ model OrganizationSettings {
   //
   // NULL = use the env-configurable default (getDefaultMonthlyTokenQuota
   // in shared/constants.ts, env var DEFAULT_MONTHLY_TOKEN_QUOTA_TOKENS,
-  // current default 5_000_000). Set non-null to lock an explicit per-org
+  // current default 10_000_000). Set non-null to lock an explicit per-org
   // override that won't change when the env default moves.
   //
   // overageHardCapMultiplier: 2 means the absolute ceiling is 2× quota
