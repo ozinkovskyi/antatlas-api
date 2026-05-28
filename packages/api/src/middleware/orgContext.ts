@@ -9,6 +9,18 @@ export type ResolvedOrg = {
   createdByClerkUserId: string;
   createdAt: Date;
   updatedAt: Date;
+  // v2 — surface the quota + member-cap settings on the request so
+  // routes don't have to round-trip to OrganizationSettings. `null` when
+  // the org has no settings row yet (lazy-created by other code paths);
+  // callers should fall back to the schema defaults documented in
+  // schema.prisma (monthlyTokenQuota=10_000_000, memberCap=5, etc.).
+  settings: {
+    memberCap: number;
+    monthlyTokenQuota: number;
+    overageEnabled: boolean;
+    overageHardCapMultiplier: number;
+    pilotMode: boolean;
+  } | null;
 };
 
 // A3 post-review — `ok` carries the matching member row so Tier B's
@@ -83,13 +95,22 @@ export async function resolveOrgFull(
           select: { role: true, joinedAt: true, clerkUserId: true },
           take: 1,
         },
+        settings: {
+          select: {
+            memberCap: true,
+            monthlyTokenQuota: true,
+            overageEnabled: true,
+            overageHardCapMultiplier: true,
+            pilotMode: true,
+          },
+        },
       },
     });
     if (!org) return { status: "none" };
-    const { members, ...orgFields } = org;
+    const { members, settings, ...orgFields } = org;
     const membership = pickMembership(members, request.userId);
     if (!membership) return { status: "none" };
-    return { status: "ok", org: orgFields, membership };
+    return { status: "ok", org: { ...orgFields, settings }, membership };
   }
 
   // No Clerk-active org header — list orgs where this user is an active
@@ -108,6 +129,15 @@ export async function resolveOrgFull(
         select: { role: true, joinedAt: true, clerkUserId: true },
         take: 1,
       },
+      settings: {
+        select: {
+          memberCap: true,
+          monthlyTokenQuota: true,
+          overageEnabled: true,
+          overageHardCapMultiplier: true,
+          pilotMode: true,
+        },
+      },
     },
     take: 2,
   });
@@ -116,10 +146,10 @@ export async function resolveOrgFull(
   // discriminator, not for telemetry. If a future caller needs the true
   // total, run a separate count() — don't infer from this field.
   if (orgs.length > 1) return { status: "ambiguous", count: orgs.length };
-  const { members, ...orgFields } = orgs[0];
+  const { members, settings, ...orgFields } = orgs[0];
   const membership = pickMembership(members, request.userId);
   if (!membership) return { status: "none" };
-  return { status: "ok", org: orgFields, membership };
+  return { status: "ok", org: { ...orgFields, settings }, membership };
 }
 
 

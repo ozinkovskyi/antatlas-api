@@ -24,24 +24,58 @@ export async function teamRoutes(fastify: FastifyInstance) {
 
     // GET /api/v1/team/members — any active member (no extra gating).
     app.get("/api/v1/team/members", async (request, reply) => {
-      const rows = await prisma.organizationMember.findMany({
-        where: { orgId: request.org.id },
-        select: {
-          id: true,
-          clerkUserId: true,
-          role: true,
-          joinedAt: true,
-          deactivatedAt: true,
-        },
-        orderBy: [{ deactivatedAt: "asc" }, { joinedAt: "asc" }],
-      });
+      const orgId = request.org.id;
+      // v2 — pendingRejections surfaces invitations the member-cap gate
+      // rejected in the last 30 days so the org admin can act (upgrade
+      // tier / deactivate a member) without digging through audit logs.
+      // 30-day window matches typical Clerk invite TTL; older rejections
+      // are stale signal.
+      const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+      const [rows, membersActive, pendingRejectionRows] = await Promise.all([
+        prisma.organizationMember.findMany({
+          where: { orgId },
+          select: {
+            id: true,
+            clerkUserId: true,
+            role: true,
+            joinedAt: true,
+            deactivatedAt: true,
+          },
+          orderBy: [{ deactivatedAt: "asc" }, { joinedAt: "asc" }],
+        }),
+        prisma.organizationMember.count({
+          where: { orgId, deactivatedAt: null },
+        }),
+        prisma.orgAuditEvent.findMany({
+          where: {
+            orgId,
+            action: "membership.rejected.cap",
+            createdAt: { gte: thirtyDaysAgo },
+          },
+          orderBy: { createdAt: "desc" },
+          take: 10,
+          select: { id: true, createdAt: true, metadata: true },
+        }),
+      ]);
       const names = await resolveClerkUsers(rows.map((r) => r.clerkUserId));
       const members = rows.map((r) => ({
         ...r,
         displayName: names.get(r.clerkUserId)?.displayName ?? r.clerkUserId,
         email: names.get(r.clerkUserId)?.email ?? null,
       }));
-      return reply.send({ members });
+      const memberCap = request.org.settings?.memberCap ?? 5;
+      const pendingRejections = pendingRejectionRows.map((r) => ({
+        id: r.id,
+        rejectedAt: r.createdAt,
+        clerkUserId:
+          (r.metadata as { clerkUserId?: string } | null)?.clerkUserId ?? null,
+      }));
+      return reply.send({
+        members,
+        memberCap,
+        membersActive,
+        pendingRejections,
+      });
     });
 
     // B11 — PATCH /api/v1/team/members/:id — Owner-only role change.

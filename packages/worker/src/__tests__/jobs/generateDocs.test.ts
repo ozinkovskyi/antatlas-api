@@ -41,8 +41,13 @@ vi.mock("../../integrations/github.client.js", () => ({
   getFileContent: vi.fn(),
 }));
 
+// v2 — generateDocs now goes through `makeExtendedRoleCaller("docgen", ...)`
+// which returns a `(systemPrompt, userMessage) => Promise<string>` caller.
+// We mock the factory to return a single shared spy so existing assertions
+// like `not.toHaveBeenCalled()` keep working.
+const mockDocgenCaller = vi.hoisted(() => vi.fn());
 vi.mock("../../integrations/claude.client.js", () => ({
-  callClaudeExtended: vi.fn(),
+  makeExtendedRoleCaller: vi.fn(() => mockDocgenCaller),
   DOC_GENERATION_SYSTEM_PROMPT: "system-prompt",
   DOC_SECTION_PROMPTS: {
     overview: "describe overview",
@@ -57,7 +62,14 @@ vi.mock("../../integrations/claude.client.js", () => ({
     observability: "describe observability",
     known_limitations: "describe known limitations",
   },
-  modelForRole: vi.fn(() => "test-model"),
+}));
+// PrismaUsageRecorder is constructed but its `recordCall` is never invoked
+// here (the docgen-caller mock skips the underlying HTTP path).
+vi.mock("../../integrations/metered.js", () => ({
+  PrismaUsageRecorder: vi.fn(() => ({
+    checkQuota: vi.fn(),
+    recordCall: vi.fn(),
+  })),
 }));
 
 vi.mock("../../matching/persistMatchDecision.js", () => ({
@@ -74,7 +86,7 @@ import {
   getInstallationToken,
   getFileContent,
 } from "../../integrations/github.client.js";
-import { callClaudeExtended } from "../../integrations/claude.client.js";
+// v2 — direct callClaudeExtended import dropped; assertions use mockDocgenCaller.
 import { persistMatchDecision } from "../../matching/persistMatchDecision.js";
 import { process as runGenerateDocs } from "../../jobs/generateDocs.js";
 import type { Job } from "bullmq";
@@ -107,7 +119,7 @@ describe("generateDocs — M3/N6 routes system_generated signal through persistM
     (createPage as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "cf-page-99" });
     (getInstallationToken as ReturnType<typeof vi.fn>).mockResolvedValue("gh-token");
     (getFileContent as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("file not found"));
-    (callClaudeExtended as ReturnType<typeof vi.fn>).mockResolvedValue("<p>generated</p>");
+    mockDocgenCaller.mockResolvedValue("<p>generated</p>");
 
     (prisma.confluenceSpace.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
       id: "space-1",
@@ -312,7 +324,7 @@ describe("generateDocs — M3/N6 routes system_generated signal through persistM
       }),
     );
 
-    expect(callClaudeExtended).not.toHaveBeenCalled();
+    expect(mockDocgenCaller).not.toHaveBeenCalled();
     expect(createPage).not.toHaveBeenCalled();
     expect(persistMatchDecision).not.toHaveBeenCalled();
     // The dashboard surface (DocGeneration) is updated to failed with a
@@ -464,7 +476,7 @@ describe("generateDocs — M3/N6 routes system_generated signal through persistM
 
     // Worker bails before LLM / Confluence / engine work — the user's
     // re-attempt does nothing until the orphan row is cleared.
-    expect(callClaudeExtended).not.toHaveBeenCalled();
+    expect(mockDocgenCaller).not.toHaveBeenCalled();
     expect(createPage).not.toHaveBeenCalled();
     expect(persistMatchDecision).not.toHaveBeenCalled();
     expect(prisma.confluencePage.upsert).not.toHaveBeenCalled();

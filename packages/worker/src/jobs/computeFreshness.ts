@@ -21,6 +21,7 @@ import {
   type RelevantEventInput,
 } from "@antatlas/shared";
 import { SUMMARY_SYSTEM_PROMPT, makeRoleCaller } from "../integrations/claude.client.js";
+import { PrismaUsageRecorder } from "../integrations/metered.js";
 import {
   produceSummary,
   type EventEvidence,
@@ -97,6 +98,12 @@ export async function process(job: Job<ComputeFreshnessPayload>) {
 async function runCompute(job: Job<ComputeFreshnessPayload>) {
   const { orgId, pageIds, advanceSyncStage } = job.data;
   logger.info({ orgId, targeted: !!pageIds, advanceSyncStage }, "Starting freshness computation");
+
+  const callSummarizerClaude = makeRoleCaller("summarizer", {
+    orgId,
+    recorder: new PrismaUsageRecorder(prisma),
+    jobId: job.id,
+  });
 
   // P1 cancel (2026-05-14): mirror linkDocsToCode's gate. Only refresh-
   // chain computes (no pageIds OR advanceSyncStage=true) participate in
@@ -482,8 +489,9 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
         {
           // Win #15b — bind summarizer model at the DI edge via the
           // role-caller helper. produceSummary's DI signature stays
-          // model-agnostic (D/I principles).
-          callClaude: makeRoleCaller("summarizer"),
+          // model-agnostic (D/I principles). Now wraps a UsageRecorder
+          // closure so every call writes an AiUsageEvent row.
+          callClaude: callSummarizerClaude,
           systemPrompt: SUMMARY_SYSTEM_PROMPT,
           noLLMMode: cfg.noLLMMode,
           onLLMFailure: (err) =>

@@ -8,7 +8,10 @@ const mockPrisma = vi.hoisted(() => ({
     update: vi.fn(),
     count: vi.fn(),
   },
-  orgAuditEvent: { create: vi.fn().mockResolvedValue({ id: "ae-1" }) },
+  orgAuditEvent: {
+    create: vi.fn().mockResolvedValue({ id: "ae-1" }),
+    findMany: vi.fn().mockResolvedValue([]),
+  },
   // Stubs for unrelated routes that the test server still bootstraps.
   freshnessScore: { groupBy: vi.fn(), findMany: vi.fn(), count: vi.fn(), findFirst: vi.fn() },
   confluencePage: { findMany: vi.fn() },
@@ -72,6 +75,9 @@ describe("GET /api/v1/team/members", () => {
     mockPrisma.organization.findMany.mockResolvedValue([
       { ...MOCK_ORG, members: [{ role: "owner", joinedAt: new Date(), clerkUserId: MOCK_USER_ID }] },
     ]);
+    // v2 — default safe values; individual tests override as needed.
+    mockPrisma.organizationMember.count.mockResolvedValue(0);
+    mockPrisma.orgAuditEvent.findMany.mockResolvedValue([]);
   });
 
   it("returns 401 without auth", async () => {
@@ -113,6 +119,12 @@ describe("GET /api/v1/team/members", () => {
     const body = JSON.parse(res.body);
     expect(body.members).toHaveLength(3);
     expect(body.members[0]).toMatchObject({ clerkUserId: MOCK_USER_ID, role: "owner" });
+    // v2 — response now also exposes member-cap state for the dashboard.
+    expect(body).toMatchObject({
+      memberCap: 5,
+      pendingRejections: [],
+    });
+    expect(body.membersActive).toBeGreaterThanOrEqual(0);
     expect(mockPrisma.organizationMember.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { orgId: "org-1" },
@@ -124,10 +136,47 @@ describe("GET /api/v1/team/members", () => {
 
   it("returns an empty list when the org has no members (defensive — should never happen post-A1 backfill)", async () => {
     mockPrisma.organizationMember.findMany.mockResolvedValue([]);
+    mockPrisma.organizationMember.count.mockResolvedValue(0);
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({ method: "GET", url: "/api/v1/team/members" });
     expect(res.statusCode).toBe(200);
-    expect(JSON.parse(res.body)).toEqual({ members: [] });
+    const body = JSON.parse(res.body);
+    expect(body.members).toEqual([]);
+    expect(body.membersActive).toBe(0);
+    expect(body.memberCap).toBe(5);
+    expect(body.pendingRejections).toEqual([]);
+    await app.close();
+  });
+
+  it("surfaces recent cap-rejection audit rows as pendingRejections", async () => {
+    mockPrisma.organizationMember.findMany.mockResolvedValue([]);
+    mockPrisma.organizationMember.count.mockResolvedValue(5);
+    mockPrisma.orgAuditEvent.findMany.mockResolvedValue([
+      {
+        id: "ae-99",
+        createdAt: new Date("2026-05-25T10:00:00Z"),
+        metadata: { clerkUserId: "user_blocked", clerkOrgId: "clerk_x", memberCap: 5 },
+      },
+    ]);
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/team/members" });
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.pendingRejections).toEqual([
+      {
+        id: "ae-99",
+        rejectedAt: "2026-05-25T10:00:00.000Z",
+        clerkUserId: "user_blocked",
+      },
+    ]);
+    expect(mockPrisma.orgAuditEvent.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          action: "membership.rejected.cap",
+        }),
+        take: 10,
+      }),
+    );
     await app.close();
   });
 });

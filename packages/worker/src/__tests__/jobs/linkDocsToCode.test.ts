@@ -27,10 +27,19 @@ vi.mock("@prisma/client", () => {
   return { PrismaClient: vi.fn(() => mockPrisma) };
 });
 
+// v2 — linkDocsToCode now uses makeRoleCaller("linker", ...) which returns
+// a caller. The mock returns a shared spy so tests can assert "was the
+// linker invoked / not invoked" via mockLinkerCaller.
+const mockLinkerCaller = vi.hoisted(() => vi.fn());
 vi.mock("../../integrations/claude.client.js", () => ({
-  callClaude: vi.fn(),
+  makeRoleCaller: vi.fn(() => mockLinkerCaller),
   LINKING_SYSTEM_PROMPT: "link docs to code",
-  modelForRole: vi.fn(() => "test-model"),
+}));
+vi.mock("../../integrations/metered.js", () => ({
+  PrismaUsageRecorder: vi.fn(() => ({
+    checkQuota: vi.fn(),
+    recordCall: vi.fn(),
+  })),
 }));
 
 vi.mock("../../integrations/confluence.client.js", () => ({
@@ -47,7 +56,7 @@ vi.mock("../../config.js", () => ({
 }));
 
 import { PrismaClient } from "@prisma/client";
-import { callClaude } from "../../integrations/claude.client.js";
+// v2 — direct callClaude import dropped; assertions use mockLinkerCaller.
 import { getValidToken, getPageContent } from "../../integrations/confluence.client.js";
 import { Queue } from "bullmq";
 import { process } from "../../jobs/linkDocsToCode.js";
@@ -136,7 +145,7 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
 
     // None of the per-page work fires.
     expect(getPageContent).not.toHaveBeenCalled();
-    expect(callClaude).not.toHaveBeenCalled();
+    expect(mockLinkerCaller).not.toHaveBeenCalled();
     // Per-page DocCodeRef writes are skipped (the post-loop B5.10
     // orphan reaper still calls deleteMany with its own filter; that
     // path is unrelated and exercised by separate tests).
@@ -208,7 +217,7 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       pageRow({ id: "page-2", title: "my-service architecture", content: "no file paths" }),
     ]);
-    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(JSON.stringify({ links: [] }));
+    mockLinkerCaller.mockResolvedValue(JSON.stringify({ links: [] }));
 
     await process(makeJob({ orgId: "org-1" }));
 
@@ -226,13 +235,13 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       pageRow({ id: "page-3", title: "Quarterly Review", content: "irrelevant content" }),
     ]);
-    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(
+    mockLinkerCaller.mockResolvedValue(
       JSON.stringify({ links: [{ repoName: "my-service", filePaths: ["src/handler.ts"], confidence: 0.7 }] }),
     );
 
     await process(makeJob({ orgId: "org-1" }));
 
-    expect(callClaude).toHaveBeenCalled();
+    expect(mockLinkerCaller).toHaveBeenCalled();
     expect(prisma.docCodeRef.createMany).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.arrayContaining([
@@ -265,7 +274,7 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       pageRow({ id: "page-gen", title: "my-service architecture", content: "see src/handler.ts and github.com/acme/my-service" }),
     ]);
-    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(
+    mockLinkerCaller.mockResolvedValue(
       JSON.stringify({ links: [{ repoName: "my-service", filePaths: ["src/handler.ts"], confidence: 0.6 }] }),
     );
 
@@ -296,7 +305,7 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
       pageRow({ id: "page-b", title: "my-service ops", content: "see src/handler.ts again" }),
       pageRow({ id: "page-c", title: "my-service api", content: "see src/handler.ts once more" }),
     ]);
-    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(JSON.stringify({ links: [] }));
+    mockLinkerCaller.mockResolvedValue(JSON.stringify({ links: [] }));
 
     let insideTxDepth = 0;
     const perPageDeletesInsideTx: string[] = [];
@@ -342,7 +351,7 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       pageRow({ id: "page-atomic", title: "my-service architecture", content: "see src/handler.ts" }),
     ]);
-    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(JSON.stringify({ links: [] }));
+    mockLinkerCaller.mockResolvedValue(JSON.stringify({ links: [] }));
 
     // Track which $transaction call each per-page delete/create happened inside.
     // Filter on the pageId-shaped delete so the B5.10 orphan reaper (no pageId,
@@ -407,7 +416,7 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
 
     await process(makeJob({ orgId: "org-1" }));
 
-    expect(callClaude).not.toHaveBeenCalled();
+    expect(mockLinkerCaller).not.toHaveBeenCalled();
   });
 });
 
@@ -436,7 +445,7 @@ describe("linkDocsToCode job — new pipeline (DocCodeMatch + MatchSignal + Matc
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       pageRow({ id: "page-rn", title: "my-service architecture", content: "no file paths", docSourceId: "ds-rn" }),
     ]);
-    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(JSON.stringify({ links: [] }));
+    mockLinkerCaller.mockResolvedValue(JSON.stringify({ links: [] }));
 
     await process(makeJob({ orgId: "org-1" }));
 
@@ -456,7 +465,7 @@ describe("linkDocsToCode job — new pipeline (DocCodeMatch + MatchSignal + Matc
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       pageRow({ id: "page-llm", title: "Quarterly Review", content: "no code references whatsoever", docSourceId: "ds-llm" }),
     ]);
-    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(
+    mockLinkerCaller.mockResolvedValue(
       JSON.stringify({ links: [{ repoName: "my-service", filePaths: [], confidence: 1.0 }] }),
     );
 
@@ -479,7 +488,7 @@ describe("linkDocsToCode job — new pipeline (DocCodeMatch + MatchSignal + Matc
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       pageRow({ id: "page-u", title: "Off-topic", content: "irrelevant text", docSourceId: "ds-u" }),
     ]);
-    (callClaude as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("LLM unavailable"));
+    mockLinkerCaller.mockRejectedValue(new Error("LLM unavailable"));
 
     await process(makeJob({ orgId: "org-1" }));
 
@@ -538,7 +547,7 @@ describe("linkDocsToCode job — new pipeline (DocCodeMatch + MatchSignal + Matc
         docSourceId: "ds-spec",
       }),
     ]);
-    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(JSON.stringify({ links: [] }));
+    mockLinkerCaller.mockResolvedValue(JSON.stringify({ links: [] }));
 
     await process(makeJob({ orgId: "org-1" }));
 
@@ -566,7 +575,7 @@ describe("linkDocsToCode job — new pipeline (DocCodeMatch + MatchSignal + Matc
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       pageRow({ id: "page-co", title: "Ownership", content: "owned by @acme/my-service team", docSourceId: "ds-co" }),
     ]);
-    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(JSON.stringify({ links: [] }));
+    mockLinkerCaller.mockResolvedValue(JSON.stringify({ links: [] }));
 
     await process(makeJob({ orgId: "org-1" }));
 
@@ -623,7 +632,7 @@ describe("linkDocsToCode job — syncStage gate (B5.4)", () => {
     (getPageContent as ReturnType<typeof vi.fn>).mockImplementation(
       async (_cloudId: string, pageId: string) => bodyByConfluencePageId.get(pageId) ?? "",
     );
-    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(JSON.stringify({ links: [] }));
+    mockLinkerCaller.mockResolvedValue(JSON.stringify({ links: [] }));
   });
 
   it("org-wide success advances syncStage='computing' and dispatches a non-targeted compute", async () => {
@@ -892,7 +901,7 @@ describe("linkDocsToCode job — P2.10 no-LLM mode", () => {
 
     await process(makeJob({ orgId: "org-1" }));
 
-    expect(callClaude).not.toHaveBeenCalled();
+    expect(mockLinkerCaller).not.toHaveBeenCalled();
   });
 
   it("still calls Claude on a low-coverage page when noLLMMode is unset (default)", async () => {
@@ -902,10 +911,10 @@ describe("linkDocsToCode job — P2.10 no-LLM mode", () => {
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       pageRow({ id: "page-1", title: "Quarterly Review", content: "irrelevant" }),
     ]);
-    (callClaude as ReturnType<typeof vi.fn>).mockResolvedValue(JSON.stringify({ links: [] }));
+    mockLinkerCaller.mockResolvedValue(JSON.stringify({ links: [] }));
 
     await process(makeJob({ orgId: "org-1" }));
 
-    expect(callClaude).toHaveBeenCalledTimes(1);
+    expect(mockLinkerCaller).toHaveBeenCalledTimes(1);
   });
 });

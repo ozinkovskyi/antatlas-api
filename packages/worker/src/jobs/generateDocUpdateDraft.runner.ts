@@ -27,6 +27,7 @@ import {
   callClaudeExtendedWithUsage,
   modelForRole,
 } from "../integrations/claude.client.js";
+import { PrismaUsageRecorder } from "../integrations/metered.js";
 import {
   getValidToken,
   getPageContent,
@@ -89,19 +90,53 @@ export async function processProposalDraft(
   // proposals; complex ones get the default Sonnet 4.6 fallback. Reads
   // config each call so env overrides apply.
   const drafterDefaultModel = modelForRole("drafter");
+
+  // Load orgId once up front so the callClaude closure can record an
+  // AiUsageEvent per LLM call. Read-only single-row fetch; cheap. If
+  // the proposal is gone the orchestrator's loadProposalContext returns
+  // noop-not-found shortly after — no double error path here.
+  const proposalForOrg = await prisma.docUpdateProposal.findUnique({
+    where: { id: proposalId },
+    select: { orgId: true },
+  });
+  const recorderOrgId = proposalForOrg?.orgId ?? null;
+  const recorder = new PrismaUsageRecorder(prisma);
+
   const ctx = makeDrafterContext({
     prisma,
     fetcher: productionFetcher,
-    // A1 — switched to the *WithUsage variant so prompt-cache token totals
-    // flow into the orchestrator → writeRunLog → DrafterRunLog. The cache
-    // tag itself is set inside streamClaude on the system prompt.
-    callClaude: (system, user, maxTokens, model) =>
-      callClaudeExtendedWithUsage(
+    // A1 — *WithUsage variant so prompt-cache token totals flow into the
+    // orchestrator → writeRunLog → DrafterRunLog. The cache tag itself
+    // is set inside streamClaude on the system prompt. Commit 2 adds a
+    // parallel AiUsageEvent write per call for org-wide accounting;
+    // DrafterRunLog stays as the drafter-specific telemetry row.
+    callClaude: async (system, user, maxTokens, model) => {
+      const resolvedModel = model ?? drafterDefaultModel;
+      const result = await callClaudeExtendedWithUsage(
         system,
         user,
         maxTokens ?? 4096,
-        model ?? drafterDefaultModel,
-      ),
+        resolvedModel,
+      );
+      if (recorderOrgId) {
+        const role =
+          resolvedModel === config.LLM_DRAFTER_FAST_MODEL ? "drafter-fast" : "drafter";
+        await recorder.recordCall({
+          orgId: recorderOrgId,
+          role,
+          model: resolvedModel,
+          usage: result.usage,
+          // streamClaude doesn't expose the Anthropic message id today.
+          // Drafter orchestrator's (orgId, proposalId) DrafterRunLog
+          // already provides per-run uniqueness; retries hit the same
+          // outcome path and don't accumulate AiUsageEvent rows that
+          // would mislead cost reporting unless the API call truly ran.
+          anthropicMessageId: null,
+          jobId: job.id,
+        });
+      }
+      return result;
+    },
     ledger,
     now: () => new Date(),
     logger,

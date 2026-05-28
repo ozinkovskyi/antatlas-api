@@ -14,11 +14,11 @@ import {
 import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
 import { JOBS, decide, resolveFreshnessConfig } from "@antatlas/shared";
 import {
-  callClaudeExtended,
   DOC_GENERATION_SYSTEM_PROMPT,
   DOC_SECTION_PROMPTS,
-  modelForRole,
+  makeExtendedRoleCaller,
 } from "../integrations/claude.client.js";
+import { PrismaUsageRecorder } from "../integrations/metered.js";
 import { persistMatchDecision } from "../matching/persistMatchDecision.js";
 
 const prisma = new PrismaClient();
@@ -97,6 +97,12 @@ export async function process(job: Job<GenerateDocsPayload>) {
   // Callers must opt in with dryRun=false to actually write a page.
   const dryRun = job.data.dryRun !== false;
   logger.info({ orgId, spaceId, dryRun }, "Starting doc generation");
+
+  const callDocgenClaude = makeExtendedRoleCaller(
+    "docgen",
+    { orgId, recorder: new PrismaUsageRecorder(prisma), jobId: job.id },
+    4096,
+  );
 
   // P2.10 — refuse the entire job when the org has opted out of LLM
   // features. Generation IS the LLM; there is no deterministic fallback.
@@ -254,12 +260,12 @@ ${sourceMaterial}
 ${sectionPrompt}`;
 
         // Win #15b — doc-section generation is a "drafter"-class task (long
-        // structured XHTML output), so it reuses the drafter model.
-        const content = await callClaudeExtended(
+        // structured XHTML output), so it reuses the drafter model. Role
+        // tag "docgen" so AiUsageEvent breakdown counts it separately
+        // from the proposal-drafter for cost attribution.
+        const content = await callDocgenClaude(
           DOC_GENERATION_SYSTEM_PROMPT,
           userMessage,
-          4096,
-          modelForRole("drafter"),
         );
         sections.push(`<h1>${SECTION_TITLES[sectionKey]}</h1>\n${content}`);
 

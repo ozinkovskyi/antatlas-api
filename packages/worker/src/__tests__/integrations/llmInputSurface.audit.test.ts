@@ -19,10 +19,16 @@ import { join } from "node:path";
 
 const WORKER_SRC = join(__dirname, "..", "..");
 
-/** Count all callClaude(...)/callClaudeExtended(...) invocations across the
- *  worker src tree, excluding tests and the claude.client.ts implementation
- *  itself. Returns the set of (file, lineNumber) pairs so the test message
- *  surfaces exactly where new sites appeared. */
+/** Count all LLM-intent declarations across the worker src tree, excluding
+ *  tests and claude.client.ts itself. An "intent declaration" is either:
+ *    • a direct call to one of the Anthropic bridges
+ *      (callClaude / callClaudeExtended / *WithUsage variants), OR
+ *    • a metered-caller construction
+ *      (makeRoleCaller / makeExtendedRoleCaller — v2 audit-friendly seam).
+ *  Pure DI passthroughs (`ctx.callClaude(`, `opts.callClaude(`) are NOT
+ *  intent declarations — they forward whatever was bound upstream — so
+ *  they're excluded via lookbehind. Adding ONE intent site requires
+ *  updating EXPECTED_CALL_SITES and the A3 audit memo. */
 function listClaudeCallSites(): { file: string; line: number; snippet: string }[] {
   const results: { file: string; line: number; snippet: string }[] = [];
   const visit = (dir: string): void => {
@@ -39,12 +45,16 @@ function listClaudeCallSites(): { file: string; line: number; snippet: string }[
       const lines = text.split("\n");
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i]!;
-        // Skip pure-comment lines — they may mention callClaude in prose
-        // without being an actual invocation.
+        // Skip pure-comment lines.
         const trimmed = line.trim();
         if (trimmed.startsWith("//") || trimmed.startsWith("*")) continue;
-        // Match an INVOCATION ("(") but NOT an import or a parameter declaration.
-        if (/\b(callClaude|callClaudeExtended)\(/.test(line)) {
+        // (?<![.\w]) excludes ctx.callClaude / opts.callClaude / partial-name
+        // matches; only top-level module function invocations count.
+        if (
+          /(?<![.\w])(callClaudeWithUsage|callClaudeExtendedWithUsage|callClaude|callClaudeExtended|makeRoleCaller|makeExtendedRoleCaller)\(/.test(
+            line,
+          )
+        ) {
           results.push({ file: path, line: i + 1, snippet: trimmed });
         }
       }
@@ -54,13 +64,16 @@ function listClaudeCallSites(): { file: string; line: number; snippet: string }[
   return results;
 }
 
-// A3 audit (2026-05-13) enumerated exactly THREE call sites. B1 added the
-// fourth — the drafter — gated on docBodyToLLM:
-//   1. linkDocsToCode.ts:164                        — body to Claude (gated on noLLMMode)
-//   2. generateDocs.ts:255                          — source to Claude (gated on noLLMMode)
-//   3. freshnessSummary.ts:204                      — metadata only (gated on noLLMMode)
-//   4. generateDocUpdateDraft.ts:~268 (via ctx.callClaude) — body to Claude
-//                                                    (gated on docBodyToLLM + noLLMMode)
+// A3 audit (2026-05-13) enumerated three call sites. B1 added the drafter
+// (fourth). v2 (Commit 2 — usage accounting) consolidated all four sites
+// onto two seams — `makeRoleCaller` / `makeExtendedRoleCaller` for
+// linker/summarizer/docgen, and a `callClaudeExtendedWithUsage` closure
+// in the drafter runner. The intent-declaration count stays at FOUR:
+//   1. linkDocsToCode.ts        — makeRoleCaller("linker") (body to Claude, gated on noLLMMode)
+//   2. computeFreshness.ts      — makeRoleCaller("summarizer") (metadata only, gated on noLLMMode)
+//   3. generateDocs.ts          — makeExtendedRoleCaller("docgen") (source to Claude, gated on noLLMMode)
+//   4. generateDocUpdateDraft.runner.ts — callClaudeExtendedWithUsage closure
+//                                  (body to Claude, gated on docBodyToLLM + noLLMMode)
 //
 // If the count changes, update this constant AND the A3 audit memo:
 // antatlas-api/docs/audits/f1f2-llm-input-audit-2026-05.md

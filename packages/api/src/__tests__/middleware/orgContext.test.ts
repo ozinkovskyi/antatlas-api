@@ -54,6 +54,29 @@ const orgWithMember = (
 ) => ({
   ...org,
   members: member ? [member] : [],
+  // v2 — resolveOrgFull now includes OrganizationSettings; mocks return
+  // `null` for orgs without a settings row (resolver falls back to
+  // schema defaults via consumers' `?? DEFAULT`).
+  settings: null,
+});
+const expectedResolvedOrg = (org: typeof ORG_A) => ({ ...org, settings: null });
+// v2 — `include` shape the resolver passes to Prisma. Centralised so a
+// future field on either include doesn't require touching every test.
+const EXPECTED_MEMBER_INCLUDE = (userId: string) => ({
+  members: {
+    where: { clerkUserId: userId, deactivatedAt: null },
+    select: { role: true, joinedAt: true, clerkUserId: true },
+    take: 1,
+  },
+  settings: {
+    select: {
+      memberCap: true,
+      monthlyTokenQuota: true,
+      overageEnabled: true,
+      overageHardCapMultiplier: true,
+      pilotMode: true,
+    },
+  },
 });
 
 describe("resolveOrgFull (A3 membership-backed)", () => {
@@ -72,7 +95,7 @@ describe("resolveOrgFull (A3 membership-backed)", () => {
 
     expect(result).toEqual({
       status: "ok",
-      org: ORG_A,
+      org: expectedResolvedOrg(ORG_A),
       membership: { role: "owner", joinedAt: MEMBER_A_USER_1.joinedAt },
     });
     expect(mockPrisma.organization.findFirst).toHaveBeenCalledWith({
@@ -80,13 +103,7 @@ describe("resolveOrgFull (A3 membership-backed)", () => {
         clerkOrgId: "clerk_org_A",
         members: { some: { clerkUserId: "user-1", deactivatedAt: null } },
       },
-      include: {
-        members: {
-          where: { clerkUserId: "user-1", deactivatedAt: null },
-          select: { role: true, joinedAt: true, clerkUserId: true },
-          take: 1,
-        },
-      },
+      include: EXPECTED_MEMBER_INCLUDE("user-1"),
     });
   });
 
@@ -128,20 +145,14 @@ describe("resolveOrgFull (A3 membership-backed)", () => {
 
     expect(result).toEqual({
       status: "ok",
-      org: ORG_A,
+      org: expectedResolvedOrg(ORG_A),
       membership: { role: "owner", joinedAt: MEMBER_A_USER_1.joinedAt },
     });
     expect(mockPrisma.organization.findMany).toHaveBeenCalledWith({
       where: {
         members: { some: { clerkUserId: "user-1", deactivatedAt: null } },
       },
-      include: {
-        members: {
-          where: { clerkUserId: "user-1", deactivatedAt: null },
-          select: { role: true, joinedAt: true, clerkUserId: true },
-          take: 1,
-        },
-      },
+      include: EXPECTED_MEMBER_INCLUDE("user-1"),
       take: 2,
     });
   });
@@ -180,7 +191,7 @@ describe("resolveOrgFull (A3 membership-backed)", () => {
 
     expect(result.status).toBe("ok");
     if (result.status === "ok") {
-      expect(result.org).toEqual(ORG_A);
+      expect(result.org).toEqual(expectedResolvedOrg(ORG_A));
       expect(result.membership.role).toBe("owner");
     }
     expect(mockPrisma.organization.findFirst).not.toHaveBeenCalled();
@@ -196,7 +207,9 @@ describe("resolveOrg (soft-miss wrapper)", () => {
     mockPrisma.organization.findMany.mockResolvedValue([
       orgWithMember(ORG_A, MEMBER_A_USER_1),
     ]);
-    expect(await resolveOrg(makeRequest({ userId: "user-1" }))).toEqual(ORG_A);
+    expect(await resolveOrg(makeRequest({ userId: "user-1" }))).toEqual(
+      expectedResolvedOrg(ORG_A),
+    );
   });
 
   it("returns null on none", async () => {

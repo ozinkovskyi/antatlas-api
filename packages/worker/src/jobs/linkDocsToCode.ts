@@ -8,7 +8,8 @@ import {
   stripCodeFences,
   type LinkDocsToCodePayload,
 } from "@antatlas/shared";
-import { callClaude, LINKING_SYSTEM_PROMPT, modelForRole } from "../integrations/claude.client.js";
+import { LINKING_SYSTEM_PROMPT, makeRoleCaller } from "../integrations/claude.client.js";
+import { PrismaUsageRecorder } from "../integrations/metered.js";
 import { getValidToken, getPageContent } from "../integrations/confluence.client.js";
 import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
 import { collectDeterministicSignals, collectSpecSignals, llmLinksToSignalsWithDrops, type LLMLink, type SignalForPersistence, type SpecForCollect } from "../matching/collectSignals.js";
@@ -47,6 +48,12 @@ export async function process(job: Job<LinkDocsToCodePayload>) {
 async function runLink(job: Job<LinkDocsToCodePayload>) {
   const { orgId, pageIds, advanceSyncStage } = job.data;
   logger.info({ orgId, targeted: !!pageIds, advanceSyncStage }, "Starting doc-code linking");
+
+  const callLinkerClaude = makeRoleCaller("linker", {
+    orgId,
+    recorder: new PrismaUsageRecorder(prisma),
+    jobId: job.id,
+  });
 
   // P1 cancel (2026-05-14): only org-wide / advance-stage chains
   // participate in cooperative cancellation. Side-channel links (a
@@ -214,7 +221,7 @@ ${content.substring(0, 3000)}
 REPOSITORIES AND THEIR TOP-LEVEL STRUCTURE:
 ${repoSummary.map((r) => `- ${r.name}: ${r.topLevelDirs.join(", ")}`).join("\n")}
 `;
-        const llmResponse = await callClaude(LINKING_SYSTEM_PROMPT, userMessage, modelForRole("linker"));
+        const llmResponse = await callLinkerClaude(LINKING_SYSTEM_PROMPT, userMessage);
         // J2 — Claude sometimes wraps JSON in markdown fences (```json ... ```)
         // even when the system prompt asks for raw JSON. JSON.parse on the
         // wrapper throws and the page is silently skipped. Strip defensively.

@@ -1,5 +1,6 @@
 import { Agent } from "undici";
 import { config } from "../config.js";
+import type { UsageRecorder } from "./metered.js";
 
 const CLAUDE_API_URL = "https://api.anthropic.com/v1/messages";
 
@@ -19,7 +20,7 @@ const CLAUDE_API_URL = "https://api.anthropic.com/v1/messages";
 //         vars, fallbacks, or model strings.
 //   • D — high-level callers depend on the `modelForRole` abstraction;
 //         low-level config can change without touching them.
-export type LlmRole = "drafter" | "drafter-fast" | "linker" | "summarizer";
+export type LlmRole = "drafter" | "drafter-fast" | "linker" | "summarizer" | "docgen";
 
 const MODEL_RESOLVERS: Record<LlmRole, () => string> = {
   drafter: () => config.LLM_DRAFTER_MODEL,
@@ -28,6 +29,9 @@ const MODEL_RESOLVERS: Record<LlmRole, () => string> = {
   "drafter-fast": () => config.LLM_DRAFTER_FAST_MODEL,
   linker: () => config.LLM_LINKER_MODEL,
   summarizer: () => config.LLM_SUMMARIZER_MODEL,
+  // Doc-section generation is a "drafter-class" task today — same model,
+  // different role tag so AiUsageEvent breakdown counts it separately.
+  docgen: () => config.LLM_DRAFTER_MODEL,
 };
 
 /** Resolve the Anthropic model ID for a given LLM role. Reads from
@@ -36,16 +40,70 @@ export function modelForRole(role: LlmRole): string {
   return MODEL_RESOLVERS[role]();
 }
 
+/** Dependencies every metered caller needs. `orgId` scopes the audit
+ *  row + counter; `recorder` carries the (currently no-op) quota gate
+ *  + the AiUsageEvent / OrgUsageCounter write; `jobId` is optional
+ *  diagnostic context surfaced on the AiUsageEvent row. */
+export interface MakeRoleCallerOpts {
+  orgId: string;
+  recorder: UsageRecorder;
+  jobId?: string;
+}
+
 /** Partial-application helper: returns a `(system, user) => Promise<string>`
- *  with the model pre-bound for the given role. For DI sites whose injected
- *  signature is intentionally model-agnostic (e.g. produceSummary in
- *  freshnessSummary.ts), this lets the caller bind a role at the edge
- *  without introducing a new Claude call site outside this module. */
+ *  bound to a role + the metering recorder. Every call (a) hits checkQuota
+ *  pre-flight (no-op in Commit 2), then (b) writes an AiUsageEvent post-flight
+ *  with the real input/output/cache token counts and the Anthropic message id
+ *  for retry-safe idempotency. */
 export function makeRoleCaller(
   role: LlmRole,
+  opts: MakeRoleCallerOpts,
 ): (systemPrompt: string, userMessage: string) => Promise<string> {
-  return (systemPrompt, userMessage) =>
-    callClaude(systemPrompt, userMessage, modelForRole(role));
+  return async (systemPrompt, userMessage) => {
+    await opts.recorder.checkQuota(opts.orgId);
+    const model = modelForRole(role);
+    const result = await callClaudeWithUsage(systemPrompt, userMessage, model);
+    await opts.recorder.recordCall({
+      orgId: opts.orgId,
+      role,
+      model,
+      usage: result.usage,
+      anthropicMessageId: result.anthropicMessageId,
+      jobId: opts.jobId,
+    });
+    return result.text;
+  };
+}
+
+/** Stream-based variant for long generations (docgen, drafter-style).
+ *  Same accounting contract as `makeRoleCaller` but anthropicMessageId
+ *  is null — streamClaude doesn't surface it today. Stream-call dedup
+ *  via Anthropic id is a follow-up; drafter has its own per-hour ledger
+ *  + (orgId, title) DocGeneration uniqueness so blast radius is bounded. */
+export function makeExtendedRoleCaller(
+  role: LlmRole,
+  opts: MakeRoleCallerOpts,
+  maxTokens: number,
+): (systemPrompt: string, userMessage: string) => Promise<string> {
+  return async (systemPrompt, userMessage) => {
+    await opts.recorder.checkQuota(opts.orgId);
+    const model = modelForRole(role);
+    const { text, usage } = await callClaudeExtendedWithUsage(
+      systemPrompt,
+      userMessage,
+      maxTokens,
+      model,
+    );
+    await opts.recorder.recordCall({
+      orgId: opts.orgId,
+      role,
+      model,
+      usage,
+      anthropicMessageId: null,
+      jobId: opts.jobId,
+    });
+    return text;
+  };
 }
 
 /**
@@ -68,11 +126,28 @@ const extendedDispatcher = new Agent({
   bodyTimeout: EXTENDED_CLAUDE_TIMEOUT_MS,
 });
 
-export async function callClaude(
+/** Aggregate fields the metered recorder (Commit 2) needs from every
+ *  non-stream Claude call. `anthropicMessageId` is the response `id`
+ *  — UNIQUE-indexed on AiUsageEvent so BullMQ retries can't double-bill. */
+export interface CallClaudeResult {
+  text: string;
+  usage: {
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadInputTokens: number;
+    cacheCreationInputTokens: number;
+  };
+  anthropicMessageId: string | null;
+}
+
+/** Non-stream Claude call that exposes usage + response id alongside text.
+ *  The metered caller built in Commit 2 closes over this and writes an
+ *  AiUsageEvent post-call. New code should prefer this over `callClaude`. */
+export async function callClaudeWithUsage(
   systemPrompt: string,
   userMessage: string,
   model: string,
-): Promise<string> {
+): Promise<CallClaudeResult> {
   const resp = await fetch(CLAUDE_API_URL, {
     method: "POST",
     headers: {
@@ -98,9 +173,36 @@ export async function callClaude(
   }
 
   const data = (await resp.json()) as {
+    id?: string;
     content: Array<{ type: string; text: string }>;
+    usage?: {
+      input_tokens?: number;
+      output_tokens?: number;
+      cache_read_input_tokens?: number;
+      cache_creation_input_tokens?: number;
+    };
   };
-  return data.content[0]?.text ?? "";
+  return {
+    text: data.content[0]?.text ?? "",
+    usage: {
+      inputTokens: data.usage?.input_tokens ?? 0,
+      outputTokens: data.usage?.output_tokens ?? 0,
+      cacheReadInputTokens: data.usage?.cache_read_input_tokens ?? 0,
+      cacheCreationInputTokens: data.usage?.cache_creation_input_tokens ?? 0,
+    },
+    anthropicMessageId: data.id ?? null,
+  };
+}
+
+/** Text-only convenience wrapper. Preserved for existing callsites; new
+ *  code that needs usage/cost accounting should use `callClaudeWithUsage`. */
+export async function callClaude(
+  systemPrompt: string,
+  userMessage: string,
+  model: string,
+): Promise<string> {
+  const { text } = await callClaudeWithUsage(systemPrompt, userMessage, model);
+  return text;
 }
 
 // ---- Prompts ----

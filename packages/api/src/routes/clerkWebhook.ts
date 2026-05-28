@@ -181,7 +181,10 @@ export async function clerkWebhookRoutes(fastify: FastifyInstance) {
 
       const org = await prisma.organization.findUnique({
         where: { clerkOrgId },
-        select: { id: true },
+        select: {
+          id: true,
+          settings: { select: { memberCap: true } },
+        },
       });
       if (!org) {
         // No-op: the AntAtlas org for this Clerk org hasn't been provisioned
@@ -203,19 +206,65 @@ export async function clerkWebhookRoutes(fastify: FastifyInstance) {
         // in ADR-002 to avoid "10 Clerk admins → 10 Owners" sprawl.
         const clerkRole = event.data?.role;
         const antatlasRole = clerkRole === "admin" ? "Owner" : "Viewer";
+        const memberCap = org.settings?.memberCap ?? 5;
 
-        // Upsert with "update: { deactivatedAt: null }" so a re-add after a
-        // soft-delete reactivates the row in place. `role` is NOT touched on
-        // update — preserves any prior promotion to Approver/Owner if the
-        // member's .created event arrives after manual role assignment.
-        await prisma.organizationMember.upsert({
-          where: {
-            orgId_clerkUserId: { orgId: org.id, clerkUserId: clerkUserId! },
+        // v2 — member-cap gate. Count active members + upsert in a single
+        // Serializable transaction so two concurrent Clerk redeliveries
+        // can't both pass the count check and push the org over cap.
+        // The upsert's `update: { deactivatedAt: null }` path is the
+        // reactivation case — a re-add of a soft-deleted member doesn't
+        // grow the active count, so we let it through even at cap.
+        const result = await prisma.$transaction(
+          async (tx) => {
+            const existing = await tx.organizationMember.findUnique({
+              where: {
+                orgId_clerkUserId: { orgId: org.id, clerkUserId: clerkUserId! },
+              },
+              select: { id: true, deactivatedAt: true },
+            });
+            const isReactivation = existing !== null && existing.deactivatedAt !== null;
+            const isAlreadyActive = existing !== null && existing.deactivatedAt === null;
+
+            if (!isReactivation && !isAlreadyActive) {
+              const activeCount = await tx.organizationMember.count({
+                where: { orgId: org.id, deactivatedAt: null },
+              });
+              if (activeCount >= memberCap) {
+                await tx.orgAuditEvent.create({
+                  data: {
+                    orgId: org.id,
+                    userId: null,
+                    action: "membership.rejected.cap",
+                    entityType: "organization_member",
+                    entityId: null,
+                    metadata: {
+                      clerkOrgId,
+                      clerkUserId,
+                      clerkRole: clerkRole ?? null,
+                      memberCap,
+                      activeCount,
+                    },
+                  },
+                });
+                return { action: "rejected_member_cap" as const, memberCap, activeCount };
+              }
+            }
+
+            await tx.organizationMember.upsert({
+              where: {
+                orgId_clerkUserId: { orgId: org.id, clerkUserId: clerkUserId! },
+              },
+              create: { orgId: org.id, clerkUserId: clerkUserId!, role: antatlasRole },
+              // role NOT touched on update — preserves prior Owner/Approver
+              // promotion if .created arrives after manual role assignment.
+              update: { deactivatedAt: null },
+            });
+            return { action: "membership_upserted" as const };
           },
-          create: { orgId: org.id, clerkUserId: clerkUserId!, role: antatlasRole },
-          update: { deactivatedAt: null },
-        });
-        return reply.code(200).send({ received: true, action: "membership_upserted" });
+          { isolationLevel: "Serializable" },
+        );
+
+        return reply.code(200).send({ received: true, ...result });
       }
 
       // organizationMembership.deleted → soft delete. We don't physically

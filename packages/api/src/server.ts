@@ -21,6 +21,7 @@ import { proposalsRoutes } from "./routes/proposals.js";
 import { auditRoutes } from "./routes/audit.js";
 import { clerkWebhookRoutes } from "./routes/clerkWebhook.js";
 import { teamRoutes } from "./routes/team.js";
+import { usageRoutes } from "./routes/usage.js";
 
 export async function buildServer() {
   const fastify = Fastify({
@@ -76,6 +77,7 @@ export async function buildServer() {
   await fastify.register(auditRoutes);
   await fastify.register(clerkWebhookRoutes);
   await fastify.register(teamRoutes);
+  await fastify.register(usageRoutes);
 
   return fastify;
 }

@@ -54,6 +54,8 @@ model Organization {
   coverageGapDismissals        CoverageGapDismissal[]
   members                      OrganizationMember[]
   auditEvents                  OrgAuditEvent[]
+  aiUsageEvents                AiUsageEvent[]
+  usageCounters                OrgUsageCounter[]
 
   @@map("organizations")
 }
@@ -249,6 +251,25 @@ model OrganizationSettings {
   // year of activity available to the customer's compliance team without
   // unbounded growth. `null` = use default; `0` = keep forever.
   retainOrgAuditEventDays     Int?
+
+  // Pilot member cap. `pilotMode` is a boolean (not a tier string) so
+  // future tier-conditional code branches off an explicit flag, not a
+  // free-text column. Cap default 5 mirrors current Design Partner term;
+  // Owners on a paid tier flip pilotMode=false + raise memberCap manually.
+  pilotMode                   Boolean @default(true)
+  memberCap                   Int     @default(5)
+
+  // Monthly token quota — data captured in this PR via AiUsageEvent +
+  // OrgUsageCounter, but enforcement (block on exceed) ships in a
+  // follow-up PR gated on (a) reconciliation drift < 1% vs Anthropic
+  // invoice, (b) customer-facing usage panel in the dashboard. Until
+  // then these columns are read-only by reporting code.
+  // overageHardCapMultiplier: 2 means the absolute ceiling is 2× quota
+  // even when overageEnabled=true. Bill-shock guard.
+  monthlyTokenQuota           Int     @default(10000000)
+  overageEnabled              Boolean @default(false)
+  overageHardCapMultiplier    Int     @default(2)
+  overageRatePer1MMicros      Int     @default(5000000)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -1471,4 +1492,57 @@ model CoverageGapDismissal {
   @@unique([orgId, kind, subjectId])
   @@index([orgId, dismissedAt])
   @@map("coverage_gap_dismissals")
+}
+
+// ============================================================
+// AI USAGE ACCOUNTING (per-call audit + per-period counter)
+// ============================================================
+// One row per Claude call. `anthropicMessageId` is UNIQUE so BullMQ
+// retries / accidental double-recordCall cannot double-bill — the
+// recorder upserts on this column when present.
+//
+// `usdCostMicros` stores cost in micro-USD (1_000_000 = $1.00) as Int
+// to avoid float drift. Computed at write time from `packages/shared/
+// src/pricing.ts` PRICING table; estimated values (will diverge ±1-5%
+// from Anthropic's invoice). The reconciliation script gates the
+// follow-up enforcement PR on drift < 1%.
+model AiUsageEvent {
+  id                       String   @id @default(uuid())
+  orgId                    String
+  role                     String
+  model                    String
+  inputTokens              Int
+  outputTokens             Int
+  cacheReadInputTokens     Int      @default(0)
+  cacheCreationInputTokens Int      @default(0)
+  usdCostMicros            Int
+  anthropicMessageId       String?  @unique
+  jobId                    String?
+  createdAt                DateTime @default(now())
+
+  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, createdAt(sort: Desc)])
+  @@index([orgId, role, createdAt])
+  @@map("ai_usage_events")
+}
+
+// Denormalized hot counter — one row per (org, period). Period is the
+// first day of the UTC calendar month, computed by getCurrentPeriodStart()
+// in pricing.ts. checkQuota (follow-up PR) reads this row; recordCall
+// atomically upserts with `{increment: n}` so concurrent worker calls
+// can't race-double-count under the same period row.
+model OrgUsageCounter {
+  id              String   @id @default(uuid())
+  orgId           String
+  periodStart     DateTime
+  totalTokens     Int      @default(0)
+  totalCostMicros Int      @default(0)
+  callCount       Int      @default(0)
+  updatedAt       DateTime @updatedAt
+
+  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, periodStart])
+  @@map("org_usage_counters")
 }

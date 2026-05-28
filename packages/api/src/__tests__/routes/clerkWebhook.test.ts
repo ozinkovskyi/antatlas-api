@@ -35,7 +35,15 @@ const mockPrisma = vi.hoisted(() => ({
   organizationMember: {
     upsert: vi.fn(),
     updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+    findUnique: vi.fn().mockResolvedValue(null),
+    count: vi.fn().mockResolvedValue(0),
   },
+  orgAuditEvent: { create: vi.fn() },
+  // v2 — clerkWebhook wraps the membership upsert in a Serializable
+  // transaction. The mock passes the same `mockPrisma` as `tx` so the
+  // existing assertions on `mockPrisma.organizationMember.upsert` keep
+  // working unchanged.
+  $transaction: vi.fn(),
   processedWebhookEvent: {
     create: vi.fn().mockResolvedValue({ id: "pwe-1" }),
   },
@@ -108,10 +116,19 @@ describe("POST /api/v1/webhooks/clerk", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockConfig.CLERK_WEBHOOK_SECRET = WEBHOOK_SECRET;
-    mockPrisma.organization.findUnique.mockResolvedValue({ id: "antatlas-org-1" });
+    mockPrisma.organization.findUnique.mockResolvedValue({
+      id: "antatlas-org-1",
+      settings: { memberCap: 5 },
+    });
     mockPrisma.organizationMember.upsert.mockResolvedValue({});
     mockPrisma.organizationMember.updateMany.mockResolvedValue({ count: 1 });
+    mockPrisma.organizationMember.findUnique.mockResolvedValue(null);
+    mockPrisma.organizationMember.count.mockResolvedValue(0);
+    mockPrisma.orgAuditEvent.create.mockResolvedValue({});
     mockPrisma.processedWebhookEvent.create.mockResolvedValue({ id: "pwe-1" });
+    mockPrisma.$transaction.mockImplementation(
+      async (cb: (tx: unknown) => unknown) => cb(mockPrisma),
+    );
   });
 
   it("returns 503 when CLERK_WEBHOOK_SECRET is not set", async () => {
@@ -406,5 +423,109 @@ describe("POST /api/v1/webhooks/clerk", () => {
     } finally {
       await app.close();
     }
+  });
+
+  // v2 — member-cap surface tests. The 6th `.created` for an org at cap
+  // is rejected (200, no row, audit row), and a re-add of a soft-deleted
+  // member is allowed even at cap because the active count doesn't grow.
+  describe("member cap (5-seat pilot)", () => {
+    async function sendCreated(svixId: string) {
+      const app = await buildTestServer();
+      const body = makePayload("organizationMembership.created");
+      const ts = Math.floor(Date.now() / 1000);
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/v1/webhooks/clerk",
+        headers: {
+          "content-type": "application/json",
+          "svix-id": svixId,
+          "svix-timestamp": String(ts),
+          "svix-signature": signRequest(body, svixId, ts),
+        },
+        payload: body,
+      });
+      await app.close();
+      return res;
+    }
+
+    it("rejects 6th member at cap=5 with 200 + audit row + no upsert", async () => {
+      mockPrisma.organizationMember.findUnique.mockResolvedValue(null);
+      mockPrisma.organizationMember.count.mockResolvedValue(5);
+      const res = await sendCreated("msg_cap_6th");
+      expect(res.statusCode).toBe(200);
+      expect(JSON.parse(res.body)).toMatchObject({
+        received: true,
+        action: "rejected_member_cap",
+        memberCap: 5,
+        activeCount: 5,
+      });
+      expect(mockPrisma.organizationMember.upsert).not.toHaveBeenCalled();
+      expect(mockPrisma.orgAuditEvent.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            action: "membership.rejected.cap",
+            entityType: "organization_member",
+            metadata: expect.objectContaining({
+              clerkOrgId: ORG_ID,
+              clerkUserId: USER_ID,
+              memberCap: 5,
+              activeCount: 5,
+            }),
+          }),
+        }),
+      );
+    });
+
+    it("allows reactivation of a soft-deleted member even at cap=5", async () => {
+      mockPrisma.organizationMember.findUnique.mockResolvedValue({
+        id: "existing-member",
+        deactivatedAt: new Date(),
+      });
+      mockPrisma.organizationMember.count.mockResolvedValue(5);
+      const res = await sendCreated("msg_reactivate_at_cap");
+      expect(res.statusCode).toBe(200);
+      expect(JSON.parse(res.body).action).toBe("membership_upserted");
+      expect(mockPrisma.organizationMember.upsert).toHaveBeenCalledWith(
+        expect.objectContaining({ update: { deactivatedAt: null } }),
+      );
+      expect(mockPrisma.orgAuditEvent.create).not.toHaveBeenCalled();
+    });
+
+    it("allows the 5th member when current active count is 4", async () => {
+      mockPrisma.organizationMember.findUnique.mockResolvedValue(null);
+      mockPrisma.organizationMember.count.mockResolvedValue(4);
+      const res = await sendCreated("msg_under_cap");
+      expect(res.statusCode).toBe(200);
+      expect(JSON.parse(res.body).action).toBe("membership_upserted");
+      expect(mockPrisma.organizationMember.upsert).toHaveBeenCalled();
+      expect(mockPrisma.orgAuditEvent.create).not.toHaveBeenCalled();
+    });
+
+    it("is a no-op (no audit, no upsert duplication) when member is already active", async () => {
+      mockPrisma.organizationMember.findUnique.mockResolvedValue({
+        id: "existing-member",
+        deactivatedAt: null,
+      });
+      mockPrisma.organizationMember.count.mockResolvedValue(5);
+      const res = await sendCreated("msg_already_active");
+      expect(res.statusCode).toBe(200);
+      // No cap-check path; we go straight to upsert (idempotent for active).
+      expect(mockPrisma.organizationMember.upsert).toHaveBeenCalled();
+      expect(mockPrisma.orgAuditEvent.create).not.toHaveBeenCalled();
+    });
+
+    it("uses the org's settings.memberCap, not the default fallback", async () => {
+      mockPrisma.organization.findUnique.mockResolvedValue({
+        id: "antatlas-org-1",
+        settings: { memberCap: 2 },
+      });
+      mockPrisma.organizationMember.findUnique.mockResolvedValue(null);
+      mockPrisma.organizationMember.count.mockResolvedValue(2);
+      const res = await sendCreated("msg_custom_cap");
+      expect(res.statusCode).toBe(200);
+      const body = JSON.parse(res.body);
+      expect(body.action).toBe("rejected_member_cap");
+      expect(body.memberCap).toBe(2);
+    });
   });
 });
