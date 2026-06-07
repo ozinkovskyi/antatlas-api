@@ -194,6 +194,18 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
     // deleted has its FK set to null but keeps its status — without this orphan
     // check, computeFreshness would emit "fresh" (T10 regression).
     // Pages without a docSource cannot participate in the new freshness model at all.
+    // ATL-031 audit (2026-06-07): DocCodeMatch has
+    // `@@unique([orgId, docSourceId])` (schema.prisma:863), so at most
+    // one row can exist per (orgId, docSourceId) pair — `findFirst` +
+    // `orderBy: decidedAt desc` is defensive scaffolding from before
+    // the constraint landed; the orderBy is meaningless against a
+    // 1-row set. NOT refactored to `findUnique` because a sibling
+    // call to `docCodeMatch.findUnique({ where: { id } })` in
+    // `maybeCreateProposal` shares the same mock surface in tests —
+    // keeping `findFirst` here preserves the test-mock segregation.
+    // Audit SQL: `SELECT orgId, docSourceId, COUNT(*) FROM
+    // doc_code_matches GROUP BY orgId, docSourceId HAVING COUNT(*) >
+    // 1` — must always return 0 rows.
     const match = page.docSourceId
       ? await prisma.docCodeMatch.findFirst({
           where: { orgId, docSourceId: page.docSourceId },
