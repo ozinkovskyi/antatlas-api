@@ -58,3 +58,7 @@ export type * from "./types/db.js";
 export type * from "./types/github.js";
 export type * from "./types/confluence.js";
 export type * from "./types/jobs.js";
+
+// Logging (ATL-014) — shared pino factory + redact rules + per-request
+// context primitives. Imported by api, worker, future mcp per ADR-005.
+export * from "./logging/index.js";

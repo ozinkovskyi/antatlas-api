@@ -12,6 +12,7 @@ import {
 } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
 import { requireRole } from "../middleware/requireRole.js";
+import { withParentRequestId } from "../plugins/observability.js";
 import { confluenceQueue, githubQueue, freshnessQueue, validateIngestReposPayload } from "../services/queue.service.js";
 import { recordAuditEvent } from "../lib/audit.js";
 
@@ -864,7 +865,10 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         });
       }
 
-      await confluenceQueue.add(JOBS.INGEST_CONFLUENCE, { orgId: request.org.id });
+      await confluenceQueue.add(
+        JOBS.INGEST_CONFLUENCE,
+        withParentRequestId({ orgId: request.org.id }, request),
+      );
 
       // S1.1 — Refresh = full refresh. Also enqueue GitHub ingest so a
       // user click pulls new commits, not just Confluence pages. Skip

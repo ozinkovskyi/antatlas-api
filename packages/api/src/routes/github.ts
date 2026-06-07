@@ -18,6 +18,7 @@ import {
 } from "../services/queue.service.js";
 import { orgContext, resolveOrg } from "../middleware/orgContext.js";
 import { requireRole } from "../middleware/requireRole.js";
+import { withParentRequestId } from "../plugins/observability.js";
 import { recordAuditEvent } from "../lib/audit.js";
 import type {
   GitHubInstallationPayload,
@@ -543,15 +544,21 @@ export async function githubRoutes(fastify: FastifyInstance) {
         });
 
         if (repo) {
-          await webhookQueue.add(JOBS.PROCESS_PR_WEBHOOK, {
-            orgId: repo.orgId,
-            repoId: repo.id,
-            prNumber: prPayload.number,
-            prTitle: prPayload.pull_request.title,
-            prAuthor: prPayload.pull_request.user.login,
-            mergedAt: prPayload.pull_request.merged_at!,
-            changedFiles: [], // worker fetches the actual files
-          });
+          await webhookQueue.add(
+            JOBS.PROCESS_PR_WEBHOOK,
+            withParentRequestId(
+              {
+                orgId: repo.orgId,
+                repoId: repo.id,
+                prNumber: prPayload.number,
+                prTitle: prPayload.pull_request.title,
+                prAuthor: prPayload.pull_request.user.login,
+                mergedAt: prPayload.pull_request.merged_at!,
+                changedFiles: [], // worker fetches the actual files
+              },
+              request,
+            ),
+          );
           fastify.log.info(
             { prNumber: prPayload.number, repoFullName: prPayload.repository.full_name },
             "PR merge queued for processing",

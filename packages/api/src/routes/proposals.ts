@@ -17,6 +17,7 @@ import {
 } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
 import { requireRole } from "../middleware/requireRole.js";
+import { withParentRequestId } from "../plugins/observability.js";
 import { config } from "../config.js";
 import { llmQueue } from "../services/queue.service.js";
 import { resolveClerkUsers } from "../services/clerkUsers.service.js";
@@ -521,10 +522,16 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
         );
         if (writebackEnabled) {
           try {
-            await llmQueue.add(JOBS.WRITE_PROPOSAL_DRAFT_TO_CONFLUENCE, {
-              orgId: request.org.id,
-              proposalId: proposal.id,
-            } satisfies WriteProposalDraftToConfluencePayload);
+            await llmQueue.add(
+              JOBS.WRITE_PROPOSAL_DRAFT_TO_CONFLUENCE,
+              withParentRequestId(
+                {
+                  orgId: request.org.id,
+                  proposalId: proposal.id,
+                } satisfies WriteProposalDraftToConfluencePayload,
+                request,
+              ),
+            );
           } catch (err) {
             // Enqueue failure: roll the flip back so the UI doesn't show
             // a stuck spinner. The reaper would catch it eventually, but

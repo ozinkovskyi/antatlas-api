@@ -1,10 +1,12 @@
 import Fastify from "fastify";
 import { clerkPlugin } from "@clerk/fastify";
 import rateLimit from "@fastify/rate-limit";
+import { createLogger } from "@antatlas/shared";
 import { config } from "./config.js";
 import { corsPlugin } from "./plugins/cors.js";
 import { authPlugin } from "./plugins/auth.js";
 import { errorHandlerPlugin } from "./plugins/errorHandler.js";
+import { observabilityPlugin } from "./plugins/observability.js";
 import { healthRoutes } from "./routes/health.js";
 import { meRoutes } from "./routes/me.js";
 import { orgsRoutes } from "./routes/orgs.js";
@@ -26,15 +28,18 @@ import { usageEventsRoutes } from "./routes/usageEvents.js";
 import { featureTogglesRoutes } from "./routes/featureToggles.js";
 
 export async function buildServer() {
+  // ATL-014 — Fastify v5 expects a pre-instantiated logger under
+  // `loggerInstance` (passing it via `logger:` is rejected at runtime).
+  // The shared factory keeps redaction + base bindings in one place.
   const fastify = Fastify({
-    logger: {
-      level: process.env.NODE_ENV === "production" ? "info" : "debug",
-      transport:
-        process.env.NODE_ENV !== "production"
-          ? { target: "pino-pretty", options: { colorize: true } }
-          : undefined,
-    },
+    loggerInstance: createLogger("api"),
   });
+
+  // ATL-014 — observability hook fires BEFORE auth so /health and
+  // webhook receivers still get a requestId. Auth / orgContext run on
+  // scoped routes downstream and decorate request.userId / request.org
+  // before the onResponse hook reads them.
+  await fastify.register(observabilityPlugin);
 
   // Plugins — clerkPlugin must be registered before authPlugin
   await fastify.register(corsPlugin);
