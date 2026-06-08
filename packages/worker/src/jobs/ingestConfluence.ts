@@ -17,6 +17,7 @@ import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
 import { persistMatchDecision } from "../matching/persistMatchDecision.js";
 import { createHash } from "node:crypto";
 import { baseLogger, sharedLogger } from "../lib/logger.js";
+import { wrapWithLifecycle } from "../lib/wrapWithLifecycle.js";
 
 const prisma = new PrismaClient();
 const logger = baseLogger("ingestConfluence");
@@ -42,7 +43,16 @@ type PartialError =
   | { kind: "space_list_pages"; spaceKey: string; spaceId: string; message: string }
   | { kind: "page_content_fetch"; pageId: string; spaceKey: string; message: string };
 
-export async function process(job: Job<IngestConfluencePayload>) {
+export async function process(job: Job<IngestConfluencePayload>): Promise<unknown> {
+  // ATL-057 — defensive safety net. If the handler throws AFTER the
+  // API-side RefreshLifecycle.start() created the sync_jobs row,
+  // wrapWithLifecycle catches the throw and calls finish(failed) so
+  // the UI doesn't see a row stuck at status='active' forever.
+  // Side-channel runs (no syncJobId in payload) skip the bookkeeping.
+  return await wrapWithLifecycle(job, () => processImpl(job));
+}
+
+async function processImpl(job: Job<IngestConfluencePayload>) {
   const logger = sharedLogger("ingestConfluence", job);
   // ATL-016 — validate payload shape at the consumer entry.
   IngestConfluencePayloadSchema.parse(job.data);

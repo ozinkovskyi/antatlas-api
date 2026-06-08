@@ -1016,6 +1016,7 @@ describe("POST /api/v1/freshness/refresh", () => {
     expect(queueMocks.confluenceQueueAdd).toHaveBeenCalledTimes(1);
     expect(queueMocks.confluenceQueueAdd.mock.calls[0]?.[1]).toEqual({
       orgId: "org-1",
+      syncJobId: "new-sync-job-id",
       parentRequestId: null,
     });
     expect(queueMocks.githubQueueAdd).toHaveBeenCalledTimes(1);

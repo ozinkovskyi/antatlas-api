@@ -867,7 +867,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
       await enqueue(
         confluenceQueue,
         JOBS.INGEST_CONFLUENCE,
-        { orgId: request.org.id },
+        { orgId: request.org.id, syncJobId },
         { request },
       );
 
