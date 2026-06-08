@@ -690,9 +690,18 @@ model TrailEvent {
 model SyncJob {
   id          String    @id @default(uuid())
   orgId       String
-  scope       String // "org" or "repo"
+  scope       String // "org" | "github" | "confluence" (+ legacy "repo")
   repoId      String? // null for org-wide sync
-  status      String    @default("active") // active | done | failed
+  status      String    @default("active") // active | done | cancelled | dropped | failed
+  // ATL-055 — workers write the in-flight stage here as they progress
+  // through ingesting → linking → computing. Nullable so older rows
+  // without a stage value keep their existing semantics (status drives
+  // the projection in RefreshLifecycle.getStatus()).
+  stage       String?
+  // ATL-055 — cancel signal moves from ConfluenceConnection.syncCancelRequestedAt
+  // (dropped in ATL-058) to here. Worker reads at chunk boundaries; if
+  // non-null, finish(syncJobId, "cancelled") before next chunk.
+  cancelRequestedAt DateTime?
   progress    Int       @default(0) // 0–100
   error       String?
   startedAt   DateTime  @default(now())
@@ -701,6 +710,12 @@ model SyncJob {
   org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
 
   @@index([orgId, status])
+  // Partial unique index added via raw SQL in the migration — Prisma
+  // schema syntax doesn't express WHERE clauses on indexes. See
+  // `migrations/<ts>_add_sync_job_stage_cancel/migration.sql` for the
+  // `CREATE UNIQUE INDEX … WHERE status = 'active'` statement. The
+  // index makes start() atomic: concurrent claims race at INSERT, the
+  // loser sees P2002 and gets AlreadyRunningError carrying the winner.
   @@map("sync_jobs")
 }
 

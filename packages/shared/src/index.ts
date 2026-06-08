@@ -48,6 +48,12 @@ export * from "./sync/reapStuckSyncs.js";
 export * from "./sync/reapStuckProposals.js";
 export * from "./sync/reapRetention.js";
 
+// Refresh lifecycle (ADR-006 / ATL-055) — single owner of refresh
+// chain state. Reads + writes `sync_jobs` only; ConfluenceConnection.sync*
+// columns are dropped in ATL-058. Routes (ATL-056) and workers (ATL-057)
+// migrate to call this module.
+export * from "./refresh/index.js";
+
 // Integrations (C1 — moved from worker so API and worker share one client)
 export * from "./integrations/withEphemeralFetch.js";
 export * from "./integrations/confluence.client.js";
