@@ -1,6 +1,6 @@
 import { Worker, type Job, type Queue } from "bullmq";
 import { PrismaClient } from "@prisma/client";
-import { JOBS, QUEUES, reapStuckSyncs, reapStuckSyncJobs, reapStuckProposals } from "@antatlas/shared";
+import { JOBS, QUEUES, reapStuckSyncs, reapStuckSyncJobs, reapStuckProposals, runReaperLoop } from "@antatlas/shared";
 import { baseLogger } from "./lib/logger.js";
 import {
   connection,
@@ -131,6 +131,17 @@ await assertSoleWorker(singletonRedis, logger);
     await startupPrisma.$disconnect().catch(() => {});
   }
 }
+
+// Periodic reaper: sweeps every 60s with a 5min staleness threshold so
+// a zombie chain auto-clears within ~6 min instead of requiring a
+// worker restart. Survives via setInterval (process-scoped — no BullMQ
+// scheduler debris). The startup sweep above handles the boot-time
+// catch-up; this loop handles the steady state.
+const reaperPrisma = new PrismaClient();
+runReaperLoop(reaperPrisma, {
+  onSweep: (r) => logger.warn(r, "Periodic reaper swept stuck state"),
+  onError: (err) => logger.error({ err }, "Periodic reaper iteration failed"),
+});
 
 // GitHub ingestion handles INGEST_REPOS, EXTRACT_DEPENDENCIES, and
 // EXTRACT_SPEC_DIFF (P1.3b). All require GitHub API access; concurrency is

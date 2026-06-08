@@ -939,9 +939,12 @@ describe("POST /api/v1/freshness/refresh", () => {
   });
 
   it("T11: takes over a stuck in-flight sync after TTL — claim guard's OR branch fires", async () => {
-    // Simulate: a previous worker crashed mid-flight 45 minutes ago. The TTL branch in the
-    // claim's where clause (syncStage in_flight AND syncStartedAt < now - 30m) lets a new
-    // refresh succeed instead of being permanently blocked.
+    // Simulate: a previous worker crashed mid-flight past the TTL. The
+    // TTL branch in the claim's where clause (syncStage in_flight AND
+    // syncStartedAt < now - STUCK_SYNC_AFTER_MS) lets a new refresh
+    // succeed instead of being permanently blocked. Threshold was 30min
+    // pre-2026-06-08; tightened to 5min so a real worker crash auto-
+    // recovers an order of magnitude faster.
     mockPrisma.confluenceConnection.findUnique.mockResolvedValue({ id: "cc-1" });
     mockPrisma.confluenceConnection.updateMany.mockResolvedValue({ count: 1 });
 
@@ -950,12 +953,11 @@ describe("POST /api/v1/freshness/refresh", () => {
 
     expect(res.statusCode).toBe(202);
     expect(JSON.parse(res.body).status).toBe("refresh_started");
-    // The OR clause's stale-takeover predicate compares syncStartedAt to ~30 min ago.
     const call = mockPrisma.confluenceConnection.updateMany.mock.calls[0]?.[0];
     const cutoff: Date = call.where.OR[1].syncStartedAt.lt;
     const elapsedMs = Date.now() - cutoff.getTime();
-    expect(elapsedMs).toBeGreaterThanOrEqual(30 * 60 * 1000 - 1000);
-    expect(elapsedMs).toBeLessThanOrEqual(30 * 60 * 1000 + 1000);
+    expect(elapsedMs).toBeGreaterThanOrEqual(5 * 60 * 1000 - 1000);
+    expect(elapsedMs).toBeLessThanOrEqual(5 * 60 * 1000 + 1000);
     await app.close();
   });
 
@@ -1218,6 +1220,8 @@ describe("POST /api/v1/freshness/refresh/cancel", () => {
       syncStage: "ingesting",
       syncCancelRequestedAt: null,
     });
+    // Reconciliation guard expects a live sync_job — return one.
+    mockPrisma.syncJob.findFirst.mockResolvedValue({ id: "sj-live" });
     mockPrisma.confluenceConnection.update.mockResolvedValue({});
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
@@ -1231,6 +1235,33 @@ describe("POST /api/v1/freshness/refresh/cancel", () => {
     await app.close();
   });
 
+  it("reconciles a zombie chain (syncStage in_flight, no live sync_job) by resetting stage to dropped", async () => {
+    // The bug this guards against: API + worker disagreed and
+    // ConfluenceConnection.syncStage said "ingesting" even though no
+    // chain was running. Pre-fix, Cancel would set
+    // syncCancelRequestedAt → no worker to read it → UI pinned in
+    // "Cancelling…" forever. Reconciliation resets stage synchronously
+    // so the user's click visibly clears stuck state.
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({
+      id: "cc-1",
+      syncStage: "ingesting",
+      syncCancelRequestedAt: null,
+    });
+    mockPrisma.syncJob.findFirst.mockResolvedValue(null); // No live work.
+    mockPrisma.confluenceConnection.update.mockResolvedValue({});
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "POST", url: "/api/v1/freshness/refresh/cancel" });
+
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body).status).toBe("reconciled");
+    const call = mockPrisma.confluenceConnection.update.mock.calls[0]?.[0];
+    expect(call.data.syncStage).toBe("dropped");
+    expect(call.data.syncCancelRequestedAt).toBeNull();
+    expect(call.data.syncFinishedAt).toBeInstanceOf(Date);
+    await app.close();
+  });
+
   it("is idempotent — already_requested when a cancel was already set", async () => {
     const prevRequestedAt = new Date("2026-05-14T10:30:00Z");
     mockPrisma.confluenceConnection.findUnique.mockResolvedValue({
@@ -1238,6 +1269,7 @@ describe("POST /api/v1/freshness/refresh/cancel", () => {
       syncStage: "linking",
       syncCancelRequestedAt: prevRequestedAt,
     });
+    mockPrisma.syncJob.findFirst.mockResolvedValue({ id: "sj-live" });
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({ method: "POST", url: "/api/v1/freshness/refresh/cancel" });

@@ -1,7 +1,8 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   reapStuckSyncs,
   reapStuckSyncJobs,
+  runReaperLoop,
   STUCK_SYNC_AFTER_MS,
   STUCK_SYNC_JOB_AFTER_MS,
 } from "../sync/reapStuckSyncs.js";
@@ -40,13 +41,19 @@ describe("reapStuckSyncs", () => {
     expect(elapsedMs).toBeLessThanOrEqual(STUCK_SYNC_AFTER_MS + 1000);
   });
 
-  it("marks reaped rows as done with an explanatory error and a finish timestamp", async () => {
+  it("marks reaped rows as dropped, clears cancel signal, and stamps an explanatory error", async () => {
     const { prisma, updateMany } = fakePrisma({ count: 3 });
     await reapStuckSyncs(prisma);
     const call = updateMany.mock.calls[0]![0];
-    expect(call.data.syncStage).toBe("done");
+    expect(call.data.syncStage).toBe("dropped");
     expect(call.data.syncError).toMatch(/abandoned/i);
     expect(call.data.syncFinishedAt).toBeInstanceOf(Date);
+    // Critical: a zombie chain leaves syncCancelRequestedAt set after a
+    // user clicks Cancel — without this clear, the UI pins
+    // "Cancelling…" forever because the predicate is
+    // `syncStage in_flight && syncCancelRequestedAt != null`. Clearing
+    // both fields is what makes the reaper actually un-stick the UI.
+    expect(call.data.syncCancelRequestedAt).toBeNull();
   });
 
   it("returns the number of rows reaped from updateMany.count", async () => {
@@ -131,5 +138,80 @@ describe("reapStuckSyncJobs (P3.B.4)", () => {
     const call = updateMany.mock.calls[0]![0];
     expect(call.where.status).toBe("active");
     expect(Object.keys(call.where).sort()).toEqual(["startedAt", "status"]);
+  });
+});
+
+describe("runReaperLoop", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function combinedFakePrisma(cfCount: number, sjCount: number) {
+    const cfUpdate = vi.fn().mockResolvedValue({ count: cfCount });
+    const sjUpdate = vi.fn().mockResolvedValue({ count: sjCount });
+    const prisma = {
+      confluenceConnection: { updateMany: cfUpdate },
+      syncJob: { updateMany: sjUpdate },
+    } as unknown as PrismaClient;
+    return { prisma, cfUpdate, sjUpdate };
+  }
+
+  it("calls both reapers on every tick", async () => {
+    const { prisma, cfUpdate, sjUpdate } = combinedFakePrisma(0, 0);
+    const stop = runReaperLoop(prisma, { intervalMs: 1000 });
+    await vi.advanceTimersByTimeAsync(3500);
+    expect(cfUpdate).toHaveBeenCalledTimes(3);
+    expect(sjUpdate).toHaveBeenCalledTimes(3);
+    stop();
+  });
+
+  it("fires onSweep ONLY when at least one row was reaped", async () => {
+    const { prisma } = combinedFakePrisma(0, 0);
+    const onSweep = vi.fn();
+    const stop = runReaperLoop(prisma, { intervalMs: 1000, onSweep });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(onSweep).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("fires onSweep when reaper finds zombies", async () => {
+    const { prisma } = combinedFakePrisma(2, 0);
+    const onSweep = vi.fn();
+    const stop = runReaperLoop(prisma, { intervalMs: 1000, onSweep });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(onSweep).toHaveBeenCalledWith({ confluenceReaped: 2, syncJobReaped: 0 });
+    stop();
+  });
+
+  it("isolates errors per-tick so one DB failure doesn't kill the loop", async () => {
+    const cfUpdate = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("transient pg error"))
+      .mockResolvedValue({ count: 0 });
+    const sjUpdate = vi.fn().mockResolvedValue({ count: 0 });
+    const prisma = {
+      confluenceConnection: { updateMany: cfUpdate },
+      syncJob: { updateMany: sjUpdate },
+    } as unknown as PrismaClient;
+    const onError = vi.fn();
+    const stop = runReaperLoop(prisma, { intervalMs: 1000, onError });
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(onError).toHaveBeenCalledTimes(1);
+    // Subsequent tick still ran — loop did not die.
+    expect(cfUpdate).toHaveBeenCalledTimes(2);
+    stop();
+  });
+
+  it("stop() prevents further ticks", async () => {
+    const { prisma, cfUpdate } = combinedFakePrisma(0, 0);
+    const stop = runReaperLoop(prisma, { intervalMs: 1000 });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(cfUpdate).toHaveBeenCalledTimes(1);
+    stop();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(cfUpdate).toHaveBeenCalledTimes(1);
   });
 });

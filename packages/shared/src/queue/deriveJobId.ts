@@ -63,7 +63,22 @@ export type JobIdIdentity =
   // Retention reaper — daily bucket.
   | { jobName: typeof JOBS.REAP_RETENTION;                      tick: number };
 
+// BullMQ 5.x rejects custom jobIds containing `:` at runtime (see header
+// note). Caller-supplied identity fields (triggerJobId, alertHash,
+// eventId, deliveryId) could still carry `:` and slip through the
+// formula concatenation — sanitize at the boundary so a single rogue
+// caller can't blank-page the chain again. Replace each `:` with `_`
+// after composition. Deterministic 1:1 mapping → dedup semantics
+// preserved.
+function sanitizeJobId(s: string): string {
+  return s.includes(":") ? s.replace(/:/g, "_") : s;
+}
+
 export function deriveJobId(id: JobIdIdentity): string {
+  return sanitizeJobId(deriveJobIdRaw(id));
+}
+
+function deriveJobIdRaw(id: JobIdIdentity): string {
   switch (id.jobName) {
     case JOBS.PROCESS_PUSH_EVENT:
       return `push_${id.deliveryId}`;

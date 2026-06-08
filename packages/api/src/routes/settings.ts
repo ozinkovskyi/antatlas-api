@@ -571,22 +571,12 @@ export async function settingsRoutes(fastify: FastifyInstance) {
           syncJobId: syncJob.id,
         };
         validateIngestReposPayload(enqueuePayload);
-        await enqueue(githubQueue, JOBS.INGEST_REPOS, enqueuePayload, {
-          request,
-          opts: {
-            jobId: deriveJobId({ jobName: JOBS.INGEST_REPOS, orgId: request.org.id }),
-          },
-        });
+        await enqueue(githubQueue, JOBS.INGEST_REPOS, enqueuePayload, { request });
         jobs.push("github_ingestion");
       }
 
       if (confluence) {
-        await enqueue(confluenceQueue, JOBS.INGEST_CONFLUENCE, { orgId: request.org.id }, {
-          request,
-          opts: {
-            jobId: deriveJobId({ jobName: JOBS.INGEST_CONFLUENCE, orgId: request.org.id }),
-          },
-        });
+        await enqueue(confluenceQueue, JOBS.INGEST_CONFLUENCE, { orgId: request.org.id }, { request });
         jobs.push("confluence_ingestion");
       }
 

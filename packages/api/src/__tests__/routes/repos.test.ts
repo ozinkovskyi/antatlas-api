@@ -396,10 +396,12 @@ describe("POST /api/v1/repos/:id/sync", () => {
 
     expect(res.statusCode).toBe(202);
     expect(JSON.parse(res.body).status).toBe("sync_started");
+    // No opts.jobId — INGEST_REPOS uses auto-uuid + orgLock for
+    // serialization. Deterministic jobId removed 2026-06-08 (24h
+    // removeOnComplete.age was not a dedup TTL).
     expect(mockQueueAdd).toHaveBeenCalledWith(
       "ingest-repos",
       expect.objectContaining({ orgId: "org-1", repoIds: ["repo-1"] }),
-      expect.objectContaining({ jobId: "ingestRepos_org-1" }),
     );
     await app.close();
   });

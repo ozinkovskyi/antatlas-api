@@ -22,11 +22,21 @@ export const errorHandlerPlugin = fp(async function errorHandlerPlugin(fastify: 
       });
     }
 
-    // Fastify validation errors
-    const fastifyError = error as { statusCode?: number; message: string };
-    if (fastifyError.statusCode === 400) {
-      return reply.code(400).send({
-        error: "BAD_REQUEST",
+    // Framework-thrown errors with a real statusCode (Fastify validation
+    // 400, @fastify/rate-limit 429, etc.). Pass the status through with a
+    // structured body — without this, every 4xx the framework throws is
+    // squashed into a 500 by the catch-all below. That hid `@fastify/
+    // rate-limit`'s 429s as 500s, so the dashboard's TanStack hooks never
+    // saw Retry-After and the user saw fake "Internal Server Error" toasts
+    // during legitimate throttling. Fixed 2026-06-08.
+    const fastifyError = error as { statusCode?: number; code?: string; message: string };
+    if (
+      typeof fastifyError.statusCode === "number" &&
+      fastifyError.statusCode >= 400 &&
+      fastifyError.statusCode < 500
+    ) {
+      return reply.code(fastifyError.statusCode).send({
+        error: fastifyError.code ?? "BAD_REQUEST",
         message: fastifyError.message,
       });
     }

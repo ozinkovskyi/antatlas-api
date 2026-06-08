@@ -870,12 +870,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         confluenceQueue,
         JOBS.INGEST_CONFLUENCE,
         { orgId: request.org.id },
-        {
-          request,
-          opts: {
-            jobId: deriveJobId({ jobName: JOBS.INGEST_CONFLUENCE, orgId: request.org.id }),
-          },
-        },
+        { request },
       );
 
       // ATL-049 — explicit action log for the freshness refresh trigger.
@@ -923,12 +918,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
             syncJobId: syncJob.id,
           };
           validateIngestReposPayload(enqueuePayload);
-          await enqueue(githubQueue, JOBS.INGEST_REPOS, enqueuePayload, {
-            request,
-            opts: {
-              jobId: deriveJobId({ jobName: JOBS.INGEST_REPOS, orgId: request.org.id }),
-            },
-          });
+          await enqueue(githubQueue, JOBS.INGEST_REPOS, enqueuePayload, { request });
         }
       }
 
@@ -954,7 +944,7 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
             jobId: deriveJobId({
               jobName: JOBS.COMPUTE_FRESHNESS,
               orgId: request.org.id,
-              triggerJobId: `freshness-refresh-catchup:${refreshTickHour}`,
+              triggerJobId: `freshness-refresh-catchup_${refreshTickHour}`,
             }),
           },
         },
@@ -1051,6 +1041,35 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
           status: "noop",
           reason: `syncStage is "${confluence.syncStage}", nothing to cancel`,
         });
+      }
+      // Zombie reconciliation. `syncStage` reports "ingesting" but the
+      // SyncJob row + BullMQ queue + worker may all disagree (the four-
+      // source-of-truth problem documented in `reapStuckSyncs.ts`). If
+      // no active SyncJob exists for this org, the chain is dead — a
+      // cancel signal would pin "Cancelling…" forever because no worker
+      // will read it. Reset stage to idle synchronously instead and
+      // return 200 so the UI clears its optimistic state. This was the
+      // root cause of every "stuck on Cancelling…" incident before
+      // 2026-06-08.
+      const activeSyncJob = await prisma.syncJob.findFirst({
+        where: { orgId: request.org.id, status: "active" },
+        select: { id: true },
+      });
+      if (activeSyncJob == null) {
+        await prisma.confluenceConnection.update({
+          where: { orgId: request.org.id },
+          data: {
+            syncStage: "dropped",
+            syncFinishedAt: new Date(),
+            syncCancelRequestedAt: null,
+            syncError: "no live chain — reconciled on cancel",
+          },
+        });
+        request.log.info(
+          { orgId: request.org.id, priorStage: confluence.syncStage },
+          "cancel.reconciled_zombie",
+        );
+        return reply.code(200).send({ status: "reconciled" });
       }
       // Idempotent: if cancel was already requested, just acknowledge.
       if (confluence.syncCancelRequestedAt != null) {

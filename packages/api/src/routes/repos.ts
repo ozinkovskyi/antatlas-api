@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { FreshnessSkipReason, MatchStatus } from "@prisma/client";
 import { z } from "zod";
-import { NotFoundError, JOBS, SYNC_STATUS, enqueue, deriveJobId } from "@antatlas/shared";
+import { NotFoundError, JOBS, SYNC_STATUS, enqueue } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
 import { requireRole } from "../middleware/requireRole.js";
 import { githubQueue, validateIngestReposPayload } from "../services/queue.service.js";
@@ -200,12 +200,7 @@ export async function reposRoutes(fastify: FastifyInstance) {
         syncJobId: syncJob.id,
       };
       validateIngestReposPayload(enqueuePayload);
-      await enqueue(githubQueue, JOBS.INGEST_REPOS, enqueuePayload, {
-        request,
-        opts: {
-          jobId: deriveJobId({ jobName: JOBS.INGEST_REPOS, orgId: request.org.id }),
-        },
-      });
+      await enqueue(githubQueue, JOBS.INGEST_REPOS, enqueuePayload, { request });
 
       // ATL-049 — explicit action log for the repo refresh trigger.
       request.log.info(

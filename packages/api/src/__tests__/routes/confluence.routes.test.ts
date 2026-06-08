@@ -554,8 +554,6 @@ describe("GET /api/v1/confluence/callback", () => {
     expect(mockQueueAdd).toHaveBeenCalledWith(
       "ingest-confluence",
       expect.objectContaining({ orgId: "org-1" }),
-      // ATL-015 — jobId for single-flight per org.
-      expect.objectContaining({ jobId: "ingestConfluence_org-1" }),
     );
     await app.close();
   });

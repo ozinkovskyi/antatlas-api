@@ -336,7 +336,6 @@ describe("POST /api/v1/github/callback", () => {
     expect(mockQueueAdd).toHaveBeenCalledWith(
       "ingest-repos",
       expect.objectContaining({ orgId: "org-1", installationId: 999 }),
-      expect.objectContaining({ jobId: "ingestRepos_org-1" }),
     );
     await app.close();
   });
@@ -1007,7 +1006,6 @@ describe("POST /api/v1/webhooks/github", () => {
     expect(mockQueueAdd).toHaveBeenCalledWith(
       "ingest-repos",
       expect.objectContaining({ orgId: "org-1", installationId: 999 }),
-      expect.objectContaining({ jobId: "ingestRepos_org-1" }),
     );
     await app.close();
   });

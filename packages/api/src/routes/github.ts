@@ -338,12 +338,7 @@ export async function githubRoutes(fastify: FastifyInstance) {
           githubRepoIds: newGithubRepoIds,
         };
         validateIngestReposPayload(enqueuePayload);
-        await enqueue(githubQueue, JOBS.INGEST_REPOS, enqueuePayload, {
-          request,
-          opts: {
-            jobId: deriveJobId({ jobName: JOBS.INGEST_REPOS, orgId: request.org.id }),
-          },
-        });
+        await enqueue(githubQueue, JOBS.INGEST_REPOS, enqueuePayload, { request });
       }
 
       const repos = await prisma.repository.findMany({
@@ -462,12 +457,7 @@ export async function githubRoutes(fastify: FastifyInstance) {
         syncJobId: syncJob.id,
       };
       validateIngestReposPayload(enqueuePayload);
-      await enqueue(githubQueue, JOBS.INGEST_REPOS, enqueuePayload, {
-        request,
-        opts: {
-          jobId: deriveJobId({ jobName: JOBS.INGEST_REPOS, orgId: request.org.id }),
-        },
-      });
+      await enqueue(githubQueue, JOBS.INGEST_REPOS, enqueuePayload, { request });
 
       // B7 — audit github connect. Security-relevant: identifies who
       // brought a Github account under AntAtlas's control for this org.
@@ -777,12 +767,7 @@ export async function githubRoutes(fastify: FastifyInstance) {
             installationId: repoPayload.installation.id,
           };
           validateIngestReposPayload(enqueuePayload);
-          await enqueue(githubQueue, JOBS.INGEST_REPOS, enqueuePayload, {
-            request,
-            opts: {
-              jobId: deriveJobId({ jobName: JOBS.INGEST_REPOS, orgId: connection.orgId }),
-            },
-          });
+          await enqueue(githubQueue, JOBS.INGEST_REPOS, enqueuePayload, { request });
           fastify.log.info(
             { added: repoPayload.repositories_added.map((r) => r.full_name) },
             "Triggered ingestion for new repos",

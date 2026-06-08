@@ -1,6 +1,6 @@
 import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
-import { JOBS, enqueue, deriveJobId } from "@antatlas/shared";
+import { JOBS, enqueue } from "@antatlas/shared";
 import { githubQueue } from "../queues.js";
 import { baseLogger, sharedLogger } from "../lib/logger.js";
 
@@ -42,8 +42,13 @@ export async function pollAllReposForChanges(_job: Job): Promise<void> {
     });
     // Cron-triggered (no parent request, no parent job carrying a trace).
     // Pass parentRequestId: null explicitly so the absence is intentional,
-    // not an oversight the linter might miss later. jobId is single-flight
-    // per org so concurrent cron ticks dedup to one INGEST_REPOS per org.
+    // not an oversight the linter might miss later. No `opts.jobId` —
+    // BullMQ dedup against past completed runs was structurally broken
+    // (24h `removeOnComplete.age` is not a TTL but a retention cap
+    // applied AT enqueue, so the dedup hits before cleanup). Serialization
+    // for "user-click + cron tick race" is handled at the worker by
+    // runWithOrgLock("github"); auto-uuid here lets both attempts queue,
+    // first holds the lock, second waits and runs after. Fixed 2026-06-08.
     await enqueue(
       githubQueue,
       JOBS.INGEST_REPOS,
@@ -53,12 +58,7 @@ export async function pollAllReposForChanges(_job: Job): Promise<void> {
         repoIds: [repo.id],
         syncJobId: syncJob.id,
       },
-      {
-        parentRequestId: null,
-        opts: {
-          jobId: deriveJobId({ jobName: JOBS.INGEST_REPOS, orgId: repo.orgId }),
-        },
-      },
+      { parentRequestId: null },
     );
     enqueued += 1;
   }

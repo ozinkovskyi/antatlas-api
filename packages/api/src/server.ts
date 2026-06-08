@@ -54,10 +54,14 @@ export async function buildServer() {
   // Phase 5 — global rate limit. Webhook routes are excluded via the
   // `allowList` (Clerk fires bursts on bulk invite; Svix signature is
   // the auth there, not rate limiting). Key by Clerk userId when set
-  // (`request.userId` from authPlugin), else by IP. 60 req/min per
-  // user is generous for dashboard use; runaway scripts get throttled.
+  // (`request.userId` from authPlugin), else by IP. 300 req/min per
+  // user accommodates dashboard polling: useConfluenceLastSync runs at
+  // 1s cadence during an active pipeline (60/min from one hook alone)
+  // + useGitHubLastSync at 3s + several other queries refresh in
+  // parallel. 60 was too tight by design — fixed 2026-06-08 after
+  // legitimate throttling masked the chain status from the UI.
   await fastify.register(rateLimit, {
-    max: 60,
+    max: 300,
     timeWindow: "1 minute",
     keyGenerator: (req: { userId?: string; ip: string }) =>
       req.userId ?? req.ip,

@@ -47,8 +47,10 @@ describe("enqueue() — BullMQ producer wrapper (ATL-046)", () => {
 
   it("defaults parentRequestId to null when no context provided", async () => {
     const q = makeFakeQueue();
-    await enqueue(q, JOBS.INGEST_REPOS, { orgId: "org_3" });
-    expect(q.add).toHaveBeenCalledWith(JOBS.INGEST_REPOS, {
+    // Use a non-SHORT_RETENTION jobName so this test asserts only the
+    // parentRequestId-injection behavior, not the retention override.
+    await enqueue(q, JOBS.CLASSIFY_CHANGE, { orgId: "org_3" });
+    expect(q.add).toHaveBeenCalledWith(JOBS.CLASSIFY_CHANGE, {
       orgId: "org_3",
       parentRequestId: null,
     });
@@ -88,7 +90,7 @@ describe("enqueue() — BullMQ producer wrapper (ATL-046)", () => {
 
   it("omits the opts arg entirely when ctx.opts is undefined (arity-stable mocks)", async () => {
     const q = makeFakeQueue();
-    await enqueue(q, JOBS.INGEST_REPOS, { orgId: "org_arity" });
+    await enqueue(q, JOBS.CLASSIFY_CHANGE, { orgId: "org_arity" });
     // Asserting on the raw call args proves no `undefined` third arg slipped through.
     const lastCall = (q.add as unknown as { mock: { calls: unknown[][] } }).mock.calls.at(-1)!;
     expect(lastCall).toHaveLength(2);

@@ -310,12 +310,7 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
           },
         });
 
-        await enqueue(confluenceQueue, JOBS.INGEST_CONFLUENCE, { orgId }, {
-          request,
-          opts: {
-            jobId: deriveJobId({ jobName: JOBS.INGEST_CONFLUENCE, orgId }),
-          },
-        });
+        await enqueue(confluenceQueue, JOBS.INGEST_CONFLUENCE, { orgId }, { request });
 
         // B7 — audit confluence connect. Initiator was packed into Redis
         // state by `auth-url` (A4); fall back to null when older state
