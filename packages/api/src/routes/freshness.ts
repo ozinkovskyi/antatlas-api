@@ -6,7 +6,7 @@ import {
   JOBS,
   isDisplayTrusted,
   DISPLAY_TRUSTED_STATUSES,
-  STUCK_SYNC_AFTER_MS,
+  AlreadyRunningError,
   resolveOwners,
   enqueue,
   deriveJobId,
@@ -18,6 +18,7 @@ import { confluenceQueue, githubQueue, freshnessQueue, validateIngestReposPayloa
 import { recordAuditEvent } from "../lib/audit.js";
 
 import { prisma } from "../lib/prisma.js";
+import { refreshLifecycle } from "../lib/refreshLifecycle.js";
 
 // S4.1 — server-built one-liner the dashboard row renders verbatim. Keep the
 // wording centralised here so the frontend doesn't have to re-derive it (and
@@ -815,56 +816,53 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
       });
       if (!confluence) return reply.code(400).send({ error: "No Confluence connection found" });
 
-      // Atomic claim: only the request that flips the row from a terminal stage wins.
-      // updateMany with a status-guard where clause closes the TOCTOU window between
-      // "is in flight?" and "set in flight" — concurrent clicks see count=0 and bail.
-      // T11: a worker crash can leave syncStage stuck in an in-flight state forever.
-      // Allow takeover if the in-flight claim is older than STUCK_SYNC_AFTER_MS so a
-      // dead sync doesn't permanently block refreshes. Worker startup also runs
-      // reapStuckSyncs (B5.9) using the same threshold so the dashboard recovers
-      // even when the user never opens the refresh path.
-      const stuckBefore = new Date(Date.now() - STUCK_SYNC_AFTER_MS);
-      const claim = await prisma.confluenceConnection.updateMany({
-        where: {
+      // ATL-056 — atomic claim moved into RefreshLifecycle.start(). The
+      // aggregate's partial unique index on (orgId, scope) WHERE status='active'
+      // makes concurrent claims race at INSERT; loser throws AlreadyRunningError
+      // carrying the winner's syncJobId. Stale claims (older than 5min) are
+      // taken over inside the same transaction — matches the runReaperLoop
+      // watchdog's behavior so a worker crash doesn't permanently block.
+      let syncJobId: string;
+      try {
+        const startResult = await refreshLifecycle.start({
           orgId: request.org.id,
-          OR: [
-            { syncStage: { notIn: ["ingesting", "linking", "computing"] } },
-            {
-              syncStage: { in: ["ingesting", "linking", "computing"] },
-              syncStartedAt: { lt: stuckBefore },
-            },
-          ],
-        },
+          scope: "org",
+          requestId: request.requestId,
+          userId: request.userId ?? null,
+        });
+        syncJobId = startResult.syncJobId;
+      } catch (err) {
+        if (err instanceof AlreadyRunningError) {
+          const status = await refreshLifecycle.getStatus(request.org.id);
+          return reply.code(200).send({
+            status: "already_running",
+            startedAt: status.startedAt,
+            stage: status.stage,
+            syncJobId: err.syncJobId,
+          });
+        }
+        throw err;
+      }
+
+      // Workers still read/write ConfluenceConnection.sync* columns during
+      // the ATL-053 transition (ATL-057 migrates them; ATL-058 drops the
+      // columns). Clear the worker-side signal fields here so a stale
+      // cancel/drop from a previous run doesn't leak into this one. This
+      // block goes away in ATL-058.
+      await prisma.confluenceConnection.update({
+        where: { orgId: request.org.id },
         data: {
           syncStage: "ingesting",
           syncStartedAt: new Date(),
           syncFinishedAt: null,
           syncError: null,
-          // Clear the previous drop visibility — a successful retry should
-          // make the banner disappear; if THIS run also drops, the worker's
-          // onDropped callback will set them again.
           syncDroppedAt: null,
           syncDroppedReason: null,
-          // P1 progress + cancel (2026-05-14): every refresh starts with
-          // a clean slate so worker-side cancel checks only see cancels
-          // requested DURING this run.
           syncCancelRequestedAt: null,
           syncPageTotal: null,
           syncPageProcessed: null,
         },
       });
-
-      if (claim.count === 0) {
-        const current = await prisma.confluenceConnection.findUnique({
-          where: { orgId: request.org.id },
-          select: { syncStage: true, syncStartedAt: true },
-        });
-        return reply.code(200).send({
-          status: "already_running",
-          startedAt: current?.syncStartedAt ?? null,
-          stage: current?.syncStage ?? null,
-        });
-      }
 
       await enqueue(
         confluenceQueue,
@@ -877,49 +875,28 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
       // Emit BEFORE the optional GitHub enqueue so we still log on
       // Confluence-only orgs.
       request.log.info(
-        { action: "freshness.refresh", orgId: request.org.id },
+        { action: "freshness.refresh", orgId: request.org.id, syncJobId },
         "Freshness refresh requested",
       );
 
       // S1.1 — Refresh = full refresh. Also enqueue GitHub ingest so a
       // user click pulls new commits, not just Confluence pages. Skip
-      // silently if the org never connected GitHub; the Confluence
-      // refresh still proceeds and the response shape stays unchanged.
+      // silently if the org never connected GitHub.
       const githubConn = await prisma.gitHubConnection.findUnique({
         where: { orgId: request.org.id },
         select: { installationId: true },
       });
       if (githubConn) {
-        // S3.2 — already_running dedup for GitHub. Rapid Refresh clicks
-        // each enqueueing a fresh INGEST_REPOS pollute the queue with
-        // jobs that all serialize on the same org-lock + exhaust the
-        // 9-retry cap. Mirror the Confluence dedup pattern: check for
-        // an active org-scoped syncJob first; if found, skip the
-        // enqueue. Response shape unchanged (still 202).
-        const activeGithubSync = await prisma.syncJob.findFirst({
-          where: { orgId: request.org.id, scope: "org", status: "active" },
-          select: { id: true },
-        });
-        if (!activeGithubSync) {
-          // Create the syncJob row + pass its id to the worker so
-          // /api/v1/github/last-sync's `activeJob.progress` ticks
-          // up as repos are walked. Without this, the FreshnessPage
-          // stepper sits at "GitHub 0%" for the full ingest even
-          // though the worker is actively making progress. Pattern
-          // mirrored from the Settings-page "Re-sync GitHub" path
-          // (github.ts:254-268), which is the only other writer
-          // for this row today.
-          const syncJob = await prisma.syncJob.create({
-            data: { orgId: request.org.id, scope: "org" },
-          });
-          const enqueuePayload = {
-            orgId: request.org.id,
-            installationId: Number(githubConn.installationId),
-            syncJobId: syncJob.id,
-          };
-          validateIngestReposPayload(enqueuePayload);
-          await enqueue(githubQueue, JOBS.INGEST_REPOS, enqueuePayload, { request });
-        }
+        // ATL-056 — sync_jobs row owned by RefreshLifecycle (syncJobId
+        // captured above). No more parallel syncJob.create here; the
+        // worker receives the aggregate-owned id via the payload.
+        const enqueuePayload = {
+          orgId: request.org.id,
+          installationId: Number(githubConn.installationId),
+          syncJobId,
+        };
+        validateIngestReposPayload(enqueuePayload);
+        await enqueue(githubQueue, JOBS.INGEST_REPOS, enqueuePayload, { request });
       }
 
       // S3.1 — catch-up freshness recompute. Without this, any commit
@@ -955,10 +932,10 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         orgId: request.org.id,
         userId: request.userId ?? null,
         action: "confluence.sync.requested",
-        metadata: { trigger: "freshness.refresh" },
+        metadata: { trigger: "freshness.refresh", syncJobId },
       });
 
-      return reply.code(202).send({ status: "refresh_started" });
+      return reply.code(202).send({ status: "refresh_started", syncJobId });
     });
 
     // M1 — POST /api/v1/freshness/pages/:id/mark-updated
@@ -1027,68 +1004,42 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
     // Confluence fetches, and DB writes COMPLETE — there is no kill
     // signal, just a request to stop after the current step.
     app.post("/api/v1/freshness/refresh/cancel", { preHandler: requireRole("Approver") }, async (request, reply) => {
-      const confluence = await prisma.confluenceConnection.findUnique({
-        where: { orgId: request.org.id },
-        select: { id: true, syncStage: true, syncCancelRequestedAt: true },
-      });
-      if (!confluence) {
-        return reply.code(400).send({ error: "No Confluence connection found" });
-      }
-      // Only flip the bit when something is actually in-flight — guards
-      // against a "cancel a not-running refresh" call from a stale UI tab.
-      if (!["ingesting", "linking", "computing"].includes(confluence.syncStage)) {
-        return reply.code(200).send({
-          status: "noop",
-          reason: `syncStage is "${confluence.syncStage}", nothing to cancel`,
+      // ATL-056 — entire 65+ lines of defensive logic collapsed into a
+      // single aggregate call. The 4 outcomes (cancel_requested,
+      // already_requested, reconciled-zombie, noop_no_chain) are now
+      // unit-tested at the aggregate layer in
+      // packages/shared/src/__tests__/refresh/RefreshLifecycle.test.ts.
+      const outcome = await refreshLifecycle.cancel(request.org.id);
+      if (outcome.kind === "cancel_requested") {
+        await recordAuditEvent({
+          prisma,
+          orgId: request.org.id,
+          userId: request.userId ?? null,
+          action: "confluence.sync.cancelled",
+        });
+        return reply.code(202).send({
+          status: "cancel_requested",
+          requestedAt: outcome.requestedAt,
         });
       }
-      // Zombie reconciliation. `syncStage` reports "ingesting" but the
-      // SyncJob row + BullMQ queue + worker may all disagree (the four-
-      // source-of-truth problem documented in `reapStuckSyncs.ts`). If
-      // no active SyncJob exists for this org, the chain is dead — a
-      // cancel signal would pin "Cancelling…" forever because no worker
-      // will read it. Reset stage to idle synchronously instead and
-      // return 200 so the UI clears its optimistic state. This was the
-      // root cause of every "stuck on Cancelling…" incident before
-      // 2026-06-08.
-      const activeSyncJob = await prisma.syncJob.findFirst({
-        where: { orgId: request.org.id, status: "active" },
-        select: { id: true },
-      });
-      if (activeSyncJob == null) {
-        await prisma.confluenceConnection.update({
-          where: { orgId: request.org.id },
-          data: {
-            syncStage: "dropped",
-            syncFinishedAt: new Date(),
-            syncCancelRequestedAt: null,
-            syncError: "no live chain — reconciled on cancel",
-          },
-        });
+      if (outcome.kind === "reconciled") {
         request.log.info(
-          { orgId: request.org.id, priorStage: confluence.syncStage },
+          { orgId: request.org.id, priorStage: outcome.priorStage, syncJobId: outcome.syncJobId },
           "cancel.reconciled_zombie",
         );
         return reply.code(200).send({ status: "reconciled" });
       }
-      // Idempotent: if cancel was already requested, just acknowledge.
-      if (confluence.syncCancelRequestedAt != null) {
+      if (outcome.kind === "already_requested") {
         return reply.code(200).send({
           status: "already_requested",
-          requestedAt: confluence.syncCancelRequestedAt,
+          requestedAt: outcome.requestedAt,
         });
       }
-      await prisma.confluenceConnection.update({
-        where: { orgId: request.org.id },
-        data: { syncCancelRequestedAt: new Date() },
+      // noop_no_chain
+      return reply.code(200).send({
+        status: "noop",
+        reason: "no active chain",
       });
-      await recordAuditEvent({
-        prisma,
-        orgId: request.org.id,
-        userId: request.userId ?? null,
-        action: "confluence.sync.cancelled",
-      });
-      return reply.code(202).send({ status: "cancel_requested" });
     });
 
     // GET /api/v1/freshness/pages/:id

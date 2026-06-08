@@ -34,6 +34,7 @@ const mockPrisma = vi.hoisted(() => {
       findFirst: vi.fn(),
       findUnique: vi.fn(),
       upsert: vi.fn(),
+      update: vi.fn(),
       updateMany: vi.fn(),
     },
     syncJob: {
@@ -332,13 +333,23 @@ describe("E2E — fresh user OAuth onboarding flow (ATL-044, closes ATL-007 DoD 
     //   - confluenceQueue.add(INGEST_CONFLUENCE, { orgId })
     //   - githubQueue.add(INGEST_REPOS, { ... })
     //   - freshnessQueue.add(COMPUTE_FRESHNESS, ...) — delayed
-    // The route reads via `findUnique` (not findFirst) for the existence
-    // check + uses an atomic `updateMany` claim (TOCTOU guard) before
-    // enqueueing.
+    // ATL-056 — the atomic claim moved into RefreshLifecycle.start(),
+    // which calls prisma.organization.findUnique + creates a sync_jobs row.
     mockPrisma.confluenceConnection.findUnique.mockResolvedValue({
       id: "cf-conn-1",
     });
-    mockPrisma.confluenceConnection.updateMany.mockResolvedValue({ count: 1 });
+    mockPrisma.confluenceConnection.update.mockResolvedValue({});
+    (mockPrisma.organization.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: ORG_ID,
+    });
+    mockPrisma.syncJob.create.mockResolvedValue({
+      id: "sj-e2e",
+      orgId: ORG_ID,
+      scope: "org",
+      status: "active",
+      progress: 0,
+      stage: "ingesting",
+    });
     mockPrisma.gitHubConnection.findUnique.mockResolvedValue({
       installationId: BigInt(INSTALLATION_ID),
     });

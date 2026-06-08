@@ -83,6 +83,21 @@ vi.mock("ioredis", () => ({
   Redis: vi.fn(() => redisMock),
 }));
 
+// ATL-056 — refreshLifecycle singleton mocked so route tests can
+// configure outcomes without wiring up the underlying prisma calls.
+// Mirrors the queueMocks pattern above.
+const mockRefreshLifecycle = vi.hoisted(() => ({
+  start: vi.fn(),
+  cancel: vi.fn(),
+  advance: vi.fn(),
+  finish: vi.fn(),
+  reconcile: vi.fn(),
+  getStatus: vi.fn(),
+}));
+vi.mock("../../lib/refreshLifecycle.js", () => ({
+  refreshLifecycle: mockRefreshLifecycle,
+}));
+
 import { buildTestServer } from "../helpers/testServer.js";
 
 const MOCK_USER_ID = "user_test123";
@@ -910,6 +925,13 @@ describe("POST /api/v1/freshness/refresh", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     setupAuth();
+    // ATL-056 — default mock: RefreshLifecycle.start succeeds with a
+    // fresh syncJobId. Per-test overrides simulate AlreadyRunningError.
+    mockRefreshLifecycle.start.mockResolvedValue({
+      syncJobId: "new-sync-job-id",
+      stage: "ingesting",
+    });
+    mockPrisma.confluenceConnection.update.mockResolvedValue({});
   });
 
   it("returns 400 when no Confluence connection is configured", async () => {
@@ -920,52 +942,35 @@ describe("POST /api/v1/freshness/refresh", () => {
     await app.close();
   });
 
-  it("claims the sync via updateMany guard and returns 202 when stage is terminal", async () => {
+  it("starts a chain via RefreshLifecycle and returns 202 + syncJobId", async () => {
     mockPrisma.confluenceConnection.findUnique.mockResolvedValue({ id: "cc-1" });
-    mockPrisma.confluenceConnection.updateMany.mockResolvedValue({ count: 1 });
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({ method: "POST", url: "/api/v1/freshness/refresh" });
 
     expect(res.statusCode).toBe(202);
-    expect(JSON.parse(res.body).status).toBe("refresh_started");
-    // T11: claim guard accepts EITHER terminal stage OR a stale in-flight stage past TTL.
-    const call = mockPrisma.confluenceConnection.updateMany.mock.calls[0]?.[0];
-    expect(call.where.orgId).toBe("org-1");
-    expect(call.where.OR[0]).toEqual({ syncStage: { notIn: ["ingesting", "linking", "computing"] } });
-    expect(call.where.OR[1].syncStage).toEqual({ in: ["ingesting", "linking", "computing"] });
-    expect(call.where.OR[1].syncStartedAt.lt).toBeInstanceOf(Date);
+    const body = JSON.parse(res.body);
+    expect(body.status).toBe("refresh_started");
+    expect(body.syncJobId).toBe("new-sync-job-id");
+    expect(mockRefreshLifecycle.start).toHaveBeenCalledWith(
+      expect.objectContaining({ orgId: "org-1", scope: "org" }),
+    );
     await app.close();
   });
 
-  it("T11: takes over a stuck in-flight sync after TTL — claim guard's OR branch fires", async () => {
-    // Simulate: a previous worker crashed mid-flight past the TTL. The
-    // TTL branch in the claim's where clause (syncStage in_flight AND
-    // syncStartedAt < now - STUCK_SYNC_AFTER_MS) lets a new refresh
-    // succeed instead of being permanently blocked. Threshold was 30min
-    // pre-2026-06-08; tightened to 5min so a real worker crash auto-
-    // recovers an order of magnitude faster.
+  it("returns 200 + already_running when RefreshLifecycle throws AlreadyRunningError", async () => {
     mockPrisma.confluenceConnection.findUnique.mockResolvedValue({ id: "cc-1" });
-    mockPrisma.confluenceConnection.updateMany.mockResolvedValue({ count: 1 });
-
-    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
-    const res = await app.inject({ method: "POST", url: "/api/v1/freshness/refresh" });
-
-    expect(res.statusCode).toBe(202);
-    expect(JSON.parse(res.body).status).toBe("refresh_started");
-    const call = mockPrisma.confluenceConnection.updateMany.mock.calls[0]?.[0];
-    const cutoff: Date = call.where.OR[1].syncStartedAt.lt;
-    const elapsedMs = Date.now() - cutoff.getTime();
-    expect(elapsedMs).toBeGreaterThanOrEqual(5 * 60 * 1000 - 1000);
-    expect(elapsedMs).toBeLessThanOrEqual(5 * 60 * 1000 + 1000);
-    await app.close();
-  });
-
-  it("returns already_running with current stage when claim fails (TOCTOU guard)", async () => {
-    mockPrisma.confluenceConnection.findUnique
-      .mockResolvedValueOnce({ id: "cc-1" })
-      .mockResolvedValueOnce({ syncStage: "linking", syncStartedAt: new Date("2024-06-01") });
-    mockPrisma.confluenceConnection.updateMany.mockResolvedValue({ count: 0 });
+    const { AlreadyRunningError } = await import("@antatlas/shared");
+    mockRefreshLifecycle.start.mockRejectedValue(new AlreadyRunningError("sj-existing"));
+    mockRefreshLifecycle.getStatus.mockResolvedValue({
+      stage: "linking",
+      progress: 50,
+      startedAt: new Date("2024-06-01"),
+      finishedAt: null,
+      cancelRequestedAt: null,
+      error: null,
+      syncJobId: "sj-existing",
+    });
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({ method: "POST", url: "/api/v1/freshness/refresh" });
@@ -974,20 +979,21 @@ describe("POST /api/v1/freshness/refresh", () => {
     const body = JSON.parse(res.body);
     expect(body.status).toBe("already_running");
     expect(body.stage).toBe("linking");
+    expect(body.syncJobId).toBe("sj-existing");
     await app.close();
   });
 
-  // P1 cancel + progress claim (2026-05-14): the refresh claim must clear
-  // progress + cancel columns so every fresh run starts with a clean
-  // slate. Worker cancel checks then only fire on user-initiated cancels.
-  it("clears syncCancelRequestedAt + progress columns + drop visibility on claim", async () => {
+  // ATL-056 — transition contract: workers still read/write
+  // ConfluenceConnection.sync* columns until ATL-057. The route clears
+  // those fields on a fresh claim so a previous run's cancel/drop signal
+  // doesn't leak into this one. This assertion goes away in ATL-058.
+  it("clears worker-side ConfluenceConnection.sync* signal fields on claim", async () => {
     mockPrisma.confluenceConnection.findUnique.mockResolvedValue({ id: "cc-1" });
-    mockPrisma.confluenceConnection.updateMany.mockResolvedValue({ count: 1 });
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     await app.inject({ method: "POST", url: "/api/v1/freshness/refresh" });
 
-    const call = mockPrisma.confluenceConnection.updateMany.mock.calls[0]?.[0];
+    const call = mockPrisma.confluenceConnection.update.mock.calls[0]?.[0];
     expect(call.data.syncCancelRequestedAt).toBeNull();
     expect(call.data.syncPageTotal).toBeNull();
     expect(call.data.syncPageProcessed).toBeNull();
@@ -996,66 +1002,40 @@ describe("POST /api/v1/freshness/refresh", () => {
     await app.close();
   });
 
-  // S1.1 — Refresh = FULL refresh. The button label promises both
-  // sides; the route must enqueue Confluence + GitHub ingest. Without
-  // this, a click on Refresh only pulls Confluence and the dashboard
-  // silently keeps showing stale commit-side data.
+  // S1.1 — Refresh = FULL refresh. Confluence + GitHub both enqueue
+  // when a GitHub connection exists. syncJobId from RefreshLifecycle.start
+  // is forwarded to the worker via the INGEST_REPOS payload so the
+  // worker can write progress.
   it("enqueues BOTH INGEST_CONFLUENCE and INGEST_REPOS when a GitHub connection exists", async () => {
     mockPrisma.confluenceConnection.findUnique.mockResolvedValue({ id: "cc-1" });
-    mockPrisma.confluenceConnection.updateMany.mockResolvedValue({ count: 1 });
     mockPrisma.gitHubConnection.findUnique.mockResolvedValue({ installationId: BigInt(123456) });
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     await app.inject({ method: "POST", url: "/api/v1/freshness/refresh" });
 
     expect(queueMocks.confluenceQueueAdd).toHaveBeenCalledTimes(1);
-    // ATL-046 — payloads now carry parentRequestId (null in tests where the
-    // observability plugin isn't bound to the test server).
     expect(queueMocks.confluenceQueueAdd.mock.calls[0]?.[1]).toEqual({
       orgId: "org-1",
       parentRequestId: null,
     });
     expect(queueMocks.githubQueueAdd).toHaveBeenCalledTimes(1);
-    // The payload now includes syncJobId — the route creates a
-    // syncJob row before enqueueing so the worker can write
-    // progress updates. Without this the FreshnessPage stepper
-    // sits at "GitHub 0%" for the full ingest.
     expect(queueMocks.githubQueueAdd.mock.calls[0]?.[1]).toEqual({
       orgId: "org-1",
       installationId: 123456,
       syncJobId: "new-sync-job-id",
       parentRequestId: null,
     });
-    expect(mockPrisma.syncJob.create).toHaveBeenCalledWith({
-      data: { orgId: "org-1", scope: "org" },
-    });
-    await app.close();
-  });
-
-  it("does NOT create a syncJob row when the dedup short-circuits the GitHub enqueue", async () => {
-    // Guard against the regression: if we create the row even
-    // when we're skipping the enqueue, the row sits orphaned in
-    // `active` until the reaper runs — exactly the failure mode
-    // that produced "GitHub 0%" for 30 min today.
-    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({ id: "cc-1" });
-    mockPrisma.confluenceConnection.updateMany.mockResolvedValue({ count: 1 });
-    mockPrisma.gitHubConnection.findUnique.mockResolvedValue({ installationId: BigInt(123456) });
-    mockPrisma.syncJob.findFirst.mockResolvedValue({ id: "existing-active-job" });
-
-    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
-    await app.inject({ method: "POST", url: "/api/v1/freshness/refresh" });
-
-    expect(queueMocks.githubQueueAdd).not.toHaveBeenCalled();
+    // ATL-056 — no direct syncJob.create from the route anymore;
+    // RefreshLifecycle.start owns the row creation.
     expect(mockPrisma.syncJob.create).not.toHaveBeenCalled();
     await app.close();
   });
 
   // S1.1 — Backward-compatible: orgs that haven't connected GitHub yet
-  // get a Confluence-only refresh + a 202. The route must NOT throw on
+  // get a Confluence-only refresh + 202. The route must NOT throw on
   // null gitHubConnection.
   it("enqueues only INGEST_CONFLUENCE when no GitHub connection exists (backward-compatible)", async () => {
     mockPrisma.confluenceConnection.findUnique.mockResolvedValue({ id: "cc-1" });
-    mockPrisma.confluenceConnection.updateMany.mockResolvedValue({ count: 1 });
     mockPrisma.gitHubConnection.findUnique.mockResolvedValue(null);
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
@@ -1072,7 +1052,6 @@ describe("POST /api/v1/freshness/refresh", () => {
   // permanently stale. The 60s delay lets the ingest chains land first.
   it("enqueues a delayed org-wide COMPUTE_FRESHNESS on every Refresh (catch-up)", async () => {
     mockPrisma.confluenceConnection.findUnique.mockResolvedValue({ id: "cc-1" });
-    mockPrisma.confluenceConnection.updateMany.mockResolvedValue({ count: 1 });
     mockPrisma.gitHubConnection.findUnique.mockResolvedValue(null);
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
@@ -1082,36 +1061,7 @@ describe("POST /api/v1/freshness/refresh", () => {
     const [jobName, payload, opts] = queueMocks.freshnessQueueAdd.mock.calls[0]!;
     expect(jobName).toBe("compute-freshness");
     expect(payload).toEqual({ orgId: "org-1", parentRequestId: null });
-    // Delay must be at least 30s — loose lower bound to allow a future
-    // tweak from 60s to e.g. 45s without breaking the test.
     expect(opts.delay).toBeGreaterThanOrEqual(30_000);
-    await app.close();
-  });
-
-  // S3.2 — when an active org-scoped syncJob already exists, the route
-  // skips the INGEST_REPOS enqueue (no queue pollution from rapid
-  // clicks). Confluence enqueue + catch-up freshness still fire so the
-  // user-visible behavior is honest.
-  it("skips INGEST_REPOS enqueue when an org-scoped sync is already active (dedup)", async () => {
-    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({ id: "cc-1" });
-    mockPrisma.confluenceConnection.updateMany.mockResolvedValue({ count: 1 });
-    mockPrisma.gitHubConnection.findUnique.mockResolvedValue({ installationId: BigInt(123456) });
-    mockPrisma.syncJob.findFirst.mockResolvedValue({ id: "existing-active-job" });
-
-    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
-    const res = await app.inject({ method: "POST", url: "/api/v1/freshness/refresh" });
-
-    expect(res.statusCode).toBe(202);
-    expect(queueMocks.githubQueueAdd).not.toHaveBeenCalled();
-    expect(queueMocks.confluenceQueueAdd).toHaveBeenCalledTimes(1);
-    // The catch-up freshness still fires even when github dedupes —
-    // user-facing intent ("recompute everything") doesn't change.
-    expect(queueMocks.freshnessQueueAdd).toHaveBeenCalledTimes(1);
-    // Verify the dedup query is scoped to the right org + active status.
-    expect(mockPrisma.syncJob.findFirst).toHaveBeenCalledWith({
-      where: { orgId: "org-1", scope: "org", status: "active" },
-      select: { id: true },
-    });
     await app.close();
   });
 });
@@ -1206,70 +1156,48 @@ describe("POST /api/v1/freshness/refresh/cancel", () => {
     await app.close();
   });
 
-  it("returns 400 when no Confluence connection is configured", async () => {
-    mockPrisma.confluenceConnection.findUnique.mockResolvedValue(null);
-    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
-    const res = await app.inject({ method: "POST", url: "/api/v1/freshness/refresh/cancel" });
-    expect(res.statusCode).toBe(400);
-    await app.close();
-  });
-
-  it("flips syncCancelRequestedAt and returns 202 when a refresh is in flight", async () => {
-    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({
-      id: "cc-1",
-      syncStage: "ingesting",
-      syncCancelRequestedAt: null,
+  it("returns 202 + cancel_requested when RefreshLifecycle.cancel signals a live chain", async () => {
+    const requestedAt = new Date();
+    mockRefreshLifecycle.cancel.mockResolvedValue({
+      kind: "cancel_requested",
+      requestedAt,
+      syncJobId: "sj-live",
     });
-    // Reconciliation guard expects a live sync_job — return one.
-    mockPrisma.syncJob.findFirst.mockResolvedValue({ id: "sj-live" });
-    mockPrisma.confluenceConnection.update.mockResolvedValue({});
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({ method: "POST", url: "/api/v1/freshness/refresh/cancel" });
 
     expect(res.statusCode).toBe(202);
     expect(JSON.parse(res.body).status).toBe("cancel_requested");
-    const call = mockPrisma.confluenceConnection.update.mock.calls[0]?.[0];
-    expect(call.where.orgId).toBe("org-1");
-    expect(call.data.syncCancelRequestedAt).toBeInstanceOf(Date);
-    await app.close();
+    expect(mockRefreshLifecycle.cancel).toHaveBeenCalledWith("org-1");
   });
 
-  it("reconciles a zombie chain (syncStage in_flight, no live sync_job) by resetting stage to dropped", async () => {
-    // The bug this guards against: API + worker disagreed and
-    // ConfluenceConnection.syncStage said "ingesting" even though no
-    // chain was running. Pre-fix, Cancel would set
+  it("returns 200 + reconciled when RefreshLifecycle detects a zombie chain", async () => {
+    // The bug this guards against: API + worker disagreed and the
+    // chain looked active but no worker was running. Cancel would set
     // syncCancelRequestedAt → no worker to read it → UI pinned in
-    // "Cancelling…" forever. Reconciliation resets stage synchronously
-    // so the user's click visibly clears stuck state.
-    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({
-      id: "cc-1",
-      syncStage: "ingesting",
-      syncCancelRequestedAt: null,
+    // "Cancelling…" forever. ATL-056 moves the reconciliation into
+    // the aggregate where it's unit-tested.
+    mockRefreshLifecycle.cancel.mockResolvedValue({
+      kind: "reconciled",
+      priorStage: "ingesting",
+      syncJobId: "sj-zombie",
     });
-    mockPrisma.syncJob.findFirst.mockResolvedValue(null); // No live work.
-    mockPrisma.confluenceConnection.update.mockResolvedValue({});
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({ method: "POST", url: "/api/v1/freshness/refresh/cancel" });
 
     expect(res.statusCode).toBe(200);
     expect(JSON.parse(res.body).status).toBe("reconciled");
-    const call = mockPrisma.confluenceConnection.update.mock.calls[0]?.[0];
-    expect(call.data.syncStage).toBe("dropped");
-    expect(call.data.syncCancelRequestedAt).toBeNull();
-    expect(call.data.syncFinishedAt).toBeInstanceOf(Date);
-    await app.close();
   });
 
-  it("is idempotent — already_requested when a cancel was already set", async () => {
+  it("returns 200 + already_requested for idempotent re-calls", async () => {
     const prevRequestedAt = new Date("2026-05-14T10:30:00Z");
-    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({
-      id: "cc-1",
-      syncStage: "linking",
-      syncCancelRequestedAt: prevRequestedAt,
+    mockRefreshLifecycle.cancel.mockResolvedValue({
+      kind: "already_requested",
+      requestedAt: prevRequestedAt,
+      syncJobId: "sj-1",
     });
-    mockPrisma.syncJob.findFirst.mockResolvedValue({ id: "sj-live" });
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({ method: "POST", url: "/api/v1/freshness/refresh/cancel" });
@@ -1278,24 +1206,16 @@ describe("POST /api/v1/freshness/refresh/cancel", () => {
     const body = JSON.parse(res.body);
     expect(body.status).toBe("already_requested");
     expect(new Date(body.requestedAt).toISOString()).toBe(prevRequestedAt.toISOString());
-    expect(mockPrisma.confluenceConnection.update).not.toHaveBeenCalled();
-    await app.close();
   });
 
-  it("noop when no refresh is in flight (syncStage='done')", async () => {
-    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({
-      id: "cc-1",
-      syncStage: "done",
-      syncCancelRequestedAt: null,
-    });
+  it("returns 200 + noop when no chain is active", async () => {
+    mockRefreshLifecycle.cancel.mockResolvedValue({ kind: "noop_no_chain" });
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     const res = await app.inject({ method: "POST", url: "/api/v1/freshness/refresh/cancel" });
 
     expect(res.statusCode).toBe(200);
     expect(JSON.parse(res.body).status).toBe("noop");
-    expect(mockPrisma.confluenceConnection.update).not.toHaveBeenCalled();
-    await app.close();
   });
 });
 
