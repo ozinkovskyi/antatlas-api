@@ -422,7 +422,7 @@ describe("POST /api/v1/matches/:id/{approve,reject,defer,edit}", () => {
       expect(queueMock.add).toHaveBeenCalledWith(
         "compute-freshness",
         expect.objectContaining({ orgId: "org-1", pageIds: ["page-7"] }),
-        expect.objectContaining({ jobId: "computeFreshness:org-1:page-7" }),
+        expect.objectContaining({ jobId: "computeFreshness_org-1_page-7" }),
       );
       await app.close();
     });

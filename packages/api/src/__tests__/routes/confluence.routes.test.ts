@@ -555,7 +555,7 @@ describe("GET /api/v1/confluence/callback", () => {
       "ingest-confluence",
       expect.objectContaining({ orgId: "org-1" }),
       // ATL-015 — jobId for single-flight per org.
-      expect.objectContaining({ jobId: "ingestConfluence:org-1" }),
+      expect.objectContaining({ jobId: "ingestConfluence_org-1" }),
     );
     await app.close();
   });
@@ -708,7 +708,7 @@ describe("POST /api/v1/webhooks/confluence", () => {
         parentRequestId: null,
       },
       // ATL-015 — opts.jobId is now passed via deriveJobId for the dedup story.
-      expect.objectContaining({ jobId: expect.stringContaining("confluencePage:") }),
+      expect.objectContaining({ jobId: expect.stringContaining("confluencePage_") }),
     );
     await app.close();
   });
@@ -752,7 +752,7 @@ describe("POST /api/v1/webhooks/confluence", () => {
       expect(mockQueueAdd).toHaveBeenCalledWith(
         "process-confluence-page-event",
         expect.objectContaining({ eventType }),
-        expect.objectContaining({ jobId: expect.stringContaining("confluencePage:") }),
+        expect.objectContaining({ jobId: expect.stringContaining("confluencePage_") }),
       );
     }
     await app.close();

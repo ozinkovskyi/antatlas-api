@@ -224,7 +224,7 @@ describe("computeFreshness — trusted matches produce a FreshnessScore", () => 
     expect(queueInstance.add).toHaveBeenCalledWith(
       "send-slack-alert",
       expect.objectContaining({ pageId: "page-3", previousScore: "stale", newScore: "dead" }),
-      expect.objectContaining({ jobId: expect.stringContaining("slack:org-1:") }),
+      expect.objectContaining({ jobId: expect.stringContaining("slack_org-1_") }),
     );
   });
 
@@ -1602,7 +1602,7 @@ describe("computeFreshness — F3 drafter trigger (B2)", () => {
         orgId: "org-1",
         proposalId: "prop-stale-1",
       }),
-      expect.objectContaining({ jobId: "genDraft:org-1:prop-stale-1" }),
+      expect.objectContaining({ jobId: "genDraft_org-1_prop-stale-1" }),
     );
   });
 
@@ -1651,7 +1651,7 @@ describe("computeFreshness — F3 drafter trigger (B2)", () => {
         orgId: "org-1",
         proposalId: "prop-drift-1",
       }),
-      expect.objectContaining({ jobId: "genDraft:org-1:prop-drift-1" }),
+      expect.objectContaining({ jobId: "genDraft_org-1_prop-drift-1" }),
     );
   });
 
@@ -1694,7 +1694,7 @@ describe("computeFreshness — F3 drafter trigger (B2)", () => {
         orgId: "org-1",
         proposalId: "prop-drift-existing",
       }),
-      expect.objectContaining({ jobId: "genDraft:org-1:prop-drift-existing" }),
+      expect.objectContaining({ jobId: "genDraft_org-1_prop-drift-existing" }),
     );
     // 3) No new proposal was created.
     expect(prisma.docUpdateProposal.create).not.toHaveBeenCalled();
@@ -1839,7 +1839,7 @@ describe("computeFreshness — Win #17 low-signal drafter gate", () => {
     expect(mockLlmQueueAdd).toHaveBeenCalledWith(
       "generate-doc-update-draft",
       expect.objectContaining({ orgId: "org-1", proposalId: "prop-low-1" }),
-      expect.objectContaining({ jobId: "genDraft:org-1:prop-low-1" }),
+      expect.objectContaining({ jobId: "genDraft_org-1_prop-low-1" }),
     );
   });
 
@@ -1893,7 +1893,7 @@ describe("computeFreshness — Win #17 low-signal drafter gate", () => {
     expect(mockLlmQueueAdd).toHaveBeenCalledWith(
       "generate-doc-update-draft",
       expect.objectContaining({ orgId: "org-1", proposalId: "prop-multi-1" }),
-      expect.objectContaining({ jobId: "genDraft:org-1:prop-multi-1" }),
+      expect.objectContaining({ jobId: "genDraft_org-1_prop-multi-1" }),
     );
   });
 
@@ -1966,7 +1966,7 @@ describe("computeFreshness — Win #17 low-signal drafter gate", () => {
     expect(mockLlmQueueAdd).toHaveBeenCalledWith(
       "generate-doc-update-draft",
       expect.objectContaining({ orgId: "org-1", proposalId: "prop-escalating-strong" }),
-      expect.objectContaining({ jobId: "genDraft:org-1:prop-escalating-strong" }),
+      expect.objectContaining({ jobId: "genDraft_org-1_prop-escalating-strong" }),
     );
   });
 });

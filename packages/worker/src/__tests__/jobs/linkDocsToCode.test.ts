@@ -262,7 +262,7 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
     expect(queueInstance.add).toHaveBeenCalledWith(
       "compute-freshness",
       expect.objectContaining({ orgId: "org-1" }),
-      expect.objectContaining({ jobId: expect.stringContaining("computeFreshness:org-1:") }),
+      expect.objectContaining({ jobId: expect.stringContaining("computeFreshness_org-1_") }),
     );
   });
 
@@ -652,7 +652,7 @@ describe("linkDocsToCode job — syncStage gate (B5.4)", () => {
     expect(queueAdd).toHaveBeenCalledWith(
       "compute-freshness",
       { orgId: "org-1", parentRequestId: null },
-      expect.objectContaining({ jobId: expect.stringContaining("computeFreshness:org-1:") }),
+      expect.objectContaining({ jobId: expect.stringContaining("computeFreshness_org-1_") }),
     );
   });
 
@@ -671,7 +671,7 @@ describe("linkDocsToCode job — syncStage gate (B5.4)", () => {
     expect(queueAdd).toHaveBeenCalledWith(
       "compute-freshness",
       { orgId: "org-1", pageIds: ["page-1"], parentRequestId: null },
-      expect.objectContaining({ jobId: expect.stringContaining("computeFreshness:org-1:") }),
+      expect.objectContaining({ jobId: expect.stringContaining("computeFreshness_org-1_") }),
     );
   });
 
@@ -723,7 +723,7 @@ describe("linkDocsToCode job — syncStage gate (B5.4)", () => {
         advanceSyncStage: true,
         parentRequestId: null,
       },
-      expect.objectContaining({ jobId: expect.stringContaining("computeFreshness:org-1:") }),
+      expect.objectContaining({ jobId: expect.stringContaining("computeFreshness_org-1_") }),
     );
   });
 
@@ -803,7 +803,7 @@ describe("linkDocsToCode job — syncStage gate (B5.4)", () => {
     expect(queueAdd).toHaveBeenCalledWith(
       "compute-freshness",
       { orgId: "org-1", pageIds: ["page-1"], parentRequestId: null },
-      expect.objectContaining({ jobId: expect.stringContaining("computeFreshness:org-1:") }),
+      expect.objectContaining({ jobId: expect.stringContaining("computeFreshness_org-1_") }),
     );
     // Did NOT consult the cancel column (gated out before findUnique).
     expect(prisma.confluenceConnection.findUnique).not.toHaveBeenCalled();

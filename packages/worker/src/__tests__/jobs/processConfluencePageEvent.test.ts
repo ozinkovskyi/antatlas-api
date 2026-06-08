@@ -140,7 +140,7 @@ describe("processConfluencePageEvent", () => {
         pageIds: ["db-page-1"],
         parentRequestId: null,
       },
-      expect.objectContaining({ jobId: expect.stringContaining("linkDocs:org-1:") }),
+      expect.objectContaining({ jobId: expect.stringContaining("linkDocs_org-1_") }),
     );
   });
 

@@ -17,8 +17,15 @@
 //     collisions; trust boundary is the explicit key, not UUID randomness.
 //   - Webhook entrypoints are pre-auth so they use the provider's
 //     delivery UUID instead of orgId.
-//   - Lock-busy re-enqueues in runWithOrgLock.ts append `:retry${N}` so
+//   - Lock-busy re-enqueues in runWithOrgLock.ts append `_retry${N}` so
 //     legitimate backoff retries don't dedup against themselves.
+//
+// Separator chosen: `_` (NOT `:`). BullMQ 5.x explicitly rejects custom
+// jobIds containing `:` at runtime (Job.validateOptions throws
+// "Custom Id cannot contain :") because `:` is BullMQ's internal Redis
+// key delimiter (`bull:<queue>:<jobId>`). The convention memo's `:`-style
+// table was theoretical; we ship `_` in practice. Bug fixed 2026-06-08
+// after the live "GitHub 0% forever" incident.
 
 import { JOBS } from "../constants.js";
 
@@ -59,46 +66,46 @@ export type JobIdIdentity =
 export function deriveJobId(id: JobIdIdentity): string {
   switch (id.jobName) {
     case JOBS.PROCESS_PUSH_EVENT:
-      return `push:${id.deliveryId}`;
+      return `push_${id.deliveryId}`;
     case JOBS.PROCESS_PR_WEBHOOK:
-      return `pr:${id.deliveryId}`;
+      return `pr_${id.deliveryId}`;
     case JOBS.PROCESS_CONFLUENCE_PAGE_EVENT:
-      return `confluencePage:${id.orgId}:${id.confluencePageId}:${id.eventType}:${id.occurredAt}`;
+      return `confluencePage_${id.orgId}_${id.confluencePageId}_${id.eventType}_${id.occurredAt}`;
     case JOBS.INGEST_REPOS:
-      return `ingestRepos:${id.orgId}`;
+      return `ingestRepos_${id.orgId}`;
     case JOBS.INGEST_CONFLUENCE:
-      return `ingestConfluence:${id.orgId}`;
+      return `ingestConfluence_${id.orgId}`;
     case JOBS.EXTRACT_DEPENDENCIES:
-      return `extractDeps:${id.orgId}:${id.triggerJobId}`;
+      return `extractDeps_${id.orgId}_${id.triggerJobId}`;
     case JOBS.BUILD_ARCHITECTURE:
-      return `buildArch:${id.orgId}:${id.triggerJobId}`;
+      return `buildArch_${id.orgId}_${id.triggerJobId}`;
     case JOBS.LINK_DOCS_TO_CODE:
-      return `linkDocs:${id.orgId}:${id.triggerJobId}`;
+      return `linkDocs_${id.orgId}_${id.triggerJobId}`;
     case JOBS.COMPUTE_FRESHNESS:
       // Discriminate the two computeFreshness shapes by which identity
       // field was supplied. `pageId` → targeted; otherwise chain hop.
       return "pageId" in id
-        ? `computeFreshness:${id.orgId}:${id.pageId}`
-        : `computeFreshness:${id.orgId}:${id.triggerJobId}`;
+        ? `computeFreshness_${id.orgId}_${id.pageId}`
+        : `computeFreshness_${id.orgId}_${id.triggerJobId}`;
     case JOBS.GENERATE_DOC_UPDATE_DRAFT:
-      return `genDraft:${id.orgId}:${id.proposalId}`;
+      return `genDraft_${id.orgId}_${id.proposalId}`;
     case JOBS.WRITE_PROPOSAL_DRAFT_TO_CONFLUENCE:
-      return `writeProposal:${id.orgId}:${id.proposalId}`;
+      return `writeProposal_${id.orgId}_${id.proposalId}`;
     case JOBS.SEND_SLACK_ALERT:
-      return `slack:${id.orgId}:${id.alertHash}`;
+      return `slack_${id.orgId}_${id.alertHash}`;
     case JOBS.CLASSIFY_CHANGE:
-      return `classifyChange:${id.orgId}:${id.eventId}`;
+      return `classifyChange_${id.orgId}_${id.eventId}`;
     case JOBS.EXTRACT_SPEC_DIFF:
-      return `extractSpec:${id.orgId}:${id.eventId}`;
+      return `extractSpec_${id.orgId}_${id.eventId}`;
     case JOBS.EXTRACT_DOC_IN_REPO_DIFF:
-      return `extractDocDiff:${id.orgId}:${id.eventId}`;
+      return `extractDocDiff_${id.orgId}_${id.eventId}`;
     case JOBS.POLL_ALL_REPOS_FOR_CHANGES:
-      return `pollAllRepos:${id.tick}`;
+      return `pollAllRepos_${id.tick}`;
     case JOBS.GENERATE_DOCS:
-      return `generateDocs:${id.orgId}:${id.spaceId}`;
+      return `generateDocs_${id.orgId}_${id.spaceId}`;
     case JOBS.NIGHTLY_FULL_SYNC:
-      return `nightlySync:${id.tick}`;
+      return `nightlySync_${id.tick}`;
     case JOBS.REAP_RETENTION:
-      return `reapRetention:${id.tick}`;
+      return `reapRetention_${id.tick}`;
   }
 }

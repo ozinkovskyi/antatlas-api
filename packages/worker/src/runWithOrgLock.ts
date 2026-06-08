@@ -133,20 +133,23 @@ export async function runWithOrgLock<T>(
     return undefined;
   }
   const delay = nextLockBusyDelayMs(retries);
-  // ATL-015 — lock-busy re-enqueues append `:retry${N}` to the original
+  // ATL-015 — lock-busy re-enqueues append `_retry${N}` to the original
   // jobId so each backoff attempt has a distinct key. Without this, the
   // jobId-based dedup would block legitimate retries. Falls back to
-  // `<jobName>:<jobId>` when the original job didn't carry an explicit
+  // `<jobName>_<jobId>` when the original job didn't carry an explicit
   // jobId (e.g., pre-ATL-015 jobs still in the queue during cutover, or
   // synthetic test jobs that don't construct an opts field).
-  const baseJobId = job.opts?.jobId ?? `${job.name}:${job.id}`;
+  //
+  // Note: BullMQ rejects custom jobIds containing `:` (reserved for its
+  // internal Redis key separator) — hence `_`.
+  const baseJobId = job.opts?.jobId ?? `${job.name}_${job.id}`;
   await enqueue(
     queue,
     job.name as JobName,
     { ...job.data, _lockBusyRetries: retries },
     {
       parentJob: job as Job<{ parentRequestId?: string | null }>,
-      opts: { delay, jobId: `${baseJobId}:retry${retries}` },
+      opts: { delay, jobId: `${baseJobId}_retry${retries}` },
     },
   );
   logger.warn(

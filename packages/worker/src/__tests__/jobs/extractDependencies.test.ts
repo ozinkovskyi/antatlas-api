@@ -91,7 +91,7 @@ describe("extractDependencies — Win #11 skip-already-extracted", () => {
     expect(mockQueueAdd).toHaveBeenCalledWith(
       "build-architecture",
       expect.objectContaining({ orgId: "org-1" }),
-      expect.objectContaining({ jobId: expect.stringContaining("buildArch:org-1:") }),
+      expect.objectContaining({ jobId: expect.stringContaining("buildArch_org-1_") }),
     );
   });
 
