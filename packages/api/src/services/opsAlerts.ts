@@ -9,7 +9,10 @@
 // restart resets the dedupe (acceptable trade-off — restart is rare,
 // and a fresh process should re-fire if skew is still present).
 
+import { createLogger } from "@antatlas/shared";
 import { config } from "../config.js";
+
+const logger = createLogger("opsAlerts");
 
 let lastSkewKey: string | null = null;
 
@@ -76,13 +79,16 @@ export function notifyDeploySkew(p: DeploySkewPayload): void {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   }).catch((err: unknown) => {
-    // No pino in the API package — use console so the line still shows
-    // up in fly/docker logs without forcing a new dep.
-    // eslint-disable-next-line no-console
-    console.warn("[opsAlerts] Slack POST failed", {
-      err: err instanceof Error ? err.message : String(err),
-      apiSha: p.apiSha,
-      workerSha: p.workerSha,
-    });
+    // ATL-048: swapped from console.warn to the structured logger so
+    // REDACT_PATHS applies. Caller is still un-awaited; logger.warn is
+    // synchronous-non-throwing per pino contract.
+    logger.warn(
+      {
+        err,
+        apiSha: p.apiSha,
+        workerSha: p.workerSha,
+      },
+      "Slack POST failed",
+    );
   });
 }

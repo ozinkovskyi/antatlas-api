@@ -1,8 +1,10 @@
 import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
-import pino from "pino";
 import {
   JOBS,
+  enqueue,
+  deriveJobId,
+  ProcessPushEventPayloadSchema,
   type ChangePathKind,
   type ClassifyChangePayload,
   type ProcessPushEventPayload,
@@ -10,9 +12,10 @@ import {
 } from "@antatlas/shared";
 import { webhookQueue, freshnessQueue } from "../queues.js";
 import { affectedPagesForCommit } from "./affectedPagesForCommit.js";
+import { baseLogger, sharedLogger } from "../lib/logger.js";
 
 const prisma = new PrismaClient();
-const logger = pino({ name: "processPushEvent" });
+const logger = baseLogger("processPushEvent");
 
 // P1.2b — push-event ingestion.
 //
@@ -38,6 +41,8 @@ function commitToPaths(
 }
 
 export async function processPushEvent(job: Job<ProcessPushEventPayload>) {
+  const logger = sharedLogger("processPushEvent", job);
+  ProcessPushEventPayloadSchema.parse(job.data); // ATL-016
   const { orgId, repoId, ref, commits } = job.data;
   logger.info(
     { orgId, repoId, ref, commitCount: commits.length, jobId: job.id },
@@ -98,7 +103,16 @@ export async function processPushEvent(job: Job<ProcessPushEventPayload>) {
         eventId: event.id,
         paths,
       };
-      await webhookQueue.add(JOBS.CLASSIFY_CHANGE, classifyPayload);
+      await enqueue(webhookQueue, JOBS.CLASSIFY_CHANGE, classifyPayload, {
+        parentJob: job as Job<{ parentRequestId?: string | null }>,
+        opts: {
+          jobId: deriveJobId({
+            jobName: JOBS.CLASSIFY_CHANGE,
+            orgId,
+            eventId: event.id,
+          }),
+        },
+      });
       classifyEnqueued++;
 
       // K2 — keep `File.lastCommitDate` in sync with the new event so
@@ -163,7 +177,21 @@ export async function processPushEvent(job: Job<ProcessPushEventPayload>) {
   });
   let freshnessEnqueued = 0;
   if (affectedPageIds.length > 0) {
-    await freshnessQueue.add(JOBS.COMPUTE_FRESHNESS, { orgId, pageIds: affectedPageIds });
+    await enqueue(
+      freshnessQueue,
+      JOBS.COMPUTE_FRESHNESS,
+      { orgId, pageIds: affectedPageIds },
+      {
+        parentJob: job as Job<{ parentRequestId?: string | null }>,
+        opts: {
+          jobId: deriveJobId({
+            jobName: JOBS.COMPUTE_FRESHNESS,
+            orgId,
+            triggerJobId: job.id ?? `processPushEvent:${repoId}`,
+          }),
+        },
+      },
+    );
     freshnessEnqueued = affectedPageIds.length;
     logger.info(
       { orgId, repoId, pageIds: affectedPageIds, count: affectedPageIds.length },

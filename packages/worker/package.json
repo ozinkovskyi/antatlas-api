@@ -11,6 +11,7 @@
     "backfill:confluence-fingerprint": "node --env-file=../../.env dist/scripts/backfillConfluencePageFingerprint.js",
     "eval:matching": "node dist/eval/matching/runEval.js",
     "typecheck": "tsc --noEmit",
+    "lint": "eslint src",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage"

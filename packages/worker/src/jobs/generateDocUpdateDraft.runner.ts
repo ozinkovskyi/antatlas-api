@@ -19,9 +19,12 @@
 import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
 import IORedis, { type Redis } from "ioredis";
-import pino from "pino";
 
-import { JOBS, type GenerateDocUpdateDraftPayload } from "@antatlas/shared";
+import {
+  JOBS,
+  GenerateDocUpdateDraftPayloadSchema,
+  type GenerateDocUpdateDraftPayload,
+} from "@antatlas/shared";
 import { config } from "../config.js";
 import {
   callClaudeExtendedWithUsage,
@@ -41,9 +44,10 @@ import {
   type PageBodyFetcher,
 } from "./generateDocUpdateDraft.js";
 import { RedisTokenLedger, asLedgerRedis } from "./redisTokenLedger.js";
+import { baseLogger, sharedLogger } from "../lib/logger.js";
 
 const prisma = new PrismaClient();
-const logger = pino({ name: "generateDocUpdateDraft" });
+const logger = baseLogger("generateDocUpdateDraft");
 
 // Single Redis client for the drafter's token ledger. Distinct from the
 // BullMQ connection (BullMQ owns its own; mixing concerns invites lock
@@ -83,6 +87,8 @@ const productionFetcher: PageBodyFetcher = {
 export async function processProposalDraft(
   job: Job<GenerateDocUpdateDraftPayload>,
 ): Promise<void> {
+  const logger = sharedLogger("generateDocUpdateDraft", job);
+  GenerateDocUpdateDraftPayloadSchema.parse(job.data); // ATL-016
   const { proposalId } = job.data;
   const ledger = new RedisTokenLedger(asLedgerRedis(getLedgerRedis()));
   // Win #15b + #16 — bind the DEFAULT drafter model at the runner edge,

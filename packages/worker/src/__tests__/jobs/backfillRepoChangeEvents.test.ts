@@ -562,6 +562,7 @@ describe("backfillRepoChangeEvents (P1.2d)", () => {
       expect(freshnessCalls[0]![1]).toEqual({
         orgId: "org-1",
         pageIds: expect.arrayContaining(["page-A", "page-B"]),
+        parentRequestId: null,
       });
     });
 

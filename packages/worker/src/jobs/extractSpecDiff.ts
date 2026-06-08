@@ -1,13 +1,17 @@
 import type { Job } from "bullmq";
 import { PrismaClient, Prisma } from "@prisma/client";
-import pino from "pino";
-import { JOBS, type ExtractSpecDiffPayload } from "@antatlas/shared";
+import {
+  JOBS,
+  ExtractSpecDiffPayloadSchema,
+  type ExtractSpecDiffPayload,
+} from "@antatlas/shared";
 import { getInstallationToken, getFileContent } from "../integrations/github.client.js";
 import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
 import { diffSpecs } from "../parsers/specDiff.js";
+import { baseLogger, sharedLogger } from "../lib/logger.js";
 
 const prisma = new PrismaClient();
-const logger = pino({ name: "extractSpecDiff" });
+const logger = baseLogger("extractSpecDiff");
 
 // P1.3b — diff a spec at parentSha vs. eventSha and emit SpecChangeSignal rows.
 //
@@ -22,6 +26,8 @@ const logger = pino({ name: "extractSpecDiff" });
 // P1.4 with a follow-up unique index when the shape stabilizes.
 
 export async function extractSpecDiff(job: Job<ExtractSpecDiffPayload>) {
+  const logger = sharedLogger("extractSpecDiff", job);
+  ExtractSpecDiffPayloadSchema.parse(job.data); // ATL-016
   const { orgId, repoId, eventId, specPath, beforeSha, afterSha } = job.data;
   logger.info(
     { orgId, repoId, eventId, specPath, beforeSha, afterSha },

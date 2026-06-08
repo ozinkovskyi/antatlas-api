@@ -7,9 +7,14 @@
 
 import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
-import pino from "pino";
 
-import { JOBS, type WriteProposalDraftToConfluencePayload } from "@antatlas/shared";
+import {
+  JOBS,
+  enqueue,
+  deriveJobId,
+  WriteProposalDraftToConfluencePayloadSchema,
+  type WriteProposalDraftToConfluencePayload,
+} from "@antatlas/shared";
 import {
   getValidToken,
   getCurrentPageVersion,
@@ -22,9 +27,10 @@ import {
   writeProposalDraftToConfluence,
   type ConfluenceWriter,
 } from "./writeProposalDraftToConfluence.js";
+import { baseLogger, sharedLogger } from "../lib/logger.js";
 
 const prisma = new PrismaClient();
-const logger = pino({ name: "writeProposalDraftToConfluence" });
+const logger = baseLogger("writeProposalDraftToConfluence");
 
 const productionConfluence: ConfluenceWriter = {
   getValidToken,
@@ -36,6 +42,8 @@ const productionConfluence: ConfluenceWriter = {
 export async function processWriteProposalDraft(
   job: Job<WriteProposalDraftToConfluencePayload>,
 ): Promise<void> {
+  const logger = sharedLogger("writeProposalDraftToConfluence", job);
+  WriteProposalDraftToConfluencePayloadSchema.parse(job.data); // ATL-016
   const { proposalId } = job.data;
   const outcome = await writeProposalDraftToConfluence(
     {
@@ -48,7 +56,24 @@ export async function processWriteProposalDraft(
       // Confluence ingest. Mirrors the /mark-updated endpoint's last
       // step (freshness.ts:949-954).
       enqueueComputeFreshness: async (payload) => {
-        await freshnessQueue.add(JOBS.COMPUTE_FRESHNESS, payload);
+        // payload shape: { orgId, pageIds?: string[] } from the orchestrator.
+        // Targeted single-page recompute when pageIds.length === 1 (the
+        // mark-updated semantics); otherwise chain-hop keyed on this job.
+        const onePage = payload.pageIds?.length === 1 ? payload.pageIds[0] : null;
+        await enqueue(freshnessQueue, JOBS.COMPUTE_FRESHNESS, payload, {
+          parentJob: job as Job<{ parentRequestId?: string | null }>,
+          opts: {
+            jobId: deriveJobId(
+              onePage
+                ? { jobName: JOBS.COMPUTE_FRESHNESS, orgId: payload.orgId, pageId: onePage }
+                : {
+                    jobName: JOBS.COMPUTE_FRESHNESS,
+                    orgId: payload.orgId,
+                    triggerJobId: job.id ?? `writeProposalDraft:${proposalId}`,
+                  },
+            ),
+          },
+        });
       },
     },
     proposalId,

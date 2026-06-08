@@ -6,6 +6,12 @@ import {
   SYNC_STALE_MINUTES,
   parseCommitKind,
   truncateCommitHeadline,
+  enqueue,
+  deriveJobId,
+  GitHubInstallationPayloadSchema,
+  GitHubInstallationRepositoriesPayloadSchema,
+  GitHubPullRequestPayloadSchema,
+  GitHubPushPayloadSchema,
 } from "@antatlas/shared";
 import { generateInstallUrl, verifyWebhookSignature, getInstallationToken, getInstallation, listInstallationRepos } from "../services/github.service.js";
 import {
@@ -18,7 +24,6 @@ import {
 } from "../services/queue.service.js";
 import { orgContext, resolveOrg } from "../middleware/orgContext.js";
 import { requireRole } from "../middleware/requireRole.js";
-import { withParentRequestId } from "../plugins/observability.js";
 import { recordAuditEvent } from "../lib/audit.js";
 import type {
   GitHubInstallationPayload,
@@ -333,7 +338,12 @@ export async function githubRoutes(fastify: FastifyInstance) {
           githubRepoIds: newGithubRepoIds,
         };
         validateIngestReposPayload(enqueuePayload);
-        await githubQueue.add(JOBS.INGEST_REPOS, enqueuePayload);
+        await enqueue(githubQueue, JOBS.INGEST_REPOS, enqueuePayload, {
+          request,
+          opts: {
+            jobId: deriveJobId({ jobName: JOBS.INGEST_REPOS, orgId: request.org.id }),
+          },
+        });
       }
 
       const repos = await prisma.repository.findMany({
@@ -452,7 +462,12 @@ export async function githubRoutes(fastify: FastifyInstance) {
         syncJobId: syncJob.id,
       };
       validateIngestReposPayload(enqueuePayload);
-      await githubQueue.add(JOBS.INGEST_REPOS, enqueuePayload);
+      await enqueue(githubQueue, JOBS.INGEST_REPOS, enqueuePayload, {
+        request,
+        opts: {
+          jobId: deriveJobId({ jobName: JOBS.INGEST_REPOS, orgId: request.org.id }),
+        },
+      });
 
       // B7 — audit github connect. Security-relevant: identifies who
       // brought a Github account under AntAtlas's control for this org.
@@ -491,11 +506,19 @@ export async function githubRoutes(fastify: FastifyInstance) {
     // headers + signature-match outcome + payload-size only — NEVER the
     // raw body. Body bytes are PR titles + diff metadata we don't need
     // in structured logs.
+    //
+    // ATL-049 — adds `action: "webhook.github.received"` so this log line
+    // is grep-able alongside the other 4 handler action logs (org.create,
+    // repo.refresh, freshness.refresh, proposal.approve/dismiss). Keeps
+    // the existing message string + `eventType` field for back-compat
+    // with the J1 regression test.
     const eventTypeHeader = request.headers["x-github-event"] as string | undefined;
     const deliveryId = request.headers["x-github-delivery"] as string | undefined;
     const signatureValid = !!signature && verifyWebhookSignature(rawBody, signature);
     fastify.log.info(
       {
+        action: "webhook.github.received",
+        orgId: null,
         eventType: eventTypeHeader ?? null,
         deliveryId: deliveryId ?? null,
         bodyBytes: rawBody.length,
@@ -510,10 +533,30 @@ export async function githubRoutes(fastify: FastifyInstance) {
     }
 
     const eventType = eventTypeHeader ?? "";
-    const payload = JSON.parse(rawBody);
+    let payload: unknown;
+    try {
+      payload = JSON.parse(rawBody);
+    } catch {
+      return reply.code(400).send({ error: "Invalid JSON body" });
+    }
 
     if (eventType === "installation") {
-      const installPayload = payload as GitHubInstallationPayload;
+      // ATL-016 — Zod-validate. ZodError → 400 + structured log; never the body.
+      let installPayload;
+      try {
+        installPayload = GitHubInstallationPayloadSchema.parse(payload);
+      } catch (err) {
+        fastify.log.warn(
+          {
+            action: "webhook.validation_failed",
+            eventType,
+            deliveryId: deliveryId ?? null,
+            message: err instanceof Error ? err.message : String(err),
+          },
+          "GitHub installation webhook validation failed",
+        );
+        return reply.code(400).send({ error: "Invalid webhook body" });
+      }
       fastify.log.info(
         { action: installPayload.action, installationId: installPayload.installation.id },
         "GitHub installation event",
@@ -536,7 +579,21 @@ export async function githubRoutes(fastify: FastifyInstance) {
     }
 
     if (eventType === "pull_request") {
-      const prPayload = payload as GitHubPullRequestPayload;
+      let prPayload;
+      try {
+        prPayload = GitHubPullRequestPayloadSchema.parse(payload);
+      } catch (err) {
+        fastify.log.warn(
+          {
+            action: "webhook.validation_failed",
+            eventType,
+            deliveryId: deliveryId ?? null,
+            message: err instanceof Error ? err.message : String(err),
+          },
+          "GitHub pull_request webhook validation failed",
+        );
+        return reply.code(400).send({ error: "Invalid webhook body" });
+      }
       if (prPayload.action === "closed" && prPayload.pull_request.merged) {
         // Find org by GitHub repo ID
         const repo = await prisma.repository.findFirst({
@@ -544,20 +601,28 @@ export async function githubRoutes(fastify: FastifyInstance) {
         });
 
         if (repo) {
-          await webhookQueue.add(
+          await enqueue(
+            webhookQueue,
             JOBS.PROCESS_PR_WEBHOOK,
-            withParentRequestId(
-              {
-                orgId: repo.orgId,
-                repoId: repo.id,
-                prNumber: prPayload.number,
-                prTitle: prPayload.pull_request.title,
-                prAuthor: prPayload.pull_request.user.login,
-                mergedAt: prPayload.pull_request.merged_at!,
-                changedFiles: [], // worker fetches the actual files
-              },
+            {
+              orgId: repo.orgId,
+              repoId: repo.id,
+              prNumber: prPayload.number,
+              prTitle: prPayload.pull_request.title,
+              prAuthor: prPayload.pull_request.user.login,
+              mergedAt: prPayload.pull_request.merged_at!,
+              changedFiles: [], // worker fetches the actual files
+            },
+            {
               request,
-            ),
+              opts: {
+                jobId: deriveJobId({
+                  jobName: JOBS.PROCESS_PR_WEBHOOK,
+                  // deliveryId resolved at the top of the webhook handler.
+                  deliveryId: deliveryId ?? `pr-fallback:${prPayload.number}:${prPayload.pull_request.merged_at}`,
+                }),
+              },
+            },
           );
           fastify.log.info(
             { prNumber: prPayload.number, repoFullName: prPayload.repository.full_name },
@@ -569,7 +634,21 @@ export async function githubRoutes(fastify: FastifyInstance) {
     }
 
     if (eventType === "push") {
-      const pushPayload = payload as GitHubPushPayload;
+      let pushPayload;
+      try {
+        pushPayload = GitHubPushPayloadSchema.parse(payload);
+      } catch (err) {
+        fastify.log.warn(
+          {
+            action: "webhook.validation_failed",
+            eventType,
+            deliveryId: deliveryId ?? null,
+            message: err instanceof Error ? err.message : String(err),
+          },
+          "GitHub push webhook validation failed",
+        );
+        return reply.code(400).send({ error: "Invalid webhook body" });
+      }
 
       // Skip branch create/delete and tag pushes carrying no commits — nothing
       // useful to ingest into the event log.
@@ -633,7 +712,16 @@ export async function githubRoutes(fastify: FastifyInstance) {
         commits,
       };
 
-      await webhookQueue.add(JOBS.PROCESS_PUSH_EVENT, jobPayload);
+      await enqueue(webhookQueue, JOBS.PROCESS_PUSH_EVENT, jobPayload, {
+        request,
+        opts: {
+          jobId: deriveJobId({
+            jobName: JOBS.PROCESS_PUSH_EVENT,
+            // GitHub re-deliveries reuse the X-GitHub-Delivery UUID — perfect dedup key.
+            deliveryId: deliveryId ?? `push-fallback:${pushPayload.repository.id}:${pushPayload.after}`,
+          }),
+        },
+      });
 
       fastify.log.info(
         {
@@ -648,7 +736,21 @@ export async function githubRoutes(fastify: FastifyInstance) {
     }
 
     if (eventType === "installation_repositories") {
-      const repoPayload = payload as GitHubInstallationRepositoriesPayload;
+      let repoPayload;
+      try {
+        repoPayload = GitHubInstallationRepositoriesPayloadSchema.parse(payload);
+      } catch (err) {
+        fastify.log.warn(
+          {
+            action: "webhook.validation_failed",
+            eventType,
+            deliveryId: deliveryId ?? null,
+            message: err instanceof Error ? err.message : String(err),
+          },
+          "GitHub installation_repositories webhook validation failed",
+        );
+        return reply.code(400).send({ error: "Invalid webhook body" });
+      }
 
       // Find org by installation ID
       const connection = await prisma.gitHubConnection.findFirst({
@@ -675,7 +777,12 @@ export async function githubRoutes(fastify: FastifyInstance) {
             installationId: repoPayload.installation.id,
           };
           validateIngestReposPayload(enqueuePayload);
-          await githubQueue.add(JOBS.INGEST_REPOS, enqueuePayload);
+          await enqueue(githubQueue, JOBS.INGEST_REPOS, enqueuePayload, {
+            request,
+            opts: {
+              jobId: deriveJobId({ jobName: JOBS.INGEST_REPOS, orgId: connection.orgId }),
+            },
+          });
           fastify.log.info(
             { added: repoPayload.repositories_added.map((r) => r.full_name) },
             "Triggered ingestion for new repos",

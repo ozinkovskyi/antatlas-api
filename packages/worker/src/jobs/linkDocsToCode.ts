@@ -1,11 +1,13 @@
 import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
-import pino from "pino";
 import {
   JOBS,
   decide,
   resolveFreshnessConfig,
   stripCodeFences,
+  enqueue,
+  deriveJobId,
+  LinkDocsToCodePayloadSchema,
   type LinkDocsToCodePayload,
 } from "@antatlas/shared";
 import { LINKING_SYSTEM_PROMPT, makeRoleCaller } from "../integrations/claude.client.js";
@@ -14,13 +16,17 @@ import { getValidToken, getPageContent } from "../integrations/confluence.client
 import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
 import { collectDeterministicSignals, collectSpecSignals, llmLinksToSignalsWithDrops, type LLMLink, type SignalForPersistence, type SpecForCollect } from "../matching/collectSignals.js";
 import { persistMatchDecision } from "../matching/persistMatchDecision.js";
+import { baseLogger, sharedLogger } from "../lib/logger.js";
 
 const LINK_CONCURRENCY = 3;
 
 const prisma = new PrismaClient();
-const logger = pino({ name: "linkDocsToCode" });
+const logger = baseLogger("linkDocsToCode");
 
 export async function process(job: Job<LinkDocsToCodePayload>) {
+  const logger = sharedLogger("linkDocsToCode", job);
+  // ATL-016 — validate payload shape at the consumer entry.
+  LinkDocsToCodePayloadSchema.parse(job.data);
   try {
     return await runLink(job);
   } catch (err) {
@@ -46,6 +52,7 @@ export async function process(job: Job<LinkDocsToCodePayload>) {
 }
 
 async function runLink(job: Job<LinkDocsToCodePayload>) {
+  const logger = sharedLogger("linkDocsToCode", job);
   const { orgId, pageIds, advanceSyncStage } = job.data;
   logger.info({ orgId, targeted: !!pageIds, advanceSyncStage }, "Starting doc-code linking");
 
@@ -352,7 +359,16 @@ ${repoSummary.map((r) => `- ${r.name}: ${r.topLevelDirs.join(", ")}`).join("\n")
   const computePayload: { orgId: string; pageIds?: string[]; advanceSyncStage?: boolean } = pageIds
     ? { orgId, pageIds, ...(advanceSyncStage ? { advanceSyncStage: true } : {}) }
     : { orgId };
-  await freshnessQueue.add(JOBS.COMPUTE_FRESHNESS, computePayload);
+  await enqueue(freshnessQueue, JOBS.COMPUTE_FRESHNESS, computePayload, {
+    parentJob: job as Job<{ parentRequestId?: string | null }>,
+    opts: {
+      jobId: deriveJobId({
+        jobName: JOBS.COMPUTE_FRESHNESS,
+        orgId,
+        triggerJobId: job.id ?? `linkDocsToCode:${orgId}`,
+      }),
+    },
+  });
   await freshnessQueue.close();
 
   logger.info(

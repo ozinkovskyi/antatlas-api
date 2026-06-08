@@ -262,6 +262,7 @@ describe("linkDocsToCode job — back-compat DocCodeRef writes", () => {
     expect(queueInstance.add).toHaveBeenCalledWith(
       "compute-freshness",
       expect.objectContaining({ orgId: "org-1" }),
+      expect.objectContaining({ jobId: expect.stringContaining("computeFreshness:org-1:") }),
     );
   });
 
@@ -648,7 +649,11 @@ describe("linkDocsToCode job — syncStage gate (B5.4)", () => {
         data: { syncStage: "computing" },
       }),
     );
-    expect(queueAdd).toHaveBeenCalledWith("compute-freshness", { orgId: "org-1" });
+    expect(queueAdd).toHaveBeenCalledWith(
+      "compute-freshness",
+      { orgId: "org-1", parentRequestId: null },
+      expect.objectContaining({ jobId: expect.stringContaining("computeFreshness:org-1:") }),
+    );
   });
 
   it("targeted success does NOT touch syncStage and forwards pageIds to compute", async () => {
@@ -663,7 +668,11 @@ describe("linkDocsToCode job — syncStage gate (B5.4)", () => {
     await process(makeJob({ orgId: "org-1", pageIds: ["page-1"] }));
 
     expect(prisma.confluenceConnection.update).not.toHaveBeenCalled();
-    expect(queueAdd).toHaveBeenCalledWith("compute-freshness", { orgId: "org-1", pageIds: ["page-1"] });
+    expect(queueAdd).toHaveBeenCalledWith(
+      "compute-freshness",
+      { orgId: "org-1", pageIds: ["page-1"], parentRequestId: null },
+      expect.objectContaining({ jobId: expect.stringContaining("computeFreshness:org-1:") }),
+    );
   });
 
   it("org-wide error writes syncStage='done' with syncError and re-throws", async () => {
@@ -706,11 +715,16 @@ describe("linkDocsToCode job — syncStage gate (B5.4)", () => {
         data: { syncStage: "computing" },
       }),
     );
-    expect(queueAdd).toHaveBeenCalledWith("compute-freshness", {
-      orgId: "org-1",
-      pageIds: ["page-1"],
-      advanceSyncStage: true,
-    });
+    expect(queueAdd).toHaveBeenCalledWith(
+      "compute-freshness",
+      {
+        orgId: "org-1",
+        pageIds: ["page-1"],
+        advanceSyncStage: true,
+        parentRequestId: null,
+      },
+      expect.objectContaining({ jobId: expect.stringContaining("computeFreshness:org-1:") }),
+    );
   });
 
   it("targeted error WITH advanceSyncStage=true writes syncStage='done' (refresh failure surfaces in UI)", async () => {
@@ -786,7 +800,11 @@ describe("linkDocsToCode job — syncStage gate (B5.4)", () => {
     // Did NOT write syncStage at all (side channel).
     expect(prisma.confluenceConnection.update).not.toHaveBeenCalled();
     // DID enqueue compute as a side channel (no advanceSyncStage).
-    expect(queueAdd).toHaveBeenCalledWith("compute-freshness", { orgId: "org-1", pageIds: ["page-1"] });
+    expect(queueAdd).toHaveBeenCalledWith(
+      "compute-freshness",
+      { orgId: "org-1", pageIds: ["page-1"], parentRequestId: null },
+      expect.objectContaining({ jobId: expect.stringContaining("computeFreshness:org-1:") }),
+    );
     // Did NOT consult the cancel column (gated out before findUnique).
     expect(prisma.confluenceConnection.findUnique).not.toHaveBeenCalled();
   });

@@ -9,6 +9,8 @@ import {
   withEphemeralFetch,
   isFreshnessEligible,
   JOBS,
+  enqueue,
+  deriveJobId,
   stripTrailingSourcesFooters,
   applyAttributionFooter,
   type DocProviderName,
@@ -17,7 +19,6 @@ import {
 } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
 import { requireRole } from "../middleware/requireRole.js";
-import { withParentRequestId } from "../plugins/observability.js";
 import { config } from "../config.js";
 import { llmQueue } from "../services/queue.service.js";
 import { resolveClerkUsers } from "../services/clerkUsers.service.js";
@@ -522,15 +523,23 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
         );
         if (writebackEnabled) {
           try {
-            await llmQueue.add(
+            await enqueue(
+              llmQueue,
               JOBS.WRITE_PROPOSAL_DRAFT_TO_CONFLUENCE,
-              withParentRequestId(
-                {
-                  orgId: request.org.id,
-                  proposalId: proposal.id,
-                } satisfies WriteProposalDraftToConfluencePayload,
+              {
+                orgId: request.org.id,
+                proposalId: proposal.id,
+              } satisfies WriteProposalDraftToConfluencePayload,
+              {
                 request,
-              ),
+                opts: {
+                  jobId: deriveJobId({
+                    jobName: JOBS.WRITE_PROPOSAL_DRAFT_TO_CONFLUENCE,
+                    orgId: request.org.id,
+                    proposalId: proposal.id,
+                  }),
+                },
+              },
             );
           } catch (err) {
             // Enqueue failure: roll the flip back so the UI doesn't show
@@ -579,6 +588,17 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
           entityId: proposal.id,
           metadata: { matchId: proposal.matchId, docSourceId: proposal.docSourceId },
         });
+
+        // ATL-049 — explicit action log alongside the audit row.
+        request.log.info(
+          {
+            action: "proposal.approve",
+            orgId: request.org.id,
+            proposalId: proposal.id,
+            writebackEnabled,
+          },
+          "Proposal approved",
+        );
 
         return reply.code(202).send({
           applying: true,
@@ -642,6 +662,17 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
           metadata: { category: body.category ?? null, matchId: proposal.matchId },
         });
 
+        // ATL-049 — explicit action log alongside the audit row.
+        request.log.info(
+          {
+            action: "proposal.dismiss",
+            orgId: request.org.id,
+            proposalId: proposal.id,
+            category: body.category ?? null,
+          },
+          "Proposal dismissed",
+        );
+
         return reply.send(updated);
       },
     );
@@ -683,10 +714,21 @@ export async function proposalsRoutes(fastify: FastifyInstance) {
             draftAutoRepairs: null as never,
           },
         });
-        await llmQueue.add(JOBS.GENERATE_DOC_UPDATE_DRAFT, {
-          orgId: proposal.orgId,
-          proposalId: proposal.id,
-        });
+        await enqueue(
+          llmQueue,
+          JOBS.GENERATE_DOC_UPDATE_DRAFT,
+          { orgId: proposal.orgId, proposalId: proposal.id },
+          {
+            request,
+            opts: {
+              jobId: deriveJobId({
+                jobName: JOBS.GENERATE_DOC_UPDATE_DRAFT,
+                orgId: proposal.orgId,
+                proposalId: proposal.id,
+              }),
+            },
+          },
+        );
         await recordAuditEvent({
           prisma,
           orgId: request.org.id,

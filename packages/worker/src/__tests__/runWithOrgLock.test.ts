@@ -77,7 +77,9 @@ describe("runWithOrgLock — B5.8 lock-busy retry", () => {
     expect(queue.add).toHaveBeenCalledOnce();
     const [name, payload, opts] = (queue.add as ReturnType<typeof vi.fn>).mock.calls[0]!;
     expect(name).toBe("ingest-confluence");
-    expect(payload).toEqual({ orgId: "org-1", _lockBusyRetries: 1 });
+    // ATL-046 — enqueue() injects parentRequestId; null here because the
+    // synthetic job in this test has no parentRequestId in its data.
+    expect(payload).toEqual({ orgId: "org-1", _lockBusyRetries: 1, parentRequestId: null });
     expect(opts.delay).toBeGreaterThanOrEqual(0);
     expect(opts.delay).toBeLessThan(5_000);
   });

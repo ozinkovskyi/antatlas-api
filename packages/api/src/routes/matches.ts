@@ -10,6 +10,8 @@ import {
   unconfirmMatch,
   NotFoundError,
   JOBS,
+  enqueue,
+  deriveJobId,
 } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
 import { requireRole } from "../middleware/requireRole.js";
@@ -360,10 +362,21 @@ export async function matchesRoutes(fastify: FastifyInstance) {
           select: { id: true },
         });
         if (page) {
-          await freshnessQueue.add(JOBS.COMPUTE_FRESHNESS, {
-            orgId: request.org.id,
-            pageIds: [page.id],
-          });
+          await enqueue(
+            freshnessQueue,
+            JOBS.COMPUTE_FRESHNESS,
+            { orgId: request.org.id, pageIds: [page.id] },
+            {
+              request,
+              opts: {
+                jobId: deriveJobId({
+                  jobName: JOBS.COMPUTE_FRESHNESS,
+                  orgId: request.org.id,
+                  pageId: page.id,
+                }),
+              },
+            },
+          );
         }
 
         const evidence = await loadEvidence(request.org.id, request.params.id);

@@ -1,6 +1,7 @@
 {
   "name": "antatlas-backend",
   "private": true,
+  "type": "module",
   "scripts": {
     "start": "bash scripts/service.sh api start && bash scripts/service.sh worker start",
     "stop": "bash scripts/service.sh api stop && bash scripts/service.sh worker stop",
@@ -21,16 +22,20 @@
     "db:generate": "pnpm --filter @antatlas/shared prisma generate",
     "db:migrate": "pnpm --filter @antatlas/shared prisma migrate dev",
     "db:push": "pnpm --filter @antatlas/shared prisma db push",
-    "lint": "pnpm -r lint",
+    "lint": "pnpm -r lint && bash scripts/lint-guards.sh",
     "pretest": "pnpm --filter @antatlas/shared build",
     "test": "pnpm -r test",
     "pretypecheck": "pnpm --filter @antatlas/shared build",
     "typecheck": "pnpm -r typecheck"
   },
   "devDependencies": {
+    "@eslint/js": "^9.0.0",
+    "eslint": "^9.0.0",
+    "globals": "^15.0.0",
     "pnpm": "^10.33.0",
     "tsx": "^4.21.0",
-    "typescript": "^5.6.0"
+    "typescript": "^5.6.0",
+    "typescript-eslint": "^8.0.0"
   },
   "pnpm": {
     "onlyBuiltDependencies": [

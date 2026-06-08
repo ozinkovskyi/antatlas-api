@@ -2,12 +2,8 @@ import { describe, it, expect } from "vitest";
 import Fastify from "fastify";
 import { PassThrough } from "node:stream";
 import pino from "pino";
-import type { FastifyRequest } from "fastify";
 
-import {
-  observabilityPlugin,
-  withParentRequestId,
-} from "../../plugins/observability.js";
+import { observabilityPlugin } from "../../plugins/observability.js";
 import { REDACT_PATHS } from "@antatlas/shared";
 
 // ATL-014 — Integration test for the Fastify observability plugin.
@@ -171,30 +167,7 @@ describe("observabilityPlugin — requestId generation + onResponse", () => {
   });
 });
 
-describe("withParentRequestId — BullMQ payload helper", () => {
-  it("injects parentRequestId from the request into the payload", () => {
-    const fakeRequest = { requestId: "req_abc12345xxxxxxx" } as FastifyRequest;
-    const out = withParentRequestId({ orgId: "org-1" }, fakeRequest);
-    expect(out).toEqual({ orgId: "org-1", parentRequestId: "req_abc12345xxxxxxx" });
-  });
-
-  it("returns the payload unchanged when no request is passed (worker self-enqueue)", () => {
-    const out = withParentRequestId({ orgId: "org-1" });
-    expect(out).toEqual({ orgId: "org-1" });
-    expect("parentRequestId" in out).toBe(false);
-  });
-
-  it("preserves arbitrary payload fields (no schema lock-in)", () => {
-    const fakeRequest = { requestId: "req_xxx12345xxxxxxx" } as FastifyRequest;
-    const out = withParentRequestId(
-      { orgId: "org-1", repoId: "repo-9", prNumber: 42 },
-      fakeRequest,
-    );
-    expect(out).toEqual({
-      orgId: "org-1",
-      repoId: "repo-9",
-      prNumber: 42,
-      parentRequestId: "req_xxx12345xxxxxxx",
-    });
-  });
-});
+// Note: `withParentRequestId` was removed in ATL-046 in favour of the
+// shared `enqueue()` wrapper at `packages/shared/src/queue/enqueue.ts`.
+// See `packages/shared/src/__tests__/queue/enqueue.test.ts` for the
+// replacement coverage.

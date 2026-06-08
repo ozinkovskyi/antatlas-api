@@ -1,4 +1,7 @@
-import type { CommitKind } from "../types/jobs.js";
+import type { CommitKind } from "../schemas/jobs/processPushEvent.schema.js";
+// ATL-016 — CommitKind moved from types/jobs.ts to the Zod-schema source of truth.
+// Re-export here so callers that import from utils/commitKind get the type too.
+export type { CommitKind };
 
 // P2.8 — parse the conventional-commit kind from a commit message
 // headline only. The full message body is never read or returned.

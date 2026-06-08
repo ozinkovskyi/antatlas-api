@@ -1,13 +1,19 @@
 import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
-import pino from "pino";
-import { JOBS, type ExtractDependenciesPayload } from "@antatlas/shared";
+import {
+  JOBS,
+  enqueue,
+  deriveJobId,
+  ExtractDependenciesPayloadSchema,
+  type ExtractDependenciesPayload,
+} from "@antatlas/shared";
 import { getParserForExtension } from "../parsers/treeSitter.js";
 import { getInstallationToken, getFileContent } from "../integrations/github.client.js";
 import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
+import { baseLogger, sharedLogger } from "../lib/logger.js";
 
 const prisma = new PrismaClient();
-const logger = pino({ name: "extractDependencies" });
+const logger = baseLogger("extractDependencies");
 
 const PARSEABLE_EXTENSIONS = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".py", ".go"];
 
@@ -30,6 +36,8 @@ function resolveRelativeImport(sourcePath: string, importPath: string): string {
 }
 
 export async function processExtractDependencies(job: Job<ExtractDependenciesPayload>) {
+  const logger = sharedLogger("extractDependencies", job);
+  ExtractDependenciesPayloadSchema.parse(job.data); // ATL-016
   const { orgId } = job.data;
   logger.info({ orgId }, "Starting dependency extraction");
 
@@ -195,7 +203,16 @@ export async function processExtractDependencies(job: Job<ExtractDependenciesPay
   const archQueue = new Queue("architecture-build", {
     connection: { host: config.REDIS_HOST, port: config.REDIS_PORT },
   });
-  await archQueue.add(JOBS.BUILD_ARCHITECTURE, { orgId });
+  await enqueue(archQueue, JOBS.BUILD_ARCHITECTURE, { orgId }, {
+    parentJob: job as Job<{ parentRequestId?: string | null }>,
+    opts: {
+      jobId: deriveJobId({
+        jobName: JOBS.BUILD_ARCHITECTURE,
+        orgId,
+        triggerJobId: job.id ?? `extractDeps:${orgId}`,
+      }),
+    },
+  });
   await archQueue.close();
 
   logger.info({ orgId }, "Dependency extraction complete");

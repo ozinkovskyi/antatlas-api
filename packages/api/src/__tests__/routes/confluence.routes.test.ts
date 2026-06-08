@@ -554,6 +554,8 @@ describe("GET /api/v1/confluence/callback", () => {
     expect(mockQueueAdd).toHaveBeenCalledWith(
       "ingest-confluence",
       expect.objectContaining({ orgId: "org-1" }),
+      // ATL-015 — jobId for single-flight per org.
+      expect.objectContaining({ jobId: "ingestConfluence:org-1" }),
     );
     await app.close();
   });
@@ -694,12 +696,20 @@ describe("POST /api/v1/webhooks/confluence", () => {
     expect(res.statusCode).toBe(200);
     expect(JSON.parse(res.body)).toEqual({ received: true });
     expect(mockQueueAdd).toHaveBeenCalledTimes(1);
-    expect(mockQueueAdd).toHaveBeenCalledWith("process-confluence-page-event", {
-      orgId: ORG_ID,
-      confluencePageId: "12345",
-      eventType: "page_updated",
-      occurredAt: 1735689600000,
-    });
+    expect(mockQueueAdd).toHaveBeenCalledWith(
+      "process-confluence-page-event",
+      {
+        orgId: ORG_ID,
+        confluencePageId: "12345",
+        eventType: "page_updated",
+        occurredAt: 1735689600000,
+        // ATL-046 — every payload now carries parentRequestId (null in tests
+        // that don't go through the observability plugin's onRequest hook).
+        parentRequestId: null,
+      },
+      // ATL-015 — opts.jobId is now passed via deriveJobId for the dedup story.
+      expect.objectContaining({ jobId: expect.stringContaining("confluencePage:") }),
+    );
     await app.close();
   });
 
@@ -742,6 +752,7 @@ describe("POST /api/v1/webhooks/confluence", () => {
       expect(mockQueueAdd).toHaveBeenCalledWith(
         "process-confluence-page-event",
         expect.objectContaining({ eventType }),
+        expect.objectContaining({ jobId: expect.stringContaining("confluencePage:") }),
       );
     }
     await app.close();

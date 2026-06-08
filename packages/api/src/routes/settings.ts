@@ -8,6 +8,8 @@ import {
   SYNC_STATUS,
   DEFAULT_FRESHNESS_CONFIG,
   resolveFreshnessConfig,
+  enqueue,
+  deriveJobId,
 } from "@antatlas/shared";
 import { config } from "../config.js";
 import { orgContext } from "../middleware/orgContext.js";
@@ -569,18 +571,40 @@ export async function settingsRoutes(fastify: FastifyInstance) {
           syncJobId: syncJob.id,
         };
         validateIngestReposPayload(enqueuePayload);
-        await githubQueue.add(JOBS.INGEST_REPOS, enqueuePayload);
+        await enqueue(githubQueue, JOBS.INGEST_REPOS, enqueuePayload, {
+          request,
+          opts: {
+            jobId: deriveJobId({ jobName: JOBS.INGEST_REPOS, orgId: request.org.id }),
+          },
+        });
         jobs.push("github_ingestion");
       }
 
       if (confluence) {
-        await confluenceQueue.add(JOBS.INGEST_CONFLUENCE, { orgId: request.org.id });
+        await enqueue(confluenceQueue, JOBS.INGEST_CONFLUENCE, { orgId: request.org.id }, {
+          request,
+          opts: {
+            jobId: deriveJobId({ jobName: JOBS.INGEST_CONFLUENCE, orgId: request.org.id }),
+          },
+        });
         jobs.push("confluence_ingestion");
       }
 
       if (!github && !confluence) {
-        // Nothing connected — just re-score
-        await freshnessQueue.add(JOBS.COMPUTE_FRESHNESS, { orgId: request.org.id });
+        // Nothing connected — just re-score. Org-wide reSync with no
+        // upstream trigger — synthesize an hourly-bucket triggerJobId so
+        // rapid clicks within the same hour dedup but a fresh hour fires.
+        const tickHour = Math.floor(Date.now() / 3_600_000);
+        await enqueue(freshnessQueue, JOBS.COMPUTE_FRESHNESS, { orgId: request.org.id }, {
+          request,
+          opts: {
+            jobId: deriveJobId({
+              jobName: JOBS.COMPUTE_FRESHNESS,
+              orgId: request.org.id,
+              triggerJobId: `settings-reSync:${tickHour}`,
+            }),
+          },
+        });
         jobs.push("freshness_computation");
       }
 

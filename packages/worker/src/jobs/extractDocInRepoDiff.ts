@@ -1,18 +1,19 @@
 import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
-import pino from "pino";
 import {
   diffStructuralFingerprints,
   extractStructuralFingerprint,
   fingerprintDiffIsEmpty,
   JOBS,
+  ExtractDocInRepoDiffPayloadSchema,
   type ExtractDocInRepoDiffPayload,
 } from "@antatlas/shared";
 import { getInstallationToken, getFileContent } from "../integrations/github.client.js";
 import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
+import { baseLogger, sharedLogger } from "../lib/logger.js";
 
 const prisma = new PrismaClient();
-const logger = pino({ name: "extractDocInRepoDiff" });
+const logger = baseLogger("extractDocInRepoDiff");
 
 // P2.3 — diff a doc-in-repo file (README.md, docs/**) at parentSha vs.
 // headSha and emit a single DocInRepoChangeSignal with the structural
@@ -26,6 +27,8 @@ const logger = pino({ name: "extractDocInRepoDiff" });
 // DocInRepoChangeSignal lets us upsert safely.
 
 export async function extractDocInRepoDiff(job: Job<ExtractDocInRepoDiffPayload>) {
+  const logger = sharedLogger("extractDocInRepoDiff", job);
+  ExtractDocInRepoDiffPayloadSchema.parse(job.data); // ATL-016
   const { orgId, repoId, eventId, filePath, beforeSha, afterSha, changeKind } = job.data;
   logger.info(
     { orgId, repoId, eventId, filePath, beforeSha, afterSha, changeKind },

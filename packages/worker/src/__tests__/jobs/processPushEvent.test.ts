@@ -548,6 +548,7 @@ describe("processPushEvent (P1.2b)", () => {
     expect(freshnessCall![1]).toEqual({
       orgId: "org-1",
       pageIds: expect.arrayContaining(["page-A", "page-B"]),
+      parentRequestId: null,
     });
   });
 

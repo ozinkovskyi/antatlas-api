@@ -57,8 +57,20 @@ export type * from "./types/api.js";
 export type * from "./types/db.js";
 export type * from "./types/github.js";
 export type * from "./types/confluence.js";
-export type * from "./types/jobs.js";
+// ATL-016 — `types/jobs.ts` deleted; payload types now derived via z.infer
+// from the schemas/ tree below.
 
 // Logging (ATL-014) — shared pino factory + redact rules + per-request
 // context primitives. Imported by api, worker, future mcp per ADR-005.
 export * from "./logging/index.js";
+
+// Queue (ATL-046) — boundary wrapper for every BullMQ `queue.add()`.
+// One chokepoint resolves parentRequestId from request / parentJob /
+// explicit; producers (api + worker) MUST go through `enqueue(...)`.
+export * from "./queue/index.js";
+
+// Schemas (ATL-016) — Zod boundary validation. Every job payload,
+// webhook body, and external SDK response parses through `Schema.parse()`
+// at the consumer entry. Strict on internal (job payloads), permissive
+// on external (webhooks, SDK responses) — drift surface tuned per domain.
+export * from "./schemas/index.js";

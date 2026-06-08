@@ -1,6 +1,5 @@
 import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
-import pino from "pino";
 import {
   reapRetention,
   reapStuckSyncs,
@@ -8,9 +7,10 @@ import {
 } from "@antatlas/shared";
 import { config } from "../config.js";
 import { sendRetentionSweepSummary } from "../integrations/slack.client.js";
+import { baseLogger, sharedLogger } from "../lib/logger.js";
 
 const prisma = new PrismaClient();
-const logger = pino({ name: "reapRetention" });
+const logger = baseLogger("reapRetention");
 
 // P2.7 — nightly sweep that applies per-org retention TTLs to:
 //   • RepoChangeEvent (default 365d)
@@ -41,6 +41,7 @@ export async function processReapRetention(_job: Job): Promise<{
   stuckSyncsReaped: number;
   stuckSyncJobsReaped: number;
 }> {
+  const logger = sharedLogger("reapRetention", _job);
   // P3.B.4 — defense in depth: even if the worker hasn't restarted in 24h,
   // the nightly retention sweep also runs the stuck-sync reapers. Boot-time
   // is the primary path; this is the fallback for long-running deploys.

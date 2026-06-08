@@ -1,7 +1,9 @@
+import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
-import pino from "pino";
 import {
   JOBS,
+  enqueue,
+  deriveJobId,
   type ChangePathKind,
   type ClassifyChangePayload,
   type GitHubCommitDetailFile,
@@ -11,9 +13,10 @@ import {
 import { listCommits, getCommitDetail } from "../integrations/github.client.js";
 import { webhookQueue, freshnessQueue } from "../queues.js";
 import { affectedPagesForCommit } from "./affectedPagesForCommit.js";
+import { baseLogger, sharedLogger } from "../lib/logger.js";
 
 const prisma = new PrismaClient();
-const logger = pino({ name: "backfillRepoChangeEvents" });
+const logger = baseLogger("backfillRepoChangeEvents");
 
 // P1.2d — backfill RepoChangeEvent rows from recent commit history.
 //
@@ -76,6 +79,10 @@ export interface BackfillOptions {
   /** Called periodically with completion fraction in [0, 1]. Throttled
    *  internally so a 50-commit walk doesn't trigger 50 DB writes. */
   onProgress?: (fraction: number) => Promise<void>;
+  /** Parent BullMQ job used to forward `parentRequestId` into downstream
+   *  CLASSIFY_CHANGE + COMPUTE_FRESHNESS enqueues. Omit in tests; the
+   *  enqueue() wrapper resolves to null in that case. */
+  parentJob?: Job<{ parentRequestId?: string | null }>;
 }
 
 export async function backfillRepoChangeEvents(
@@ -83,6 +90,9 @@ export async function backfillRepoChangeEvents(
   repo: RepoSlim,
   options: BackfillOptions = {},
 ): Promise<BackfillResult> {
+  // ATL-047 — bind from parentJob when caller threaded it down (post-ATL-046).
+  // No parentJob in tests + cron-equivalent flows → fields fall through to null.
+  const logger = sharedLogger("backfillRepoChangeEvents", options.parentJob ?? {});
   const [owner] = repo.fullName.split("/");
   if (!owner) {
     logger.warn({ repoId: repo.id, fullName: repo.fullName }, "Cannot parse owner");
@@ -292,7 +302,16 @@ export async function backfillRepoChangeEvents(
           eventId: event.id,
           paths,
         };
-        await webhookQueue.add(JOBS.CLASSIFY_CHANGE, classifyPayload);
+        await enqueue(webhookQueue, JOBS.CLASSIFY_CHANGE, classifyPayload, {
+          parentJob: options.parentJob,
+          opts: {
+            jobId: deriveJobId({
+              jobName: JOBS.CLASSIFY_CHANGE,
+              orgId: repo.orgId,
+              eventId: event.id,
+            }),
+          },
+        });
         classifyEnqueued++;
       }
     } finally {
@@ -368,10 +387,21 @@ export async function backfillRepoChangeEvents(
       changedPaths: [...touchedPaths],
     });
     if (affectedPageIds.length > 0) {
-      await freshnessQueue.add(JOBS.COMPUTE_FRESHNESS, {
-        orgId: repo.orgId,
-        pageIds: affectedPageIds,
-      });
+      await enqueue(
+        freshnessQueue,
+        JOBS.COMPUTE_FRESHNESS,
+        { orgId: repo.orgId, pageIds: affectedPageIds },
+        {
+          parentJob: options.parentJob,
+          opts: {
+            jobId: deriveJobId({
+              jobName: JOBS.COMPUTE_FRESHNESS,
+              orgId: repo.orgId,
+              triggerJobId: options.parentJob?.id ?? `backfill:${repo.id}`,
+            }),
+          },
+        },
+      );
       freshnessEnqueued = affectedPageIds.length;
       logger.info(
         { orgId: repo.orgId, repoId: repo.id, pageIds: affectedPageIds, count: affectedPageIds.length },

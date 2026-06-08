@@ -13,7 +13,6 @@
 // "alive + idle" from "alive + backed up" from "alive but stuck".
 
 import type { Queue } from "bullmq";
-import pino from "pino";
 import { redis } from "./orgLock.js";
 import { confluenceQueue, freshnessQueue, llmQueue } from "./queues.js";
 import {
@@ -23,8 +22,9 @@ import {
   type WorkerHealthRecord,
 } from "@antatlas/shared";
 import { refreshSoleWorkerKey } from "./workerSingletonGuard.js";
+import { baseLogger } from "./lib/logger.js";
 
-const logger = pino({ name: "workerHealth" });
+const logger = baseLogger("workerHealth");
 
 const HEARTBEAT_INTERVAL_MS = 30_000;
 const KEY_TTL_MS = 90_000;

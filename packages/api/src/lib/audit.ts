@@ -1,5 +1,8 @@
 import type { PrismaClient } from "@prisma/client";
 import { Prisma } from "@prisma/client";
+import { createLogger } from "@antatlas/shared";
+
+const logger = createLogger("audit");
 
 // A7 — write helper for OrgAuditEvent.
 //
@@ -43,15 +46,15 @@ export async function recordAuditEvent(input: RecordAuditEventInput): Promise<vo
       },
     });
   } catch (err) {
-    // Best-effort. Surface to stderr but do not throw — see file header.
-    // eslint-disable-next-line no-console
-    console.warn(
-      "audit.write_failed",
-      JSON.stringify({
+    // Best-effort. Log via the structured logger (REDACT_PATHS applies) —
+    // never throw, see file header. ATL-048 swap from console.warn.
+    logger.warn(
+      {
         orgId: input.orgId,
         action: input.action,
-        error: err instanceof Error ? err.message : String(err),
-      }),
+        err,
+      },
+      "audit.write_failed",
     );
   }
 }

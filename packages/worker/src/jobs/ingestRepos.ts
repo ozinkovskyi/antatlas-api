@@ -1,7 +1,13 @@
 import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
-import pino from "pino";
-import { JOBS, SYNC_STATUS, type IngestReposPayload } from "@antatlas/shared";
+import {
+  JOBS,
+  SYNC_STATUS,
+  enqueue,
+  deriveJobId,
+  IngestReposPayloadSchema,
+  type IngestReposPayload,
+} from "@antatlas/shared";
 import {
   getInstallationToken,
   listRepos,
@@ -15,11 +21,12 @@ import { isLikelySpecPath, parseSpec } from "../parsers/openapi.js";
 import { parseCodeowners, type CodeownersRule } from "../parsers/codeowners.js";
 import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
 import { backfillRepoChangeEvents } from "./backfillRepoChangeEvents.js";
+import { baseLogger, sharedLogger } from "../lib/logger.js";
 
 const CODEOWNERS_CANDIDATES = [".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"];
 
 const prisma = new PrismaClient();
-const logger = pino({ name: "ingestRepos" });
+const logger = baseLogger("ingestRepos");
 
 const DOC_EXTENSIONS = new Set([".md", ".mdx", ".rst", ".txt"]);
 const CODE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".java", ".rb", ".rs"]);
@@ -47,6 +54,9 @@ async function updateSyncJob(syncJobId: string | undefined, data: { progress?: n
 }
 
 export async function processGitHubIngestion(job: Job<IngestReposPayload>) {
+  const logger = sharedLogger("ingestRepos", job);
+  // ATL-016 — validate payload shape at the consumer entry.
+  IngestReposPayloadSchema.parse(job.data);
   const { orgId, installationId, syncJobId } = job.data;
   logger.info({ orgId, installationId, syncJobId }, "Starting GitHub repo ingestion");
 
@@ -60,6 +70,7 @@ export async function processGitHubIngestion(job: Job<IngestReposPayload>) {
 }
 
 async function doIngestion(job: Job<IngestReposPayload>) {
+  const logger = sharedLogger("ingestRepos", job);
   const { orgId, installationId, syncJobId, repoIds, githubRepoIds } = job.data;
 
   await updateSyncJob(syncJobId, { progress: 5 });
@@ -440,6 +451,7 @@ async function doIngestion(job: Job<IngestReposPayload>) {
           orgId: repo.orgId,
         },
         {
+          parentJob: job as Job<{ parentRequestId?: string | null }>,
           onProgress: async (fraction) => {
             await writeProgress(repoStageProgress(ri, 0.65 + fraction * 0.30));
           },
@@ -535,7 +547,16 @@ async function doIngestion(job: Job<IngestReposPayload>) {
     connection: { host: config.REDIS_HOST, port: config.REDIS_PORT },
     defaultJobOptions: { attempts: 3, backoff: { type: "exponential", delay: 30_000 } },
   });
-  await depQueue.add(JOBS.EXTRACT_DEPENDENCIES, { orgId });
+  await enqueue(depQueue, JOBS.EXTRACT_DEPENDENCIES, { orgId }, {
+    parentJob: job as Job<{ parentRequestId?: string | null }>,
+    opts: {
+      jobId: deriveJobId({
+        jobName: JOBS.EXTRACT_DEPENDENCIES,
+        orgId,
+        triggerJobId: job.id ?? `ingestRepos:${orgId}`,
+      }),
+    },
+  });
   await depQueue.close();
 
   logger.info({ orgId }, "GitHub ingestion complete");

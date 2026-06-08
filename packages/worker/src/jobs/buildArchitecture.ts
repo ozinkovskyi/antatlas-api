@@ -1,10 +1,17 @@
 import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
-import pino from "pino";
-import { JOBS, QUEUES, type BuildArchitecturePayload } from "@antatlas/shared";
+import {
+  JOBS,
+  QUEUES,
+  enqueue,
+  deriveJobId,
+  BuildArchitecturePayloadSchema,
+  type BuildArchitecturePayload,
+} from "@antatlas/shared";
+import { baseLogger, sharedLogger } from "../lib/logger.js";
 
 const prisma = new PrismaClient();
-const logger = pino({ name: "buildArchitecture" });
+const logger = baseLogger("buildArchitecture");
 
 const MONOREPO_DIRS = ["packages", "services", "apps", "modules", "libs"];
 
@@ -30,6 +37,8 @@ function detectServiceBasePaths(files: Array<{ path: string }>): Map<string, str
 }
 
 export async function process(job: Job<BuildArchitecturePayload>) {
+  const logger = sharedLogger("buildArchitecture", job);
+  BuildArchitecturePayloadSchema.parse(job.data); // ATL-016
   const { orgId } = job.data;
   logger.info({ orgId }, "Starting architecture build");
 
@@ -170,7 +179,16 @@ export async function process(job: Job<BuildArchitecturePayload>) {
     const llmQueue = new Queue(QUEUES.LLM_ANALYSIS, {
       connection: { host: config.REDIS_HOST, port: config.REDIS_PORT },
     });
-    await llmQueue.add(JOBS.LINK_DOCS_TO_CODE, { orgId });
+    await enqueue(llmQueue, JOBS.LINK_DOCS_TO_CODE, { orgId }, {
+      parentJob: job as Job<{ parentRequestId?: string | null }>,
+      opts: {
+        jobId: deriveJobId({
+          jobName: JOBS.LINK_DOCS_TO_CODE,
+          orgId,
+          triggerJobId: job.id ?? `buildArchitecture:${orgId}`,
+        }),
+      },
+    });
     await llmQueue.close();
     logger.info({ orgId }, "Dispatched link-docs-to-code after architecture build");
   }

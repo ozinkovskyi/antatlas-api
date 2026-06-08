@@ -1,7 +1,6 @@
 import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
-import pino from "pino";
-import type { GenerateDocsPayload } from "@antatlas/shared";
+import { GenerateDocsPayloadSchema, type GenerateDocsPayload } from "@antatlas/shared";
 import {
   getValidToken,
   searchPageByTitle,
@@ -20,9 +19,10 @@ import {
 } from "../integrations/claude.client.js";
 import { PrismaUsageRecorder } from "../integrations/metered.js";
 import { persistMatchDecision } from "../matching/persistMatchDecision.js";
+import { baseLogger, sharedLogger } from "../lib/logger.js";
 
 const prisma = new PrismaClient();
-const logger = pino({ name: "generateDocs" });
+const logger = baseLogger("generateDocs");
 
 const SECTION_ORDER = [
   "overview",
@@ -92,6 +92,8 @@ const DELAY_BETWEEN_SECTIONS_MS = 7000;
 const DELAY_BETWEEN_PAGES_MS = 1000;
 
 export async function process(job: Job<GenerateDocsPayload>) {
+  const logger = sharedLogger("generateDocs", job);
+  GenerateDocsPayloadSchema.parse(job.data); // ATL-016
   const { orgId, spaceId, parentPageId, serviceNodeIds } = job.data;
   // Default to dry-run so doc generation never publishes to Confluence implicitly.
   // Callers must opt in with dryRun=false to actually write a page.

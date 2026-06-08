@@ -73,6 +73,13 @@ export async function orgsRoutes(fastify: FastifyInstance) {
         metadata: { name: org.name, clerkOrgId: org.clerkOrgId },
       });
 
+      // ATL-049 — explicit action log alongside the audit row. Lighter
+      // weight than the audit (no DB write), routed through pino redact.
+      request.log.info(
+        { action: "org.create", orgId: org.id, userId: request.userId },
+        "Org created",
+      );
+
       return reply.code(201).send({ org });
     });
 

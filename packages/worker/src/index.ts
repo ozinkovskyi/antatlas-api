@@ -1,7 +1,7 @@
 import { Worker, type Job, type Queue } from "bullmq";
-import pino from "pino";
 import { PrismaClient } from "@prisma/client";
 import { JOBS, QUEUES, reapStuckSyncs, reapStuckSyncJobs, reapStuckProposals } from "@antatlas/shared";
+import { baseLogger } from "./lib/logger.js";
 import {
   connection,
   confluenceQueue,
@@ -42,7 +42,7 @@ import { process as processArchitectureBuild } from "./jobs/buildArchitecture.js
 import { process as processSlackAlert } from "./jobs/sendSlackAlert.js";
 import { process as processDocGeneration } from "./jobs/generateDocs.js";
 
-const logger = pino({ name: "worker" });
+const logger = baseLogger("worker");
 
 // Persistent worker-lifetime Prisma client. Used for the lock-drop
 // visibility callback below; startup reapers still construct their own

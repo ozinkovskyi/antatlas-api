@@ -133,10 +133,15 @@ describe("processConfluencePageEvent", () => {
     // Targeted relink for this page only — preserves the side-channel
     // behaviour so an in-flight org-wide sync isn't disturbed.
     expect(queueAdd).toHaveBeenCalledTimes(1);
-    expect(queueAdd).toHaveBeenCalledWith("link-docs-to-code", {
-      orgId: "org-1",
-      pageIds: ["db-page-1"],
-    });
+    expect(queueAdd).toHaveBeenCalledWith(
+      "link-docs-to-code",
+      {
+        orgId: "org-1",
+        pageIds: ["db-page-1"],
+        parentRequestId: null,
+      },
+      expect.objectContaining({ jobId: expect.stringContaining("linkDocs:org-1:") }),
+    );
   });
 
   it("page_restored: also flips status back to current alongside the fingerprint update", async () => {

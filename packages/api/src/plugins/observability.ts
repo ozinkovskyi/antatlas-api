@@ -12,9 +12,10 @@
 // routes (/health, webhooks pre-verification) still emit a clean line.
 //
 // The plugin does NOT thread `parentRequestId` into BullMQ payloads.
-// That handoff is implemented by the per-route `withParentRequestId`
-// helper exported alongside this plugin — it's a payload concern, not
-// a request-lifecycle concern, so it stays out of the hook chain.
+// That happens at the queue boundary via `enqueue()` from
+// `@antatlas/shared/queue` (ATL-046). Producers MUST call
+// `enqueue(queue, JOBS.X, payload, { request })` instead of
+// `queue.add(...)` directly.
 
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import fp from "fastify-plugin";
@@ -74,27 +75,3 @@ export const observabilityPlugin = fp(async function observabilityPlugin(
   });
 });
 
-// ATL-014 — payload helper. Each BullMQ `.add()` call that originates
-// from an API request should thread the request's `requestId` into the
-// job payload so worker logs join back to the API request that
-// triggered them. Worker chains (job-enqueues-job) preserve the SAME
-// `parentRequestId` to keep the audit story singular.
-//
-// Usage:
-//   await queue.add(JOBS.X, withParentRequestId({ orgId, ...rest }, request));
-//
-// Optional `request` arg — pre-auth routes or jobs originating from
-// non-request contexts pass `undefined` and the payload returns
-// unchanged. This keeps the helper compatible with worker self-enqueue
-// sites where there is no inbound HTTP request.
-export interface WithParentRequestId {
-  parentRequestId?: string;
-}
-
-export function withParentRequestId<T extends Record<string, unknown>>(
-  payload: T,
-  request?: FastifyRequest,
-): T & WithParentRequestId {
-  if (!request) return payload;
-  return { ...payload, parentRequestId: request.requestId };
-}

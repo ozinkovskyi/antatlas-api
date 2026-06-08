@@ -6,6 +6,9 @@ import {
   decrypt,
   JOBS,
   listSpaces,
+  enqueue,
+  deriveJobId,
+  ConfluenceWebhookBodySchema,
   type ConfluencePageEventType,
   type ProcessConfluencePageEventPayload,
 } from "@antatlas/shared";
@@ -34,14 +37,9 @@ const KNOWN_EVENT_TYPES = new Set<ConfluencePageEventType>([
   "page_trashed",
 ]);
 
-interface ConfluenceWebhookBody {
-  event?: string;
-  timestamp?: number;
-  page?: {
-    id?: string | number;
-    spaceKey?: string;
-  };
-}
+// ATL-016 — webhook body type now derived from
+// `ConfluenceWebhookBodySchema` in @antatlas/shared/schemas/webhooks.
+// The hand-written interface is gone; runtime parse below catches drift.
 
 import { prisma } from "../lib/prisma.js";
 const redis = new Redis({ host: config.REDIS_HOST, port: config.REDIS_PORT });
@@ -312,7 +310,12 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
           },
         });
 
-        await confluenceQueue.add(JOBS.INGEST_CONFLUENCE, { orgId });
+        await enqueue(confluenceQueue, JOBS.INGEST_CONFLUENCE, { orgId }, {
+          request,
+          opts: {
+            jobId: deriveJobId({ jobName: JOBS.INGEST_CONFLUENCE, orgId }),
+          },
+        });
 
         // B7 — audit confluence connect. Initiator was packed into Redis
         // state by `auth-url` (A4); fall back to null when older state
@@ -389,11 +392,19 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
           return reply.code(200).send({ received: true, dropped: "no_connection" });
         }
 
-        let payload: ConfluenceWebhookBody;
+        let payload;
         try {
-          payload = JSON.parse(rawBody) as ConfluenceWebhookBody;
-        } catch {
-          return reply.code(400).send({ error: "Invalid JSON body" });
+          const raw = JSON.parse(rawBody);
+          // ATL-016 — Zod-validate. ZodError on missing fields / wrong types
+          // surfaces as 400 below; bad JSON is still its own 400.
+          payload = ConfluenceWebhookBodySchema.parse(raw);
+        } catch (err) {
+          const fields =
+            err instanceof Error
+              ? { error: "webhook.validation_failed", message: err.message }
+              : { error: "Invalid JSON body" };
+          fastify.log.warn({ orgId, ...fields }, "Confluence webhook body validation failed");
+          return reply.code(400).send({ error: "Invalid webhook body" });
         }
 
         const eventType = payload.event as ConfluencePageEventType | undefined;
@@ -413,7 +424,18 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
           eventType,
           occurredAt: typeof payload.timestamp === "number" ? payload.timestamp : Date.now(),
         };
-        await webhookQueue.add(JOBS.PROCESS_CONFLUENCE_PAGE_EVENT, jobPayload);
+        await enqueue(webhookQueue, JOBS.PROCESS_CONFLUENCE_PAGE_EVENT, jobPayload, {
+          request,
+          opts: {
+            jobId: deriveJobId({
+              jobName: JOBS.PROCESS_CONFLUENCE_PAGE_EVENT,
+              orgId,
+              confluencePageId: jobPayload.confluencePageId,
+              eventType: jobPayload.eventType,
+              occurredAt: jobPayload.occurredAt,
+            }),
+          },
+        });
 
         fastify.log.info(
           { orgId, confluencePageId: jobPayload.confluencePageId, eventType },

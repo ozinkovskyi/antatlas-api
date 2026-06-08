@@ -14,10 +14,10 @@
 //     index.ts already covers the SIGTERM-driven cleanup path; for skew
 //     we want the noisier exit code 1 so the log line is unambiguous.
 
-import pino from "pino";
 import { gitShaShort } from "@antatlas/shared";
+import { baseLogger } from "./lib/logger.js";
 
-const logger = pino({ name: "skewWatchdog" });
+const logger = baseLogger("skewWatchdog");
 
 export interface SkewWatchdogOptions {
   apiUrl: string;

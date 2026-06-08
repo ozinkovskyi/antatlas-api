@@ -8,11 +8,12 @@ import {
   DISPLAY_TRUSTED_STATUSES,
   STUCK_SYNC_AFTER_MS,
   resolveOwners,
+  enqueue,
+  deriveJobId,
   type CodeownersRule,
 } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
 import { requireRole } from "../middleware/requireRole.js";
-import { withParentRequestId } from "../plugins/observability.js";
 import { confluenceQueue, githubQueue, freshnessQueue, validateIngestReposPayload } from "../services/queue.service.js";
 import { recordAuditEvent } from "../lib/audit.js";
 
@@ -865,9 +866,24 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         });
       }
 
-      await confluenceQueue.add(
+      await enqueue(
+        confluenceQueue,
         JOBS.INGEST_CONFLUENCE,
-        withParentRequestId({ orgId: request.org.id }, request),
+        { orgId: request.org.id },
+        {
+          request,
+          opts: {
+            jobId: deriveJobId({ jobName: JOBS.INGEST_CONFLUENCE, orgId: request.org.id }),
+          },
+        },
+      );
+
+      // ATL-049 — explicit action log for the freshness refresh trigger.
+      // Emit BEFORE the optional GitHub enqueue so we still log on
+      // Confluence-only orgs.
+      request.log.info(
+        { action: "freshness.refresh", orgId: request.org.id },
+        "Freshness refresh requested",
       );
 
       // S1.1 — Refresh = full refresh. Also enqueue GitHub ingest so a
@@ -907,7 +923,12 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
             syncJobId: syncJob.id,
           };
           validateIngestReposPayload(enqueuePayload);
-          await githubQueue.add(JOBS.INGEST_REPOS, enqueuePayload);
+          await enqueue(githubQueue, JOBS.INGEST_REPOS, enqueuePayload, {
+            request,
+            opts: {
+              jobId: deriveJobId({ jobName: JOBS.INGEST_REPOS, orgId: request.org.id }),
+            },
+          });
         }
       }
 
@@ -918,10 +939,25 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
       // closes that hole. Delayed 60s so ingest chains land first;
       // runWithOrgLock(DOC_PIPELINE_SCOPE) collapses concurrent runs.
       // No `pageIds` → org-wide recompute over current DB state.
-      await freshnessQueue.add(
+      // Org-wide catch-up compute with no upstream trigger — synthesize
+      // an hourly-bucket triggerJobId so rapid Refresh clicks within the
+      // same hour collapse, but a fresh hour still fires.
+      const refreshTickHour = Math.floor(Date.now() / 3_600_000);
+      await enqueue(
+        freshnessQueue,
         JOBS.COMPUTE_FRESHNESS,
         { orgId: request.org.id },
-        { delay: 60_000 },
+        {
+          request,
+          opts: {
+            delay: 60_000,
+            jobId: deriveJobId({
+              jobName: JOBS.COMPUTE_FRESHNESS,
+              orgId: request.org.id,
+              triggerJobId: `freshness-refresh-catchup:${refreshTickHour}`,
+            }),
+          },
+        },
       );
 
       await recordAuditEvent({
@@ -971,10 +1007,21 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
 
         // Targeted freshness recompute — pageIds[] keeps the chain
         // narrow so we don't trigger an org-wide rescore for one click.
-        await freshnessQueue.add(JOBS.COMPUTE_FRESHNESS, {
-          orgId: request.org.id,
-          pageIds: [page.id],
-        });
+        await enqueue(
+          freshnessQueue,
+          JOBS.COMPUTE_FRESHNESS,
+          { orgId: request.org.id, pageIds: [page.id] },
+          {
+            request,
+            opts: {
+              jobId: deriveJobId({
+                jobName: JOBS.COMPUTE_FRESHNESS,
+                orgId: request.org.id,
+                pageId: page.id,
+              }),
+            },
+          },
+        );
 
         return reply.code(202).send({
           status: "marked_updated",

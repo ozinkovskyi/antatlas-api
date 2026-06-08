@@ -2,6 +2,9 @@ import { Queue } from "bullmq";
 import type IORedis from "ioredis";
 import { QUEUES, JOBS } from "@antatlas/shared";
 import { config } from "./config.js";
+import { baseLogger } from "./lib/logger.js";
+
+const logger = baseLogger("scheduler");
 
 // S4.1 — sweep orphan scheduler-iteration job keys before upsert.
 //
@@ -96,5 +99,5 @@ export async function setupScheduler(connection: { host: string; port: number })
     registered.push(`local-polling-fallback (every ${config.LOCAL_POLLING_INTERVAL_SECONDS}s)`);
   }
 
-  console.log(`Schedulers registered: ${registered.join(", ")}`);
+  logger.info({ registered }, "Schedulers registered");
 }

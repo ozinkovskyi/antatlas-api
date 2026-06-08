@@ -1,4 +1,5 @@
 import { Agent } from "undici";
+import { AnthropicMessageResponseSchema } from "@antatlas/shared";
 import { config } from "../config.js";
 import type { UsageRecorder } from "./metered.js";
 
@@ -172,18 +173,16 @@ export async function callClaudeWithUsage(
     throw new Error(`Claude API error: ${resp.status} ${body}`);
   }
 
-  const data = (await resp.json()) as {
-    id?: string;
-    content: Array<{ type: string; text: string }>;
-    usage?: {
-      input_tokens?: number;
-      output_tokens?: number;
-      cache_read_input_tokens?: number;
-      cache_creation_input_tokens?: number;
-    };
-  };
+  // ATL-016 — Zod-validate the response shape. If Anthropic ships a new
+  // content block type (or removes a field), ZodError throws here and the
+  // caller's catch path (drafter abstain, etc.) handles it cleanly instead
+  // of silently writing "" to DB.
+  const raw = await resp.json();
+  const data = AnthropicMessageResponseSchema.parse(raw);
+  // Find the first text block (Anthropic may interleave thinking / tool_use).
+  const firstText = data.content.find((c) => c.type === "text");
   return {
-    text: data.content[0]?.text ?? "",
+    text: firstText?.text ?? "",
     usage: {
       inputTokens: data.usage?.input_tokens ?? 0,
       outputTokens: data.usage?.output_tokens ?? 0,

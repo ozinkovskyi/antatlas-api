@@ -1,13 +1,21 @@
 import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
-import pino from "pino";
-import { JOBS, type ProcessPRWebhookPayload } from "@antatlas/shared";
+import {
+  JOBS,
+  enqueue,
+  deriveJobId,
+  ProcessPRWebhookPayloadSchema,
+  type ProcessPRWebhookPayload,
+} from "@antatlas/shared";
 import { getInstallationToken, getPRFiles } from "../integrations/github.client.js";
+import { baseLogger, sharedLogger } from "../lib/logger.js";
 
 const prisma = new PrismaClient();
-const logger = pino({ name: "processWebhook" });
+const logger = baseLogger("processWebhook");
 
 export async function process(job: Job<ProcessPRWebhookPayload>) {
+  const logger = sharedLogger("processWebhook", job);
+  ProcessPRWebhookPayloadSchema.parse(job.data); // ATL-016
   const { orgId, repoId, prNumber, prTitle, prAuthor, mergedAt } = job.data;
   logger.info({ orgId, repoId, prNumber }, "Processing PR webhook");
 
@@ -110,7 +118,21 @@ export async function process(job: Job<ProcessPRWebhookPayload>) {
     const freshnessQueue = new Queue("freshness-computation", {
       connection: { host: config.REDIS_HOST, port: config.REDIS_PORT },
     });
-    await freshnessQueue.add(JOBS.COMPUTE_FRESHNESS, { orgId, pageIds: uniquePageIds });
+    await enqueue(
+      freshnessQueue,
+      JOBS.COMPUTE_FRESHNESS,
+      { orgId, pageIds: uniquePageIds },
+      {
+        parentJob: job as Job<{ parentRequestId?: string | null }>,
+        opts: {
+          jobId: deriveJobId({
+            jobName: JOBS.COMPUTE_FRESHNESS,
+            orgId,
+            triggerJobId: job.id ?? `processWebhook:${prNumber}`,
+          }),
+        },
+      },
+    );
     await freshnessQueue.close();
   }
 

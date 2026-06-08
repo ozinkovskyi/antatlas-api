@@ -1,7 +1,7 @@
 import { PrismaClient } from "@prisma/client";
 import { fileURLToPath } from "node:url";
-import pino from "pino";
 import { extractStructuralFingerprint } from "@antatlas/shared";
+import { baseLogger } from "../lib/logger.js";
 
 // P3.C.2 — backfill ConfluencePage.structuralFingerprint from existing
 // content rows, then drop the content column in a follow-up step.
@@ -30,7 +30,7 @@ import { extractStructuralFingerprint } from "@antatlas/shared";
 //      shrinks the matching set (rows just backfilled no longer match
 //      `structuralFingerprint IS NULL`), no cursor pagination is needed.
 
-const logger = pino({ name: "backfillConfluencePageFingerprint" });
+const logger = baseLogger("backfillConfluencePageFingerprint");
 
 const BATCH_SIZE = 100;
 

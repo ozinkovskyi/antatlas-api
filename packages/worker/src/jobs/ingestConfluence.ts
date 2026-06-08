@@ -1,10 +1,12 @@
 import type { Job } from "bullmq";
 import { PrismaClient, Prisma } from "@prisma/client";
-import pino from "pino";
 import {
   JOBS,
   decide,
   extractStructuralFingerprint,
+  enqueue,
+  deriveJobId,
+  IngestConfluencePayloadSchema,
   type IngestConfluencePayload,
   type ConfluencePage as ConfluencePageMeta,
   type ConfluenceSpace as ConfluenceSpaceMeta,
@@ -14,9 +16,10 @@ import { mapConfluencePageToDocSource } from "../integrations/docSource.mapper.j
 import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
 import { persistMatchDecision } from "../matching/persistMatchDecision.js";
 import { createHash } from "node:crypto";
+import { baseLogger, sharedLogger } from "../lib/logger.js";
 
 const prisma = new PrismaClient();
-const logger = pino({ name: "ingestConfluence" });
+const logger = baseLogger("ingestConfluence");
 
 function hashContent(content: string): string {
   return createHash("sha256").update(content).digest("hex");
@@ -40,6 +43,9 @@ type PartialError =
   | { kind: "page_content_fetch"; pageId: string; spaceKey: string; message: string };
 
 export async function process(job: Job<IngestConfluencePayload>) {
+  const logger = sharedLogger("ingestConfluence", job);
+  // ATL-016 — validate payload shape at the consumer entry.
+  IngestConfluencePayloadSchema.parse(job.data);
   const { orgId } = job.data;
   logger.info({ orgId }, "Starting Confluence ingestion");
 
@@ -88,6 +94,7 @@ export async function process(job: Job<IngestConfluencePayload>) {
 }
 
 async function runIngest(job: Job<IngestConfluencePayload>, partialErrors: PartialError[]) {
+  const logger = sharedLogger("ingestConfluence", job);
   const { orgId } = job.data;
   // P1 incremental linking (2026-05-14): collect the local DB ids of pages
   // whose `contentHash` changed during this ingest (or are brand new). The
@@ -452,11 +459,25 @@ async function runIngest(job: Job<IngestConfluencePayload>, partialErrors: Parti
   const llmQueue = new Queue("llm-analysis", {
     connection: { host: config.REDIS_HOST, port: config.REDIS_PORT },
   });
-  await llmQueue.add(JOBS.LINK_DOCS_TO_CODE, {
-    orgId,
-    pageIds: changedDbPageIds,
-    advanceSyncStage: true,
-  });
+  await enqueue(
+    llmQueue,
+    JOBS.LINK_DOCS_TO_CODE,
+    {
+      orgId,
+      pageIds: changedDbPageIds,
+      advanceSyncStage: true,
+    },
+    {
+      parentJob: job as Job<{ parentRequestId?: string | null }>,
+      opts: {
+        jobId: deriveJobId({
+          jobName: JOBS.LINK_DOCS_TO_CODE,
+          orgId,
+          triggerJobId: job.id ?? `ingestConfluence:${orgId}`,
+        }),
+      },
+    },
+  );
   await llmQueue.close();
 
   logger.info(

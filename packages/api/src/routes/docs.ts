@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { JOBS } from "@antatlas/shared";
+import { JOBS, enqueue, deriveJobId } from "@antatlas/shared";
 import { orgContext } from "../middleware/orgContext.js";
 import { docGenerationQueue } from "../services/queue.service.js";
 
@@ -34,20 +34,34 @@ export async function docsRoutes(fastify: FastifyInstance) {
       });
       if (activeGen) return reply.code(409).send({ error: "Doc generation already in progress" });
 
-      await docGenerationQueue.add(JOBS.GENERATE_DOCS, {
-        orgId: request.org.id,
-        spaceId: body.spaceId,
-        parentPageId: body.parentPageId,
-        serviceNodeIds: body.serviceNodeIds,
-        // Default to publishing for real. The worker's own default is
-        // dry-run as a defensive safety net for internal/test callers,
-        // but a dashboard click is an explicit "publish" intent — without
-        // this default the user generates in dry-run, the worker marks
-        // DocGeneration as "created" (no Confluence page), the
-        // Undocumented row hides on `created`, and the doc disappears
-        // into a void. Callers can still pass dryRun:true explicitly.
-        dryRun: body.dryRun ?? false,
-      });
+      await enqueue(
+        docGenerationQueue,
+        JOBS.GENERATE_DOCS,
+        {
+          orgId: request.org.id,
+          spaceId: body.spaceId,
+          parentPageId: body.parentPageId,
+          serviceNodeIds: body.serviceNodeIds,
+          // Default to publishing for real. The worker's own default is
+          // dry-run as a defensive safety net for internal/test callers,
+          // but a dashboard click is an explicit "publish" intent — without
+          // this default the user generates in dry-run, the worker marks
+          // DocGeneration as "created" (no Confluence page), the
+          // Undocumented row hides on `created`, and the doc disappears
+          // into a void. Callers can still pass dryRun:true explicitly.
+          dryRun: body.dryRun ?? false,
+        },
+        {
+          request,
+          opts: {
+            jobId: deriveJobId({
+              jobName: JOBS.GENERATE_DOCS,
+              orgId: request.org.id,
+              spaceId: body.spaceId,
+            }),
+          },
+        },
+      );
 
       return reply.code(202).send({ status: "generation_started" });
     });

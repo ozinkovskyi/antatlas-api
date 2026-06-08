@@ -1,19 +1,22 @@
 import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
-import pino from "pino";
 import {
   CATEGORY_WEIGHTS,
   JOBS,
   classifyPath,
+  enqueue,
+  deriveJobId,
+  ClassifyChangePayloadSchema,
   type ClassifyChangePayload,
   type ExtractDocInRepoDiffPayload,
   type ExtractSpecDiffPayload,
 } from "@antatlas/shared";
 import { isLikelySpecPath } from "../parsers/openapi.js";
 import { githubQueue } from "../queues.js";
+import { baseLogger, sharedLogger } from "../lib/logger.js";
 
 const prisma = new PrismaClient();
-const logger = pino({ name: "classifyChange" });
+const logger = baseLogger("classifyChange");
 
 // P1.2c / P1.3b — classify file changes and dispatch downstream signals.
 //
@@ -28,6 +31,8 @@ const logger = pino({ name: "classifyChange" });
 // withEphemeralFetch.
 
 export async function classifyChange(job: Job<ClassifyChangePayload>) {
+  const logger = sharedLogger("classifyChange", job);
+  ClassifyChangePayloadSchema.parse(job.data); // ATL-016
   const { orgId, eventId, paths } = job.data;
   logger.info({ orgId, eventId, pathCount: paths.length }, "Classifying change paths");
 
@@ -84,7 +89,16 @@ export async function classifyChange(job: Job<ClassifyChangePayload>) {
         beforeSha: event.parentSha,
         afterSha: event.commitSha,
       };
-      await githubQueue.add(JOBS.EXTRACT_SPEC_DIFF, diffPayload);
+      await enqueue(githubQueue, JOBS.EXTRACT_SPEC_DIFF, diffPayload, {
+        parentJob: job as Job<{ parentRequestId?: string | null }>,
+        opts: {
+          jobId: deriveJobId({
+            jobName: JOBS.EXTRACT_SPEC_DIFF,
+            orgId,
+            eventId,
+          }),
+        },
+      });
       specDiffEnqueued++;
     }
 
@@ -103,7 +117,16 @@ export async function classifyChange(job: Job<ClassifyChangePayload>) {
         afterSha: event.commitSha,
         changeKind,
       };
-      await githubQueue.add(JOBS.EXTRACT_DOC_IN_REPO_DIFF, docPayload);
+      await enqueue(githubQueue, JOBS.EXTRACT_DOC_IN_REPO_DIFF, docPayload, {
+        parentJob: job as Job<{ parentRequestId?: string | null }>,
+        opts: {
+          jobId: deriveJobId({
+            jobName: JOBS.EXTRACT_DOC_IN_REPO_DIFF,
+            orgId,
+            eventId,
+          }),
+        },
+      });
       docDiffEnqueued++;
     }
   }

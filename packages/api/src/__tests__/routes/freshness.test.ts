@@ -1007,7 +1007,12 @@ describe("POST /api/v1/freshness/refresh", () => {
     await app.inject({ method: "POST", url: "/api/v1/freshness/refresh" });
 
     expect(queueMocks.confluenceQueueAdd).toHaveBeenCalledTimes(1);
-    expect(queueMocks.confluenceQueueAdd.mock.calls[0]?.[1]).toEqual({ orgId: "org-1" });
+    // ATL-046 — payloads now carry parentRequestId (null in tests where the
+    // observability plugin isn't bound to the test server).
+    expect(queueMocks.confluenceQueueAdd.mock.calls[0]?.[1]).toEqual({
+      orgId: "org-1",
+      parentRequestId: null,
+    });
     expect(queueMocks.githubQueueAdd).toHaveBeenCalledTimes(1);
     // The payload now includes syncJobId — the route creates a
     // syncJob row before enqueueing so the worker can write
@@ -1017,6 +1022,7 @@ describe("POST /api/v1/freshness/refresh", () => {
       orgId: "org-1",
       installationId: 123456,
       syncJobId: "new-sync-job-id",
+      parentRequestId: null,
     });
     expect(mockPrisma.syncJob.create).toHaveBeenCalledWith({
       data: { orgId: "org-1", scope: "org" },
@@ -1073,7 +1079,7 @@ describe("POST /api/v1/freshness/refresh", () => {
     expect(queueMocks.freshnessQueueAdd).toHaveBeenCalledTimes(1);
     const [jobName, payload, opts] = queueMocks.freshnessQueueAdd.mock.calls[0]!;
     expect(jobName).toBe("compute-freshness");
-    expect(payload).toEqual({ orgId: "org-1" });
+    expect(payload).toEqual({ orgId: "org-1", parentRequestId: null });
     // Delay must be at least 30s — loose lower bound to allow a future
     // tweak from 60s to e.g. 45s without breaking the test.
     expect(opts.delay).toBeGreaterThanOrEqual(30_000);
@@ -1160,6 +1166,7 @@ describe("POST /api/v1/freshness/pages/:id/mark-updated", () => {
     expect(queueMocks.freshnessQueueAdd.mock.calls[0]?.[1]).toEqual({
       orgId: "org-1",
       pageIds: ["page-1"],
+      parentRequestId: null,
     });
 
     await app.close();

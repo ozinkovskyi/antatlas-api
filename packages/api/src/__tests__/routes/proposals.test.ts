@@ -839,7 +839,8 @@ describe("POST /api/v1/proposals/:id/approve — F3b enqueue branch (F2)", () =>
     expect(queueMocks.llmQueueAdd).toHaveBeenCalledTimes(1);
     expect(queueMocks.llmQueueAdd).toHaveBeenCalledWith(
       "write-proposal-draft-to-confluence",
-      { orgId: "org-1", proposalId: "proposal-1" },
+      { orgId: "org-1", proposalId: "proposal-1", parentRequestId: null },
+      expect.objectContaining({ jobId: "writeProposal:org-1:proposal-1" }),
     );
     await app.close();
   });

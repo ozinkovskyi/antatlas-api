@@ -9,6 +9,7 @@
     "dev:ts": "tsc --watch",
     "start": "node --env-file=../../.env dist/index.js",
     "typecheck": "tsc --noEmit",
+    "lint": "eslint src",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",

@@ -1,10 +1,12 @@
 import type { Job } from "bullmq";
 import { PrismaClient, Prisma } from "@prisma/client";
 import { createHash } from "node:crypto";
-import pino from "pino";
 import {
   extractStructuralFingerprint,
   JOBS,
+  enqueue,
+  deriveJobId,
+  ProcessConfluencePageEventPayloadSchema,
   type ConfluencePageEventType,
   type ProcessConfluencePageEventPayload,
 } from "@antatlas/shared";
@@ -14,9 +16,10 @@ import {
 } from "../integrations/confluence.client.js";
 import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
 import { llmQueue } from "../queues.js";
+import { baseLogger, sharedLogger } from "../lib/logger.js";
 
 const prisma = new PrismaClient();
-const logger = pino({ name: "processConfluencePageEvent" });
+const logger = baseLogger("processConfluencePageEvent");
 
 // P2.2 — react to a Confluence page-change webhook for one page.
 //
@@ -56,6 +59,8 @@ const REMOVAL_EVENTS = new Set<ConfluencePageEventType>([
 export async function processConfluencePageEvent(
   job: Job<ProcessConfluencePageEventPayload>,
 ): Promise<{ updated: boolean; reason?: string }> {
+  const logger = sharedLogger("processConfluencePageEvent", job);
+  ProcessConfluencePageEventPayloadSchema.parse(job.data); // ATL-016
   const { orgId, confluencePageId, eventType, occurredAt } = job.data;
 
   // Find the page via space → orgId; we don't have a direct (orgId, pageId)
@@ -129,7 +134,21 @@ export async function processConfluencePageEvent(
   // Targeted re-link so freshness reflects the change immediately. Forwards
   // pageIds so the chain stays side-channel and B5.4's syncStage gate isn't
   // tripped (mirror of the freshness queue forwarding pattern).
-  await llmQueue.add(JOBS.LINK_DOCS_TO_CODE, { orgId, pageIds: [page.id] });
+  await enqueue(
+    llmQueue,
+    JOBS.LINK_DOCS_TO_CODE,
+    { orgId, pageIds: [page.id] },
+    {
+      parentJob: job as Job<{ parentRequestId?: string | null }>,
+      opts: {
+        jobId: deriveJobId({
+          jobName: JOBS.LINK_DOCS_TO_CODE,
+          orgId,
+          triggerJobId: job.id ?? `processConfluencePageEvent:${page.id}`,
+        }),
+      },
+    },
+  );
 
   logger.info({ orgId, pageId: page.id, eventType }, "Page fingerprint refreshed from webhook");
   return { updated: true };

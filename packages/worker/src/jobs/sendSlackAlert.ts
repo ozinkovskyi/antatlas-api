@@ -1,14 +1,20 @@
 import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
-import pino from "pino";
-import { decrypt, type SendSlackAlertPayload } from "@antatlas/shared";
+import {
+  decrypt,
+  SendSlackAlertPayloadSchema,
+  type SendSlackAlertPayload,
+} from "@antatlas/shared";
 import { config } from "../config.js";
 import { sendSlackMessage } from "../integrations/slack.client.js";
+import { baseLogger, sharedLogger } from "../lib/logger.js";
 
 const prisma = new PrismaClient();
-const logger = pino({ name: "sendSlackAlert" });
+const logger = baseLogger("sendSlackAlert");
 
 export async function process(job: Job<SendSlackAlertPayload>) {
+  const logger = sharedLogger("sendSlackAlert", job);
+  SendSlackAlertPayloadSchema.parse(job.data); // ATL-016
   const { orgId, pageId, previousScore, newScore, prNumber, prTitle } = job.data;
   logger.info({ orgId, pageId, newScore }, "Sending Slack alert");
 

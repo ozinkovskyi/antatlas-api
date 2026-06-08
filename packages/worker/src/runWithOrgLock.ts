@@ -1,8 +1,10 @@
 import type { Job, Queue } from "bullmq";
-import pino from "pino";
+import { enqueue } from "@antatlas/shared";
+import type { JobName } from "@antatlas/shared";
 import { withOrgLock } from "./orgLock.js";
+import { baseLogger } from "./lib/logger.js";
 
-const logger = pino({ name: "runWithOrgLock" });
+const logger = baseLogger("runWithOrgLock");
 
 // B5.8: ingest/link/compute share a single "doc-pipeline" scope so the chain
 // is serialized end-to-end on a per-org basis. Without this, a fresh ingest
@@ -131,10 +133,21 @@ export async function runWithOrgLock<T>(
     return undefined;
   }
   const delay = nextLockBusyDelayMs(retries);
-  await queue.add(
-    job.name,
+  // ATL-015 — lock-busy re-enqueues append `:retry${N}` to the original
+  // jobId so each backoff attempt has a distinct key. Without this, the
+  // jobId-based dedup would block legitimate retries. Falls back to
+  // `<jobName>:<jobId>` when the original job didn't carry an explicit
+  // jobId (e.g., pre-ATL-015 jobs still in the queue during cutover, or
+  // synthetic test jobs that don't construct an opts field).
+  const baseJobId = job.opts?.jobId ?? `${job.name}:${job.id}`;
+  await enqueue(
+    queue,
+    job.name as JobName,
     { ...job.data, _lockBusyRetries: retries },
-    { delay },
+    {
+      parentJob: job as Job<{ parentRequestId?: string | null }>,
+      opts: { delay, jobId: `${baseJobId}:retry${retries}` },
+    },
   );
   logger.warn(
     { orgId, scope, jobId: job.id, jobName: job.name, retries, delay },

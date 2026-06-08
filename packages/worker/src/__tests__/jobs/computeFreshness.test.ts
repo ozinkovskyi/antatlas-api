@@ -224,6 +224,7 @@ describe("computeFreshness — trusted matches produce a FreshnessScore", () => 
     expect(queueInstance.add).toHaveBeenCalledWith(
       "send-slack-alert",
       expect.objectContaining({ pageId: "page-3", previousScore: "stale", newScore: "dead" }),
+      expect.objectContaining({ jobId: expect.stringContaining("slack:org-1:") }),
     );
   });
 
@@ -1601,6 +1602,7 @@ describe("computeFreshness — F3 drafter trigger (B2)", () => {
         orgId: "org-1",
         proposalId: "prop-stale-1",
       }),
+      expect.objectContaining({ jobId: "genDraft:org-1:prop-stale-1" }),
     );
   });
 
@@ -1649,6 +1651,7 @@ describe("computeFreshness — F3 drafter trigger (B2)", () => {
         orgId: "org-1",
         proposalId: "prop-drift-1",
       }),
+      expect.objectContaining({ jobId: "genDraft:org-1:prop-drift-1" }),
     );
   });
 
@@ -1691,6 +1694,7 @@ describe("computeFreshness — F3 drafter trigger (B2)", () => {
         orgId: "org-1",
         proposalId: "prop-drift-existing",
       }),
+      expect.objectContaining({ jobId: "genDraft:org-1:prop-drift-existing" }),
     );
     // 3) No new proposal was created.
     expect(prisma.docUpdateProposal.create).not.toHaveBeenCalled();
@@ -1747,7 +1751,7 @@ describe("computeFreshness — F3 drafter trigger (B2)", () => {
     expect(prisma.freshnessScore.create).toHaveBeenCalled();
   });
 
-  it("payload contains orgId + proposalId, nothing else (no body content in queue payload)", async () => {
+  it("payload contains orgId + proposalId + parentRequestId, nothing else (no body content in queue payload)", async () => {
     seedStaleTransition();
 
     await process(makeJob({ orgId: "org-1" }));
@@ -1755,7 +1759,9 @@ describe("computeFreshness — F3 drafter trigger (B2)", () => {
     const call = mockLlmQueueAdd.mock.calls.find((c) => c[0] === "generate-doc-update-draft");
     expect(call).toBeDefined();
     const payload = call![1] as Record<string, unknown>;
-    expect(Object.keys(payload).sort()).toEqual(["orgId", "proposalId"]);
+    // ATL-046 — parentRequestId is injected by the enqueue() wrapper.
+    // The invariant is "no doc body content" — parentRequestId is metadata.
+    expect(Object.keys(payload).sort()).toEqual(["orgId", "parentRequestId", "proposalId"]);
   });
 });
 
@@ -1833,6 +1839,7 @@ describe("computeFreshness — Win #17 low-signal drafter gate", () => {
     expect(mockLlmQueueAdd).toHaveBeenCalledWith(
       "generate-doc-update-draft",
       expect.objectContaining({ orgId: "org-1", proposalId: "prop-low-1" }),
+      expect.objectContaining({ jobId: "genDraft:org-1:prop-low-1" }),
     );
   });
 
@@ -1886,6 +1893,7 @@ describe("computeFreshness — Win #17 low-signal drafter gate", () => {
     expect(mockLlmQueueAdd).toHaveBeenCalledWith(
       "generate-doc-update-draft",
       expect.objectContaining({ orgId: "org-1", proposalId: "prop-multi-1" }),
+      expect.objectContaining({ jobId: "genDraft:org-1:prop-multi-1" }),
     );
   });
 
@@ -1958,6 +1966,7 @@ describe("computeFreshness — Win #17 low-signal drafter gate", () => {
     expect(mockLlmQueueAdd).toHaveBeenCalledWith(
       "generate-doc-update-draft",
       expect.objectContaining({ orgId: "org-1", proposalId: "prop-escalating-strong" }),
+      expect.objectContaining({ jobId: "genDraft:org-1:prop-escalating-strong" }),
     );
   });
 });

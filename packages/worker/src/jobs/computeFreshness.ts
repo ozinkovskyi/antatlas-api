@@ -1,6 +1,6 @@
 import type { Job } from "bullmq";
 import { PrismaClient, FreshnessSkipReason, type MatchStatus } from "@prisma/client";
-import pino from "pino";
+import { createHash } from "node:crypto";
 import {
   BREAKING_SPEC_CHANGES,
   JOBS,
@@ -13,6 +13,9 @@ import {
   isFreshnessEligible,
   maybeCreateProposal,
   persistDocFreshnessFromDecision,
+  enqueue,
+  deriveJobId,
+  ComputeFreshnessPayloadSchema,
   type BreakingSpecSignalInput,
   type CommitKind,
   type ComputeFreshnessPayload,
@@ -28,9 +31,10 @@ import {
   type SignalEvidence,
 } from "./freshnessSummary.js";
 import { llmQueue } from "../queues.js";
+import { baseLogger, sharedLogger } from "../lib/logger.js";
 
 const prisma = new PrismaClient();
-const logger = pino({ name: "computeFreshness" });
+const logger = baseLogger("computeFreshness");
 
 // Severity rank for FreshnessScore. Used to take the worst of the two
 // freshness tracks (legacy calendar bucket vs new signal-aware state) so
@@ -75,6 +79,10 @@ function worstScore(a: FreshnessScore, b: FreshnessScore): FreshnessScore {
 }
 
 export async function process(job: Job<ComputeFreshnessPayload>) {
+  const logger = sharedLogger("computeFreshness", job);
+  // ATL-016 — validate payload shape at the consumer entry. ZodError
+  // propagates to BullMQ's retry policy; structured log + DLQ on exhaustion.
+  ComputeFreshnessPayloadSchema.parse(job.data);
   try {
     return await runCompute(job);
   } catch (err) {
@@ -96,6 +104,7 @@ export async function process(job: Job<ComputeFreshnessPayload>) {
 }
 
 async function runCompute(job: Job<ComputeFreshnessPayload>) {
+  const logger = sharedLogger("computeFreshness", job);
   const { orgId, pageIds, advanceSyncStage } = job.data;
   logger.info({ orgId, targeted: !!pageIds, advanceSyncStage }, "Starting freshness computation");
 
@@ -636,10 +645,24 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
           }
         } else {
           try {
-            await llmQueue.add(JOBS.GENERATE_DOC_UPDATE_DRAFT, {
-              orgId,
-              proposalId: createdProposalId,
-            } satisfies GenerateDocUpdateDraftPayload);
+            await enqueue(
+              llmQueue,
+              JOBS.GENERATE_DOC_UPDATE_DRAFT,
+              {
+                orgId,
+                proposalId: createdProposalId,
+              } satisfies GenerateDocUpdateDraftPayload,
+              {
+                parentJob: job as Job<{ parentRequestId?: string | null }>,
+                opts: {
+                  jobId: deriveJobId({
+                    jobName: JOBS.GENERATE_DOC_UPDATE_DRAFT,
+                    orgId,
+                    proposalId: createdProposalId,
+                  }),
+                },
+              },
+            );
           } catch (err) {
             // BullMQ enqueue failure shouldn't fail computeFreshness — the
             // drafter is a downstream surface; the freshness state is the
@@ -687,10 +710,24 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
               "Skipping drafter enqueue on escalation — low signal (≤1 event + matchScore<50)",
             );
           } else {
-            await llmQueue.add(JOBS.GENERATE_DOC_UPDATE_DRAFT, {
-              orgId,
-              proposalId: escalatedId,
-            } satisfies GenerateDocUpdateDraftPayload);
+            await enqueue(
+              llmQueue,
+              JOBS.GENERATE_DOC_UPDATE_DRAFT,
+              {
+                orgId,
+                proposalId: escalatedId,
+              } satisfies GenerateDocUpdateDraftPayload,
+              {
+                parentJob: job as Job<{ parentRequestId?: string | null }>,
+                opts: {
+                  jobId: deriveJobId({
+                    jobName: JOBS.GENERATE_DOC_UPDATE_DRAFT,
+                    orgId,
+                    proposalId: escalatedId,
+                  }),
+                },
+              },
+            );
           }
         } catch (err) {
           logger.warn(
@@ -713,11 +750,29 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
       connection: { host: config.REDIS_HOST, port: config.REDIS_PORT },
     });
     for (const d of downgrades) {
-      await slackQueue.add(JOBS.SEND_SLACK_ALERT, {
-        ...d,
-        prNumber: 0,
-        prTitle: "Nightly sync",
-      });
+      // Content-hash dedup so re-running this nightly compute doesn't
+      // spam Slack with identical alerts. Hash includes orgId so two
+      // orgs with the same downgrade still alert independently.
+      // d already includes orgId; hash it directly.
+      const alertHash = createHash("sha256")
+        .update(JSON.stringify(d))
+        .digest("hex")
+        .slice(0, 16);
+      await enqueue(
+        slackQueue,
+        JOBS.SEND_SLACK_ALERT,
+        { ...d, prNumber: 0, prTitle: "Nightly sync" },
+        {
+          parentJob: job as Job<{ parentRequestId?: string | null }>,
+          opts: {
+            jobId: deriveJobId({
+              jobName: JOBS.SEND_SLACK_ALERT,
+              orgId,
+              alertHash,
+            }),
+          },
+        },
+      );
     }
     await slackQueue.close();
   }

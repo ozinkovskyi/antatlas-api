@@ -1,11 +1,11 @@
 import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
-import pino from "pino";
-import { JOBS } from "@antatlas/shared";
+import { JOBS, enqueue, deriveJobId } from "@antatlas/shared";
 import { githubQueue } from "../queues.js";
+import { baseLogger, sharedLogger } from "../lib/logger.js";
 
 const prisma = new PrismaClient();
-const logger = pino({ name: "pollAllReposForChanges" });
+const logger = baseLogger("pollAllReposForChanges");
 
 // Local-dev safety net: enqueue one INGEST_REPOS per connected repo so the
 // existing ingest chain handles "find new commits since lastSyncedAt" the
@@ -13,6 +13,7 @@ const logger = pino({ name: "pollAllReposForChanges" });
 // webhook delivery — repo_change_events is uniquely keyed on commitSha,
 // so a tick that races a webhook results in alreadyPresent=N, inserted=0.
 export async function pollAllReposForChanges(_job: Job): Promise<void> {
+  const logger = sharedLogger("pollAllReposForChanges", _job);
   const repos = await prisma.repository.findMany({
     where: { org: { githubConnection: { isNot: null } } },
     select: {
@@ -39,12 +40,26 @@ export async function pollAllReposForChanges(_job: Job): Promise<void> {
     const syncJob = await prisma.syncJob.create({
       data: { orgId: repo.orgId, scope: "repo", repoId: repo.id },
     });
-    await githubQueue.add(JOBS.INGEST_REPOS, {
-      orgId: repo.orgId,
-      installationId: Number(installationId),
-      repoIds: [repo.id],
-      syncJobId: syncJob.id,
-    });
+    // Cron-triggered (no parent request, no parent job carrying a trace).
+    // Pass parentRequestId: null explicitly so the absence is intentional,
+    // not an oversight the linter might miss later. jobId is single-flight
+    // per org so concurrent cron ticks dedup to one INGEST_REPOS per org.
+    await enqueue(
+      githubQueue,
+      JOBS.INGEST_REPOS,
+      {
+        orgId: repo.orgId,
+        installationId: Number(installationId),
+        repoIds: [repo.id],
+        syncJobId: syncJob.id,
+      },
+      {
+        parentRequestId: null,
+        opts: {
+          jobId: deriveJobId({ jobName: JOBS.INGEST_REPOS, orgId: repo.orgId }),
+        },
+      },
+    );
     enqueued += 1;
   }
 

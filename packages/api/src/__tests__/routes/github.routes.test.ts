@@ -336,6 +336,7 @@ describe("POST /api/v1/github/callback", () => {
     expect(mockQueueAdd).toHaveBeenCalledWith(
       "ingest-repos",
       expect.objectContaining({ orgId: "org-1", installationId: 999 }),
+      expect.objectContaining({ jobId: "ingestRepos:org-1" }),
     );
     await app.close();
   });
@@ -520,6 +521,7 @@ describe("POST /api/v1/webhooks/github", () => {
     expect(mockQueueAdd).toHaveBeenCalledWith(
       "process-pr-webhook",
       expect.objectContaining({ orgId: "org-1", repoId: "repo-1", prNumber: 42 }),
+      expect.objectContaining({ jobId: expect.stringMatching(/^pr:/) }),
     );
     await app.close();
   });
@@ -595,6 +597,7 @@ describe("POST /api/v1/webhooks/github", () => {
         beforeSha: "before123",
         afterSha: "c2sha",
       }),
+      expect.objectContaining({ jobId: expect.stringMatching(/^push:/) }),
     );
     const enqueuedPayload = mockQueueAdd.mock.calls.find(
       (c) => c[0] === "process-push-event",
@@ -1004,6 +1007,7 @@ describe("POST /api/v1/webhooks/github", () => {
     expect(mockQueueAdd).toHaveBeenCalledWith(
       "ingest-repos",
       expect.objectContaining({ orgId: "org-1", installationId: 999 }),
+      expect.objectContaining({ jobId: "ingestRepos:org-1" }),
     );
     await app.close();
   });

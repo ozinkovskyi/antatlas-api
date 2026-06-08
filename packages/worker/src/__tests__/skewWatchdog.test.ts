@@ -2,9 +2,15 @@ import { vi, describe, it, expect, beforeEach, afterEach } from "vitest";
 
 // `gitShaShort` reads .git/HEAD at runtime. Stub it so tests get a
 // deterministic "worker SHA" regardless of where the test binary runs.
-vi.mock("@antatlas/shared", () => ({
-  gitShaShort: () => "wkr1234",
-}));
+// importOriginal lets the rest of @antatlas/shared (incl. createLogger
+// used by baseLogger in lib/logger.ts) pass through unchanged.
+vi.mock("@antatlas/shared", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@antatlas/shared")>();
+  return {
+    ...actual,
+    gitShaShort: () => "wkr1234",
+  };
+});
 
 import { startSkewWatchdog } from "../skewWatchdog.js";
 
