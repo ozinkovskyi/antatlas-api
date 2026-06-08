@@ -294,9 +294,11 @@ ${sectionPrompt}`;
           data: { status: "created", progress: 100, generatedAt: new Date() },
         });
       } else {
-        // Create page in Confluence as draft
+        // Create page in Confluence as draft. ATL-016 — schema allows null
+        // for parentPageId; coerce to undefined so createPage's `string | undefined`
+        // option type is satisfied.
         const page = await createPage(cloudId, space.confluenceSpaceId, title, fullBody, confluenceToken, {
-          parentId: parentPageId,
+          parentId: parentPageId ?? undefined,
           status: "draft",
         });
 
