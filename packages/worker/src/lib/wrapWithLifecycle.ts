@@ -14,12 +14,16 @@
 // lifecycle bookkeeping entirely.
 
 import type { Job } from "bullmq";
+import { IllegalTransitionError } from "@antatlas/shared";
 import { refreshLifecycle } from "./refreshLifecycle.js";
+import { baseLogger } from "./logger.js";
 
 interface LifecyclePayload {
   syncJobId?: string;
   parentSyncJobId?: string;
 }
+
+const logger = baseLogger("wrapWithLifecycle");
 
 /**
  * Run the handler body inside a try/catch that guarantees the
@@ -28,6 +32,22 @@ interface LifecyclePayload {
  * `refreshLifecycle.finish()` on its happy-path terminal transitions
  * (the wrapper can't know whether the handler succeeded enough to
  * warrant a "done" vs needs a "failed").
+ *
+ * 2026-06-08 hardening — Two specific failure modes now surface
+ * loudly instead of silently corrupting state:
+ *
+ *   1. IllegalTransitionError (programmer error: advance into
+ *      non-in-flight stage, finish on a NULL row). These are real
+ *      bugs in the handler logic — log at ERROR, propagate to
+ *      BullMQ for DLQ visibility. The row stays as-is; we do NOT
+ *      blanket-mark it failed.
+ *
+ *   2. finish() itself failing mid-cleanup (DB unreachable). The
+ *      primary handler error still goes to BullMQ, but the
+ *      secondary failure is now LOGGED — pre-fix it was silently
+ *      swallowed and the periodic reaper was the only recovery
+ *      path. The reaper still runs; the log just makes prod
+ *      debuggable.
  */
 export async function wrapWithLifecycle<T, P extends LifecyclePayload>(
   job: Job<P>,
@@ -42,19 +62,44 @@ export async function wrapWithLifecycle<T, P extends LifecyclePayload>(
   try {
     return await fn();
   } catch (err) {
-    // Best-effort close. We swallow errors from finish() because the
-    // primary error (the one that escaped the handler) is what BullMQ
-    // needs to see for retry/DLQ. A failing finish() at this point
-    // means the DB is unreachable — the periodic reaper will sweep
-    // the row on the next 60s tick.
+    // IllegalTransitionError is a programmer error inside the handler,
+    // not a runtime data error. Don't mark the row failed (that would
+    // override potentially-correct upstream state) — just log + rethrow
+    // so BullMQ surfaces it for DLQ inspection.
+    if (err instanceof IllegalTransitionError) {
+      logger.error(
+        {
+          err,
+          jobId: job.id,
+          jobName: job.name,
+          syncJobId,
+          fromStatus: err.fromStatus,
+          toStage: err.toStage,
+        },
+        "wrapWithLifecycle.illegal_transition — handler invoked advance/finish with bad arguments",
+      );
+      throw err;
+    }
     try {
       await refreshLifecycle.finish(
         syncJobId,
         "failed",
         err instanceof Error ? err.message : String(err),
       );
-    } catch {
-      // Intentional swallow — see comment above.
+    } catch (finishErr) {
+      // Pre-fix this was a silent swallow. Now it's a structured log
+      // so a DB-unreachable mid-cleanup is observable in prod even
+      // though the periodic reaper is the actual recovery mechanism.
+      logger.error(
+        {
+          err: finishErr,
+          primaryErr: err instanceof Error ? err.message : String(err),
+          jobId: job.id,
+          jobName: job.name,
+          syncJobId,
+        },
+        "wrapWithLifecycle.finish_failed — DB unreachable mid-cleanup; reaper will sweep",
+      );
     }
     throw err;
   }

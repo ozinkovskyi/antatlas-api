@@ -237,6 +237,60 @@ describe("RefreshLifecycle.cancel()", () => {
   });
 });
 
+// 2026-06-08 hardening — these tests lock in the parallel-chain race
+// semantics. Pre-fix the same scenario silently killed the chain (the
+// cc_app incident); the bug class can't recur because advance() now
+// surfaces the race as a structured event instead of throwing.
+describe("RefreshLifecycle parallel-chain race (regression — cc_app incident)", () => {
+  it("advance() on a terminal row no-ops + invokes onTerminalRace instead of throwing", async () => {
+    const f = makeFakePrisma();
+    f.syncJobFindUnique.mockResolvedValue({ status: "done", stage: "done" });
+    const onTerminalRace = vi.fn();
+
+    const lifecycle = new RefreshLifecycle({ prisma: f.prisma, onTerminalRace });
+    // Pre-fix this threw IllegalTransitionError → wrapWithLifecycle
+    // caught → BullMQ marked failed → silent. Now it's observable.
+    await expect(
+      lifecycle.advance("sj-finished", "computing"),
+    ).resolves.toBeUndefined();
+
+    expect(onTerminalRace).toHaveBeenCalledWith({
+      kind: "advance_on_terminal",
+      syncJobId: "sj-finished",
+      currentStatus: "done",
+      attemptedStage: "computing",
+    });
+    expect(f.syncJobUpdate).not.toHaveBeenCalled();
+  });
+
+  it("works without onTerminalRace wired — silent fallback for tests", async () => {
+    const f = makeFakePrisma();
+    f.syncJobFindUnique.mockResolvedValue({ status: "done", stage: "done" });
+
+    const lifecycle = new RefreshLifecycle({ prisma: f.prisma });
+    // Same scenario but no callback supplied. Should still no-op,
+    // not throw. The aggregate works defensively — observability is
+    // opt-in via deps.onTerminalRace.
+    await expect(
+      lifecycle.advance("sj-finished", "computing"),
+    ).resolves.toBeUndefined();
+    expect(f.syncJobUpdate).not.toHaveBeenCalled();
+  });
+
+  it("still throws IllegalTransitionError when the caller passes an illegal stage", async () => {
+    const f = makeFakePrisma();
+    const onTerminalRace = vi.fn();
+
+    const lifecycle = new RefreshLifecycle({ prisma: f.prisma, onTerminalRace });
+    // Caller bug: advance to "done" instead of finish(syncJobId, "done").
+    // This is a programmer error, not a coordination race — still throws.
+    await expect(
+      lifecycle.advance("sj-1", "done" as never),
+    ).rejects.toThrow(IllegalTransitionError);
+    expect(onTerminalRace).not.toHaveBeenCalled();
+  });
+});
+
 describe("RefreshLifecycle.advance()", () => {
   it("updates stage + optional progress on an active row", async () => {
     const f = makeFakePrisma();
@@ -252,16 +306,11 @@ describe("RefreshLifecycle.advance()", () => {
     });
   });
 
-  it("throws IllegalTransitionError on a terminal row", async () => {
-    const f = makeFakePrisma();
-    f.syncJobFindUnique.mockResolvedValue({ status: "done" });
-
-    const lifecycle = new RefreshLifecycle({ prisma: f.prisma });
-    await expect(lifecycle.advance("sj-1", "linking")).rejects.toThrow(
-      IllegalTransitionError,
-    );
-    expect(f.syncJobUpdate).not.toHaveBeenCalled();
-  });
+  // Note: terminal-on-advance behavior is now covered by the
+  // "parallel-chain race (regression — cc_app incident)" describe block
+  // above. Pre-2026-06-08 this method threw IllegalTransitionError on a
+  // terminal row; the change to no-op + onTerminalRace event is what
+  // prevents the parallel-chain race from silently killing the chain.
 
   it("refuses to advance into a non-in-flight stage", async () => {
     const f = makeFakePrisma();

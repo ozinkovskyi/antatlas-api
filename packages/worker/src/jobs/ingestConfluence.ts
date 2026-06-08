@@ -395,26 +395,37 @@ async function runIngest(job: Job<IngestConfluencePayload>, partialErrors: Parti
   }
 
   // P1 incremental linking (2026-05-14): if NOTHING changed in this
-  // ingest, short-circuit the chain. The link + compute stages would
-  // both no-op (the linker would skip all pages, the compute would
-  // produce identical scores) — but the chain takes seconds + token
-  // budget regardless. Going straight to "done" is correct AND cheap.
+  // ingest, the Confluence-side chain has nothing to do — skip the
+  // link dispatch below.
   //
-  // ATL-058: `lastSyncedAt` stays on `ConfluenceConnection` (per-connection
-  // book-keeping for the dashboard's "last synced at" badge). The chain
-  // state migrates to `SyncJob`: refresh-chain runs call
-  // `refreshLifecycle.finish(syncJobId, "done")`; side-channel runs skip it.
+  // ATL-058 fix (2026-06-08): pre-fix this branch called
+  // `refreshLifecycle.finish(syncJobId, "done")`. That was wrong because
+  // the GitHub side runs IN PARALLEL on the same sync_jobs row
+  // (ingestRepos → extractDeps → buildArch → linkDocsToCode →
+  // computeFreshness). When Confluence finished the row early,
+  // linkDocsToCode would hit IllegalTransitionError on
+  // `advance("computing")` and the GitHub-side chain died silently —
+  // the entire reason a cc_app commit wasn't picked up by Refresh.
+  //
+  // Rule: ingestConfluence advances the row, never terminates it. The
+  // terminal `finish("done")` lives at computeFreshness — the last hop
+  // in both parallel chains. True no-op refreshes (no changes in
+  // EITHER side) leave the row active until the 5min reaper sweeps;
+  // acceptable for now.
+  //
+  // `lastSyncedAt` stays on `ConfluenceConnection` (per-connection
+  // book-keeping for the dashboard's "last synced at" badge).
   if (changedDbPageIds.length === 0) {
     await prisma.confluenceConnection.update({
       where: { orgId },
       data: { lastSyncedAt: new Date() },
     });
     if (isRefreshChain && syncJobId) {
-      await refreshLifecycle.finish(syncJobId, "done");
+      await refreshLifecycle.advance(syncJobId, "linking");
     }
     logger.info(
       { orgId, partialErrorCount: partialErrors.length },
-      "Confluence ingestion complete — no content changes, short-circuited to done",
+      "Confluence ingestion complete — no content changes; GitHub-side chain may still finalize the sync_jobs row",
     );
     return;
   }

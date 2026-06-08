@@ -1920,23 +1920,25 @@ describe("ingestConfluence — parallel listPages (P2 2026-05-14)", () => {
     expect(listPages).toHaveBeenCalledTimes(12);
   });
 
-  it("handles zero spaces (newly-connected org) cleanly: no listPages calls, refreshLifecycle.finish('done')", async () => {
+  it("handles zero spaces (newly-connected org) cleanly: no listPages calls, advances row to 'linking' (not 'done')", async () => {
     // A freshly-connected Confluence org may have zero spaces (or zero
     // accessible spaces under the OAuth grant). The parallel-chunked
-    // loop must iterate 0 chunks. Combined with the incremental-linking
-    // short-circuit (changedPageIds.length === 0), the ingest closes
-    // the chain row directly without enqueueing link.
+    // loop must iterate 0 chunks.
     //
-    // ATL-058: closure went from a ConfluenceConnection.syncStage="done"
-    // column write to refreshLifecycle.finish(syncJobId, "done") — and
-    // it only fires when the refresh chain owns the run (syncJobId
-    // present in payload).
+    // 2026-06-08 hardening — pre-fix this branch called
+    // refreshLifecycle.finish(syncJobId, "done"), which raced against
+    // the GitHub-side chain's linkDocsToCode → computeFreshness and
+    // silently killed it (the cc_app incident). Now it advances the
+    // row to "linking" and lets computeFreshness — the chain's terminal
+    // hop — write "done". If neither side has work, the periodic reaper
+    // sweeps the row after 5 minutes.
     (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([]);
 
     await process(makeJob({ orgId: "org-1", syncJobId: "sj-zero" }));
 
     expect(listPages).not.toHaveBeenCalled();
-    expect(mockLifecycleFinish).toHaveBeenCalledWith("sj-zero", "done");
+    expect(mockLifecycleFinish).not.toHaveBeenCalledWith("sj-zero", "done");
+    expect(mockLifecycleAdvance).toHaveBeenCalledWith("sj-zero", "linking");
     // No link job enqueued.
     const bullmq = await import("bullmq");
     const results = (bullmq.Queue as ReturnType<typeof vi.fn>).mock.results;
@@ -2058,11 +2060,18 @@ describe("ingestConfluence — incremental linking dispatch (P1 2026-05-14)", ()
     expect(pageIds).not.toContain("db-p-2");
   });
 
-  it("short-circuits to refreshLifecycle.finish('done') when NO pages changed (no link/compute enqueued)", async () => {
+  it("short-circuits to refreshLifecycle.advance('linking') when NO pages changed (no link/compute enqueued)", async () => {
     // Single page, unchanged. ingest must NOT enqueue link.
-    // ATL-058: closure went from a syncStage=done column write to
-    // refreshLifecycle.finish(syncJobId, "done") — and only fires when
-    // the refresh chain owns the run.
+    //
+    // 2026-06-08 hardening — pre-fix this branch called
+    // refreshLifecycle.finish(syncJobId, "done"). That raced against the
+    // GitHub-side chain (ingestRepos → extractDeps → buildArch →
+    // linkDocsToCode → computeFreshness) which writes to the SAME
+    // sync_jobs row. linkDocsToCode's advance("computing") then hit
+    // IllegalTransitionError → wrapWithLifecycle silently caught →
+    // BullMQ marked failed → no UI signal. The exact bug that hid the
+    // cc_app commit. Now we advance to "linking" only; computeFreshness
+    // owns the terminal "done" write.
     (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
       { id: "p-1", title: "Unchanged", status: "current", version: { number: 1, createdAt: "2026-04-20T00:00:00Z" }, _links: { webui: "/x/p-1" } },
     ]);
@@ -2083,8 +2092,9 @@ describe("ingestConfluence — incremental linking dispatch (P1 2026-05-14)", ()
 
     // No link job was enqueued.
     expect(getLastLinkEnqueue()).toBeNull();
-    // Refresh chain row closed as done.
-    expect(mockLifecycleFinish).toHaveBeenCalledWith("sj-short", "done");
+    // The row is advanced — not finished. computeFreshness owns "done".
+    expect(mockLifecycleAdvance).toHaveBeenCalledWith("sj-short", "linking");
+    expect(mockLifecycleFinish).not.toHaveBeenCalledWith("sj-short", "done");
   });
 
   it("does NOT include unchanged pages in changedPageIds even when content fetch happened", async () => {

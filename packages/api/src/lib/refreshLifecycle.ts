@@ -3,7 +3,18 @@
 // `prisma` singleton in `./prisma.ts`. Tests can mock by vi-mocking
 // the module: `vi.mock("../lib/refreshLifecycle.js")`.
 
-import { RefreshLifecycle } from "@antatlas/shared";
+import { RefreshLifecycle, createLogger } from "@antatlas/shared";
 import { prisma } from "./prisma.js";
 
-export const refreshLifecycle = new RefreshLifecycle({ prisma });
+// onTerminalRace wired to a dedicated logger so the parallel-chain race
+// (advance() called on a row another hop already finished) is observable
+// in prod. Pre-hardening this surface was a silent BullMQ failure —
+// the 2026-06-08 cc_app incident.
+const lifecycleLogger = createLogger("refreshLifecycle");
+
+export const refreshLifecycle = new RefreshLifecycle({
+  prisma,
+  onTerminalRace: (event) => {
+    lifecycleLogger.warn(event, "refresh.terminal_race — late hop tried to advance a finished row");
+  },
+});

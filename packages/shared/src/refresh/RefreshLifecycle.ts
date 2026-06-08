@@ -94,8 +94,22 @@ export interface ReconcileOptions {
   stuckAfterMs?: number;
 }
 
+/** Structured event handed to deps.onTerminalRace when a parallel hop
+ *  tries to advance a row that another hop already finished. Wire to
+ *  pino + telemetry; never silent. See advance() docstring. */
+export type TerminalRaceEvent = {
+  kind: "advance_on_terminal";
+  syncJobId: string;
+  currentStatus: string;
+  attemptedStage: Stage;
+};
+
 export interface RefreshLifecycleDeps {
   prisma: PrismaClient;
+  /** Called when advance() detects a parallel-chain race. The aggregate
+   *  itself doesn't log — the consumer wires its structured logger.
+   *  Omitting this makes terminal races silent again; do not. */
+  onTerminalRace?: (event: TerminalRaceEvent) => void;
 }
 
 // Threshold at which a row claiming `status='active'` is considered
@@ -291,20 +305,44 @@ export class RefreshLifecycle {
     return { kind: "cancel_requested", requestedAt, syncJobId: active.id };
   }
 
-  /** Worker-side stage progression mid-chain. Refuses to advance a row
-   *  whose status is already terminal — that's a programming error
-   *  caller-side. */
+  /** Worker-side stage progression mid-chain.
+   *
+   *  Parallel-chain race semantics (2026-06-08 hardening): a single
+   *  `sync_jobs` row backs both the Confluence-side and GitHub-side
+   *  worker chains. When one side short-circuits and the other is still
+   *  mid-flight, this method WOULD have thrown `IllegalTransitionError`
+   *  on the late side — which `wrapWithLifecycle` caught, BullMQ marked
+   *  failed, and the UI never saw. The chain died silently. The exact
+   *  bug that hid the cc_app commit on 2026-06-08.
+   *
+   *  Now: terminal-on-advance is treated as a coordination race, not a
+   *  programming error. The current row state wins; the late advance
+   *  is a no-op. The caller's enqueue of the next hop still runs — so
+   *  the chain continues mechanically even when state coordination
+   *  loses. `onTerminalRace` deps callback receives a structured event
+   *  so the API can log + ship to telemetry; without it the bug is
+   *  silent again. Wire one when you instantiate the aggregate.
+   *
+   *  An `IllegalTransitionError` is still thrown when the CALLER
+   *  passes an illegal target stage (e.g. "done" via advance instead
+   *  of finish) — that's a real programming error, not a race. */
   async advance(syncJobId: string, stage: Stage, progress?: number): Promise<void> {
     if (!IN_FLIGHT_STAGES.has(stage)) {
       throw new IllegalTransitionError(syncJobId, "<advance>", stage);
     }
     const row = await this.deps.prisma.syncJob.findUnique({
       where: { id: syncJobId },
-      select: { status: true },
+      select: { status: true, stage: true },
     });
     if (row == null) return;
     if (TERMINAL_STATUSES.has(row.status)) {
-      throw new IllegalTransitionError(syncJobId, row.status, stage);
+      this.deps.onTerminalRace?.({
+        kind: "advance_on_terminal",
+        syncJobId,
+        currentStatus: row.status,
+        attemptedStage: stage,
+      });
+      return;
     }
     await this.deps.prisma.syncJob.update({
       where: { id: syncJobId },

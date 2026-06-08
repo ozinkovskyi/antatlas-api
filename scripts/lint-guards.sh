@@ -58,6 +58,32 @@ if [[ -n "$guard2" ]]; then
   failures=$((failures + 1))
 fi
 
+# ----- Guard 3: refreshLifecycle.finish(…, "done") outside computeFreshness.ts -----
+# Architectural invariant from ADR-006: a refresh chain has ONE terminal
+# "done" writer, and that writer is computeFreshness.ts (the last hop in
+# both the GitHub-side and Confluence-side parallel chains). Any other
+# file that calls finish(…, "done") will race with computeFreshness on a
+# shared sync_jobs row, prematurely close it, and silently kill the
+# parallel chain — exactly the 2026-06-08 cc_app incident.
+echo "[lint-guards] Checking: only computeFreshness.ts calls finish(…, \"done\")"
+guard3=$(grep -rEn 'refreshLifecycle\.finish\([^)]*"done"' \
+  packages/api/src packages/worker/src packages/shared/src 2>/dev/null \
+  | grep -v 'packages/worker/src/jobs/computeFreshness.ts' \
+  | grep -v '__tests__' \
+  | grep -v '// ' || true)
+if [[ -n "$guard3" ]]; then
+  echo ""
+  echo "  ❌ Non-terminal-hop file calls finish(…, \"done\"):"
+  echo "$guard3" | sed 's/^/    /'
+  echo ""
+  echo "  ADR-006 invariant: only computeFreshness.ts (the chain's terminal"
+  echo "  hop) may write \"done\" on a sync_jobs row. Other hops should"
+  echo "  advance(syncJobId, <stage>) and dispatch the next hop. See the"
+  echo "  ingestConfluence.ts:407 fix from the 2026-06-08 incident."
+  echo ""
+  failures=$((failures + 1))
+fi
+
 # ----- Summary -----
 if (( failures > 0 )); then
   echo "[lint-guards] FAIL: $failures guard(s) tripped."
