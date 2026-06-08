@@ -39,7 +39,7 @@ function detectServiceBasePaths(files: Array<{ path: string }>): Map<string, str
 export async function process(job: Job<BuildArchitecturePayload>) {
   const logger = sharedLogger("buildArchitecture", job);
   BuildArchitecturePayloadSchema.parse(job.data); // ATL-016
-  const { orgId } = job.data;
+  const { orgId, parentSyncJobId } = job.data;
   logger.info({ orgId }, "Starting architecture build");
 
   const repos = await prisma.repository.findMany({
@@ -179,7 +179,12 @@ export async function process(job: Job<BuildArchitecturePayload>) {
     const llmQueue = new Queue(QUEUES.LLM_ANALYSIS, {
       connection: { host: config.REDIS_HOST, port: config.REDIS_PORT },
     });
-    await enqueue(llmQueue, JOBS.LINK_DOCS_TO_CODE, { orgId }, {
+    // ATL-058: forward parentSyncJobId so the downstream chain's link +
+    // compute can finish() the org-wide refresh row this build is part of.
+    await enqueue(llmQueue, JOBS.LINK_DOCS_TO_CODE, {
+      orgId,
+      ...(parentSyncJobId ? { parentSyncJobId } : {}),
+    }, {
       parentJob: job as Job<{ parentRequestId?: string | null }>,
       opts: {
         jobId: deriveJobId({

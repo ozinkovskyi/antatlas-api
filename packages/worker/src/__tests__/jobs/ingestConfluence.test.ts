@@ -2,13 +2,14 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 vi.mock("@prisma/client", () => {
   const mockPrisma = {
-    // P1 cancel (2026-05-14): ingest now polls findUnique to read
-    // syncCancelRequestedAt at chunk boundaries. Defaulted to a benign
-    // "no cancel" shape so legacy tests stay happy-path without
-    // explicitly mocking it.
     confluenceConnection: {
       update: vi.fn(),
-      findUnique: vi.fn(async () => ({ syncCancelRequestedAt: null })),
+    },
+    // ATL-058: cancel signal moved from ConfluenceConnection.syncCancelRequestedAt
+    // to SyncJob.cancelRequestedAt. Defaulted to a benign "no cancel" shape so
+    // legacy tests stay happy-path without explicitly mocking it.
+    syncJob: {
+      findUnique: vi.fn(async () => ({ cancelRequestedAt: null })),
     },
     confluenceSpace: { upsert: vi.fn(), findMany: vi.fn(), findUnique: vi.fn(), deleteMany: vi.fn() },
     confluencePage: { findMany: vi.fn(), findFirst: vi.fn(), upsert: vi.fn(), update: vi.fn(), deleteMany: vi.fn() },
@@ -20,14 +21,28 @@ vi.mock("@prisma/client", () => {
     docCodeRef: { upsert: vi.fn() },
     docCodeMatch: { findUnique: vi.fn(), update: vi.fn() },
   };
-  // `Prisma` is the namespace; the job code uses `Prisma.JsonNull` and
-  // `Prisma.InputJsonValue`. We only need the runtime values — types are
-  // erased at test time.
+  // `Prisma` is the namespace; the job code uses `Prisma.InputJsonValue` for
+  // the structuralFingerprint upsert payload. Type-only at runtime, but the
+  // mock must export the symbol so `Prisma.JsonNull` references in older
+  // tests (now removed) don't blow up the module load order.
   const Prisma = {
     JsonNull: Symbol("Prisma.JsonNull") as unknown as null,
   };
   return { PrismaClient: vi.fn(() => mockPrisma), Prisma };
 });
+
+// ATL-058: ingestConfluence now drives stage transitions through
+// RefreshLifecycle (advance / finish) instead of writing the soon-to-be-
+// dropped ConfluenceConnection.sync* columns. Stub the module so tests
+// can assert advance/finish without a real DB.
+const mockLifecycleAdvance = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+const mockLifecycleFinish = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+vi.mock("../../lib/refreshLifecycle.js", () => ({
+  refreshLifecycle: {
+    advance: mockLifecycleAdvance,
+    finish: mockLifecycleFinish,
+  },
+}));
 
 // persistMatchDecision is the shared helper that writes DocCodeMatch +
 // signals + decision log. Backfill calls it but legacy tests don't care
@@ -274,11 +289,15 @@ describe("ingestConfluence — version-changed short-circuit (bug #1)", () => {
     expect(getPageContent).toHaveBeenCalledTimes(1);
   });
 
-  it("rethrows the original error even when the catch-block syncStage update fails (B5.5)", async () => {
-    // If the connection row was deleted between job dispatch and execution,
-    // the catch-block update throws RecordNotFound. Without the .catch(()=>{})
-    // guard, that update-error would mask the original ingestion error in
-    // BullMQ's failed-job log — and the operator would lose the actual cause.
+  it("rethrows the original error and closes the chain row as failed via wrapWithLifecycle (ATL-058)", async () => {
+    // Pre-ATL-058 this test pinned a manual catch-block in `processImpl`
+    // that wrote `syncStage="done"` + `syncError=msg` to
+    // ConfluenceConnection. ATL-058 deleted the catch-block in favour of
+    // `wrapWithLifecycle.finish(syncJobId, "failed", err.message)` — the
+    // single owner of refresh-chain terminal state. The contract this
+    // test guards now: the original ingest error STILL bubbles AND
+    // refreshLifecycle.finish is called with ("failed", message) so the
+    // UI doesn't see a row stuck at status='active' forever.
     (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
       {
         id: "p-1",
@@ -289,33 +308,16 @@ describe("ingestConfluence — version-changed short-circuit (bug #1)", () => {
       },
     ]);
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
-    // Backfill (sprint item 21) probes these in every flow — default to no-op
-    // so legacy tests don't have to know about the new pass.
     (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
     (getPageContent as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("Confluence 503"));
-    // The first update (syncStage="ingesting" at job start) succeeds; the
-    // catch-block update fails as if the row was deleted mid-sync.
-    let updateCallCount = 0;
-    (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-      updateCallCount++;
-      if (updateCallCount === 1) return {};
-      throw new Error("Record to update not found");
-    });
-    // Force the ingest itself to fail so the catch path runs.
+    // Force the ingest itself to fail so the wrapWithLifecycle catch path runs.
     (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("ingest failed"));
 
-    await expect(process(makeJob({ orgId: "org-1" }))).rejects.toThrow("ingest failed");
-    // The catch-block update WAS attempted (so we know the guard ran), and the
-    // RecordNotFound did not propagate — the original "ingest failed" did.
-    // We don't pin the exact count because intermediate progress writes
-    // (syncPageTotal, syncPageProcessed) may have happened before the
-    // catch fired; the guarantee is that there's MORE than one update
-    // (the entry + at least the catch attempt) AND the catch ran.
-    expect(updateCallCount).toBeGreaterThanOrEqual(2);
-    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
-    const lastCallData = updateCalls[updateCalls.length - 1]![0].data;
-    expect(lastCallData.syncStage).toBe("done");
-    expect(lastCallData.syncError).toBe("ingest failed");
+    await expect(
+      process(makeJob({ orgId: "org-1", syncJobId: "sj-1" })),
+    ).rejects.toThrow("ingest failed");
+    // wrapWithLifecycle caught the throw and closed the chain row.
+    expect(mockLifecycleFinish).toHaveBeenCalledWith("sj-1", "failed", "ingest failed");
   });
 
   // 2026-05-21 — monotonic lastUpdatedAt update. Without this, an ingest
@@ -1092,223 +1094,17 @@ describe("ingestConfluence — reconcile space renames / deletions / page moves"
 });
 
 // ──────────────────────────────────────────────────────────────────
-// Sprint item 1: partial failures must be persisted to
-// ConfluenceConnection.syncErrorSummary so the toast can stop lying.
+// Sprint item 1 — partial failures were persisted to
+// ConfluenceConnection.syncErrorSummary so the "Refresh completed with
+// N warnings" toast could fire. ATL-058 dropped that column (narrow-
+// scope migration decision); the in-memory collection survives for log
+// forensics but no longer reaches the UI. The describe block that
+// asserted on the persistence side-channel is gone with the column.
+// Refresh-chain failure semantics (top-level throw → finish("failed",
+// message)) are now covered end-to-end by the wrapWithLifecycle test
+// suite and by the "refresh-chain error closes the chain row" assertion
+// in the ATL-058 describe block below.
 // ──────────────────────────────────────────────────────────────────
-describe("ingestConfluence — partial failures → syncErrorSummary", () => {
-  let prisma: ReturnType<typeof makePrisma>;
-
-  beforeEach(() => {
-    vi.clearAllMocks();
-    prisma = makePrisma();
-
-    (getValidToken as ReturnType<typeof vi.fn>).mockResolvedValue({
-      token: "tok",
-      cloudId: "cloud-1",
-      siteUrl: "https://acme.atlassian.net",
-    });
-    (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
-    (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
-    // Backfill (sprint item 21) probes these in every flow — default to no-op
-    // so legacy tests don't have to know about the new pass.
-    (prisma.docGeneration.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
-    (prisma.confluenceSpace.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
-    (prisma.confluencePage.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
-    (prisma.confluenceSpace.deleteMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0 });
-    (prisma.confluencePage.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
-      id: "db-page-1",
-      docSourceId: null,
-      contentHash: "hash-1",
-    });
-    (prisma.docSource.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "ds-1" });
-    (prisma.confluencePage.update as ReturnType<typeof vi.fn>).mockResolvedValue({});
-  });
-
-  it("persists syncErrorSummary entry when listPages throws for one space (the other space still ingests)", async () => {
-    // Two upstream spaces; listPages fails for ENG, succeeds (empty) for OPS.
-    // Run completes overall — but the warning must reach the user.
-    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([
-      { id: "sp-eng", key: "ENG", name: "Engineering", type: "global" },
-      { id: "sp-ops", key: "OPS", name: "Operations", type: "global" },
-    ]);
-    (listPages as ReturnType<typeof vi.fn>).mockImplementation(async (_c: string, spaceId: string) => {
-      if (spaceId === "sp-eng") throw new Error("Confluence 503");
-      return [];
-    });
-    (prisma.confluenceSpace.upsert as ReturnType<typeof vi.fn>).mockImplementation(
-      async (args: { where: { orgId_confluenceSpaceId: { confluenceSpaceId: string } } }) => {
-        const csid = args.where.orgId_confluenceSpaceId.confluenceSpaceId;
-        return { id: `db-${csid}`, orgId: "org-1", confluenceSpaceId: csid, key: csid, name: csid };
-      },
-    );
-
-    await process(makeJob({ orgId: "org-1" }));
-
-    // The final connection.update (ingesting → linking) carries the summary.
-    // Earlier updates may also fire (sync-stage-init, etc.) — find the one
-    // that contains lastSyncedAt, that's the end-of-runIngest write.
-    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
-    const finalize = updateCalls.find(
-      (c: { 0: { data: Record<string, unknown> } }[]) =>
-        (c[0] as { data: Record<string, unknown> }).data.lastSyncedAt !== undefined,
-    );
-    expect(finalize).toBeDefined();
-    const summary = (finalize![0] as { data: { syncErrorSummary: unknown } }).data.syncErrorSummary;
-    expect(Array.isArray(summary)).toBe(true);
-    expect(summary).toHaveLength(1);
-    expect((summary as Array<Record<string, unknown>>)[0]).toMatchObject({
-      kind: "space_list_pages",
-      spaceKey: "ENG",
-      spaceId: "sp-eng",
-    });
-    expect(((summary as Array<Record<string, string>>)[0]).message).toMatch(/503/);
-  });
-
-  it("writes syncErrorSummary as Prisma.JsonNull on a clean run (so prior warnings don't bleed)", async () => {
-    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([
-      { id: "sp-1", key: "ENG", name: "Engineering", type: "global" },
-    ]);
-    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([]);
-    (prisma.confluenceSpace.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
-      id: "db-sp-1",
-      orgId: "org-1",
-      confluenceSpaceId: "sp-1",
-      key: "ENG",
-      name: "Engineering",
-    });
-
-    await process(makeJob({ orgId: "org-1" }));
-
-    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
-    const finalize = updateCalls.find(
-      (c: { 0: { data: Record<string, unknown> } }[]) =>
-        (c[0] as { data: Record<string, unknown> }).data.lastSyncedAt !== undefined,
-    );
-    expect(finalize).toBeDefined();
-    // Mock's Prisma.JsonNull is the Symbol we installed in vi.mock.
-    // We don't compare against the real enum (test mock is intentionally light)
-    // — what matters is the value is not an array of warnings.
-    const summary = (finalize![0] as { data: { syncErrorSummary: unknown } }).data.syncErrorSummary;
-    expect(Array.isArray(summary)).toBe(false);
-  });
-
-  it("accumulates getPageContent failures with kind='page_content_fetch'", async () => {
-    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([
-      { id: "sp-1", key: "ENG", name: "Engineering", type: "global" },
-    ]);
-    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
-      {
-        id: "p-1",
-        title: "Onboarding",
-        status: "current",
-        version: { number: 2, createdAt: "2026-04-20T00:00:00.000Z" },
-        _links: { webui: "/spaces/ENG/pages/p-1" },
-      },
-    ]);
-    (prisma.confluenceSpace.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
-      id: "db-sp-1",
-      orgId: "org-1",
-      confluenceSpaceId: "sp-1",
-      key: "ENG",
-      name: "Engineering",
-    });
-    (getPageContent as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("Confluence 503"));
-
-    await process(makeJob({ orgId: "org-1" }));
-
-    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
-    const finalize = updateCalls.find(
-      (c: { 0: { data: Record<string, unknown> } }[]) =>
-        (c[0] as { data: Record<string, unknown> }).data.lastSyncedAt !== undefined,
-    );
-    const summary = (finalize![0] as { data: { syncErrorSummary: unknown } }).data.syncErrorSummary as Array<Record<string, string>>;
-    expect(summary).toHaveLength(1);
-    expect(summary[0]).toMatchObject({
-      kind: "page_content_fetch",
-      pageId: "p-1",
-      spaceKey: "ENG",
-    });
-  });
-
-  // Sprint item 1 — catch-block forensics: if runIngest throws AFTER pushing
-  // at least one entry to partialErrors[], the top-level catch must STILL
-  // persist them to syncErrorSummary alongside the top-level syncError. Loss
-  // of this would erase the only signal that "yeah, also these N spaces had
-  // problems before the whole thing fell over" — which is exactly the data
-  // an operator wants when triaging a failed sync.
-  it("catch-block preserves partial errors when runIngest throws after they were collected", async () => {
-    // First space's listPages fails (pushes a partial error). Then the
-    // second space's upsert throws — that bubbles out of runIngest into
-    // the top-level catch. The catch-block update must carry BOTH the
-    // top-level error AND the previously-collected partial error.
-    (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([
-      { id: "sp-fail", key: "FAIL", name: "Fail", type: "global" },
-      { id: "sp-crash", key: "CRASH", name: "Crash", type: "global" },
-    ]);
-    (listPages as ReturnType<typeof vi.fn>).mockImplementation(async (_c: string, spaceId: string) => {
-      if (spaceId === "sp-fail") throw new Error("Confluence 503 on listPages");
-      return [];
-    });
-    // After Phase-1 listing succeeds for sp-crash (returns []) and reconcile
-    // runs, the per-space loop's confluenceSpace.upsert call for sp-crash
-    // throws — forcing the top-level catch to fire.
-    (prisma.confluenceSpace.upsert as ReturnType<typeof vi.fn>).mockImplementation(
-      async (args: { where: { orgId_confluenceSpaceId: { confluenceSpaceId: string } } }) => {
-        const csid = args.where.orgId_confluenceSpaceId.confluenceSpaceId;
-        if (csid === "sp-crash") throw new Error("DB connection lost mid-sync");
-        return { id: `db-${csid}`, orgId: "org-1", confluenceSpaceId: csid, key: csid, name: csid };
-      },
-    );
-
-    await expect(process(makeJob({ orgId: "org-1" }))).rejects.toThrow("DB connection lost mid-sync");
-
-    // Find the catch-block update — it's the one where syncStage="done"
-    // AND syncError is non-null (the initial pre-runIngest update sets
-    // syncStage="ingesting", not "done").
-    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
-    const catchBlock = updateCalls.find(
-      (c: unknown[]) =>
-        (c[0] as { data: Record<string, unknown> }).data.syncStage === "done" &&
-        (c[0] as { data: Record<string, unknown> }).data.syncError != null,
-    );
-    expect(catchBlock).toBeDefined();
-    const data = (catchBlock![0] as { data: Record<string, unknown> }).data;
-    // Top-level error is the one that bubbled (the upsert crash).
-    expect(data.syncError).toMatch(/DB connection lost/);
-    // Partial error from the earlier listPages failure SURVIVED — this is
-    // the regression guard. Without it the operator only sees the crash
-    // and never learns "also, this space's listPages was timing out".
-    const summary = data.syncErrorSummary as Array<Record<string, string>>;
-    expect(Array.isArray(summary)).toBe(true);
-    expect(summary).toHaveLength(1);
-    expect(summary[0]).toMatchObject({
-      kind: "space_list_pages",
-      spaceKey: "FAIL",
-      spaceId: "sp-fail",
-    });
-  });
-
-  it("catch-block writes syncErrorSummary as Prisma.JsonNull when nothing was collected before the throw", async () => {
-    // Mirror of the previous test, but the throw happens BEFORE any partial
-    // error is pushed. Summary must be cleared (not a stale array, not the
-    // mock's previous value) so the next refresh starts clean.
-    (listSpaces as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("Atlassian total outage"));
-
-    await expect(process(makeJob({ orgId: "org-1" }))).rejects.toThrow("Atlassian total outage");
-
-    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
-    const catchBlock = updateCalls.find(
-      (c: unknown[]) =>
-        (c[0] as { data: Record<string, unknown> }).data.syncStage === "done" &&
-        (c[0] as { data: Record<string, unknown> }).data.syncError != null,
-    );
-    expect(catchBlock).toBeDefined();
-    const summary = (catchBlock![0] as { data: { syncErrorSummary: unknown } }).data.syncErrorSummary;
-    // Not an array (which would mean stale warnings) — must be the JsonNull
-    // sentinel from the test mock so Prisma clears the column.
-    expect(Array.isArray(summary)).toBe(false);
-  });
-});
 
 // ──────────────────────────────────────────────────────────────────
 // Sprint item 21: backfillGeneratedDocLinks heals the chain that gets
@@ -2018,6 +1814,12 @@ describe("ingestConfluence — parallel listPages (P2 2026-05-14)", () => {
   });
 
   it("isolates per-space failures: one space throws, others succeed", async () => {
+    // ATL-058: the partial-error summary used to land on
+    // ConfluenceConnection.syncErrorSummary; that column was dropped as
+    // part of the narrow-scope migration. The behavioural guarantee
+    // that matters here — failed space stays scoped, all 4 spaces are
+    // still attempted, run completes without throwing — is what's left
+    // to pin.
     const spaces = makeSpaces(4);
     (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue(spaces);
     (listPages as ReturnType<typeof vi.fn>).mockImplementation(async (_c: string, spaceId: string) => {
@@ -2029,28 +1831,6 @@ describe("ingestConfluence — parallel listPages (P2 2026-05-14)", () => {
 
     // All 4 spaces were attempted (failed one didn't block others).
     expect(listPages).toHaveBeenCalledTimes(4);
-    // Connection update logged the partial-error summary including sp-2.
-    // The ingest performs multiple updates during a run; the first one
-    // CLEARS syncErrorSummary via Prisma.JsonNull (a Prisma sentinel
-    // object, not an array). The later "linking" stage update carries
-    // the accumulated partialErrors as a real array. Filter for the
-    // array call specifically.
-    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
-    const summaryCall = updateCalls.find((c) =>
-      Array.isArray((c[0] as { data?: { syncErrorSummary?: unknown } })?.data?.syncErrorSummary),
-    );
-    expect(summaryCall).toBeDefined();
-    const summary = (summaryCall![0] as { data: { syncErrorSummary: Array<{
-      kind: string;
-      spaceId: string;
-      message: string;
-    }> } }).data.syncErrorSummary;
-    expect(summary.some((e) => e.kind === "space_list_pages" && e.spaceId === "sp-2")).toBe(true);
-    // Only the failing space — successful spaces are NOT in the partial-error list.
-    const failedSpaceIds = summary
-      .filter((e) => e.kind === "space_list_pages")
-      .map((e) => e.spaceId);
-    expect(failedSpaceIds).toEqual(["sp-2"]);
   });
 
   it("does NOT mass-delete pages for spaces whose listPages failed (transient error isolation)", async () => {
@@ -2140,21 +1920,23 @@ describe("ingestConfluence — parallel listPages (P2 2026-05-14)", () => {
     expect(listPages).toHaveBeenCalledTimes(12);
   });
 
-  it("handles zero spaces (newly-connected org) cleanly: no listPages calls, syncStage=done", async () => {
+  it("handles zero spaces (newly-connected org) cleanly: no listPages calls, refreshLifecycle.finish('done')", async () => {
     // A freshly-connected Confluence org may have zero spaces (or zero
     // accessible spaces under the OAuth grant). The parallel-chunked
     // loop must iterate 0 chunks. Combined with the incremental-linking
-    // short-circuit (changedPageIds.length === 0), the ingest writes
-    // syncStage="done" directly without enqueueing link.
+    // short-circuit (changedPageIds.length === 0), the ingest closes
+    // the chain row directly without enqueueing link.
+    //
+    // ATL-058: closure went from a ConfluenceConnection.syncStage="done"
+    // column write to refreshLifecycle.finish(syncJobId, "done") — and
+    // it only fires when the refresh chain owns the run (syncJobId
+    // present in payload).
     (listSpaces as ReturnType<typeof vi.fn>).mockResolvedValue([]);
 
-    await process(makeJob({ orgId: "org-1" }));
+    await process(makeJob({ orgId: "org-1", syncJobId: "sj-zero" }));
 
     expect(listPages).not.toHaveBeenCalled();
-    // syncStage=done write happened (final short-circuit branch).
-    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
-    const doneCall = updateCalls.find((c) => c[0]?.data?.syncStage === "done");
-    expect(doneCall).toBeDefined();
+    expect(mockLifecycleFinish).toHaveBeenCalledWith("sj-zero", "done");
     // No link job enqueued.
     const bullmq = await import("bullmq");
     const results = (bullmq.Queue as ReturnType<typeof vi.fn>).mock.results;
@@ -2169,9 +1951,9 @@ describe("ingestConfluence — parallel listPages (P2 2026-05-14)", () => {
 
 // P1 incremental linking (2026-05-14) — ingest must scope the downstream
 // LINK_DOCS_TO_CODE job to ONLY the pages whose contentHash changed (or
-// are brand new), passing `advanceSyncStage: true` so the chain still
-// finalizes syncStage. An empty changed-set short-circuits to "done"
-// without enqueueing link or compute.
+// are brand new). ATL-058: forwards `parentSyncJobId` (this run's owned
+// sync_jobs row) so the chain still finalizes. An empty changed-set
+// short-circuits without enqueueing link or compute.
 describe("ingestConfluence — incremental linking dispatch (P1 2026-05-14)", () => {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let bullmq: any;
@@ -2226,7 +2008,7 @@ describe("ingestConfluence — incremental linking dispatch (P1 2026-05-14)", ()
     return null;
   }
 
-  it("enqueues link with pageIds + advanceSyncStage when content hashes change", async () => {
+  it("enqueues link with pageIds + parentSyncJobId when content hashes change", async () => {
     // 2 pages: p-1 is new (no existing hash); p-2 has the same hash as
     // before (unchanged). Only p-1 should be in pageIds.
     (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
@@ -2262,20 +2044,25 @@ describe("ingestConfluence — incremental linking dispatch (P1 2026-05-14)", ()
       contentHash: "h-x",
     }));
 
-    await process(makeJob({ orgId: "org-1" }));
+    // ATL-058: API-side RefreshLifecycle.start() puts syncJobId in the
+    // payload; ingest forwards it to downstream link as parentSyncJobId.
+    await process(makeJob({ orgId: "org-1", syncJobId: "sj-1" }));
 
     const link = getLastLinkEnqueue();
     expect(link).not.toBeNull();
     expect(link!.payload.orgId).toBe("org-1");
-    expect(link!.payload.advanceSyncStage).toBe(true);
+    expect(link!.payload.parentSyncJobId).toBe("sj-1");
     // p-1 is new → in changedPageIds. p-2 is unchanged → NOT in changedPageIds.
     const pageIds = link!.payload.pageIds as string[];
     expect(pageIds).toContain("db-p-1");
     expect(pageIds).not.toContain("db-p-2");
   });
 
-  it("short-circuits to syncStage=done when NO pages changed (no link/compute enqueued)", async () => {
+  it("short-circuits to refreshLifecycle.finish('done') when NO pages changed (no link/compute enqueued)", async () => {
     // Single page, unchanged. ingest must NOT enqueue link.
+    // ATL-058: closure went from a syncStage=done column write to
+    // refreshLifecycle.finish(syncJobId, "done") — and only fires when
+    // the refresh chain owns the run.
     (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
       { id: "p-1", title: "Unchanged", status: "current", version: { number: 1, createdAt: "2026-04-20T00:00:00Z" }, _links: { webui: "/x/p-1" } },
     ]);
@@ -2292,15 +2079,12 @@ describe("ingestConfluence — incremental linking dispatch (P1 2026-05-14)", ()
       },
     );
 
-    await process(makeJob({ orgId: "org-1" }));
+    await process(makeJob({ orgId: "org-1", syncJobId: "sj-short" }));
 
     // No link job was enqueued.
     expect(getLastLinkEnqueue()).toBeNull();
-    // syncStage flipped to done in one of the update calls.
-    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
-    const finalCall = updateCalls.find((c) => c[0]?.data?.syncStage === "done");
-    expect(finalCall).toBeDefined();
-    expect(finalCall![0].data.syncFinishedAt).toBeInstanceOf(Date);
+    // Refresh chain row closed as done.
+    expect(mockLifecycleFinish).toHaveBeenCalledWith("sj-short", "done");
   });
 
   it("does NOT include unchanged pages in changedPageIds even when content fetch happened", async () => {
@@ -2511,24 +2295,24 @@ describe("ingestConfluence — progress + cancel (P1 2026-05-14)", () => {
     expect(Math.max(...processedValues)).toBe(7);
   });
 
-  it("flips syncStage='cancelled' when syncCancelRequestedAt is set mid-flight", async () => {
+  it("calls refreshLifecycle.finish('cancelled') when SyncJob.cancelRequestedAt is set mid-flight", async () => {
+    // ATL-058: cancel signal moved from ConfluenceConnection.syncCancelRequestedAt
+    // to SyncJob.cancelRequestedAt (RefreshLifecycle's owned row). The
+    // cancel poll now reads syncJob.findUnique instead of
+    // confluenceConnection.findUnique; closure goes through
+    // refreshLifecycle.finish("cancelled") instead of a syncStage column
+    // write. Only refresh-chain runs (syncJobId in payload) participate
+    // in cooperative cancel.
     (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
       { id: "p-1", title: "A", status: "current", version: { number: 1, createdAt: "2026-04-20T00:00:00Z" }, _links: { webui: "/x/p-1" } },
     ]);
-    // After the listPages phase, isCancelRequested polls the connection.
-    // mockResolvedValueOnce — clearAllMocks resets call histories but
-    // NOT mock implementations, and a leaking cancel mock would poison
-    // adjacent describe blocks.
-    (prisma.confluenceConnection.findUnique as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
-      syncCancelRequestedAt: new Date("2026-05-14T10:30:00Z"),
+    (prisma.syncJob.findUnique as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      cancelRequestedAt: new Date("2026-05-14T10:30:00Z"),
     });
 
-    await process(makeJob({ orgId: "org-1" }));
+    await process(makeJob({ orgId: "org-1", syncJobId: "sj-cancel" }));
 
-    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
-    const cancelCall = updateCalls.find((c) => c[0]?.data?.syncStage === "cancelled");
-    expect(cancelCall).toBeDefined();
-    expect(cancelCall![0].data.syncFinishedAt).toBeInstanceOf(Date);
+    expect(mockLifecycleFinish).toHaveBeenCalledWith("sj-cancel", "cancelled");
     // The link job MUST NOT be enqueued when cancelled.
     const bullmq = await import("bullmq");
     const results = (bullmq.Queue as ReturnType<typeof vi.fn>).mock.results;
@@ -2540,19 +2324,44 @@ describe("ingestConfluence — progress + cancel (P1 2026-05-14)", () => {
     }
   });
 
-  it("does NOT cancel when syncCancelRequestedAt is null (happy-path control)", async () => {
+  it("does NOT cancel when SyncJob.cancelRequestedAt is null (happy-path control)", async () => {
     (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
       { id: "p-1", title: "A", status: "current", version: { number: 1, createdAt: "2026-04-20T00:00:00Z" }, _links: { webui: "/x/p-1" } },
     ]);
-    (prisma.confluenceConnection.findUnique as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
-      syncCancelRequestedAt: null,
+    (prisma.syncJob.findUnique as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      cancelRequestedAt: null,
+    });
+    (getPageContent as ReturnType<typeof vi.fn>).mockResolvedValue("<p>body</p>");
+
+    await process(makeJob({ orgId: "org-1", syncJobId: "sj-ok" }));
+
+    // No "cancelled" finish call — only the happy-path "done" finish should fire
+    // (or none at all if the chain is still in flight). Either way, NOT cancelled.
+    const cancelledCalls = mockLifecycleFinish.mock.calls.filter(
+      (c) => c[1] === "cancelled",
+    );
+    expect(cancelledCalls).toHaveLength(0);
+  });
+
+  it("side-channel ingest (no syncJobId) IGNORES the cancel signal", async () => {
+    // ATL-058: side-channel runs (no syncJobId in payload) are not
+    // user-cancellable from the refresh button. The isCancelRequested
+    // helper short-circuits to false before consulting syncJob.findUnique
+    // at all, so the cancel mock would never be consumed.
+    (listPages as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "p-1", title: "A", status: "current", version: { number: 1, createdAt: "2026-04-20T00:00:00Z" }, _links: { webui: "/x/p-1" } },
+    ]);
+    (prisma.syncJob.findUnique as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      cancelRequestedAt: new Date("2026-05-14T10:30:00Z"),
     });
     (getPageContent as ReturnType<typeof vi.fn>).mockResolvedValue("<p>body</p>");
 
     await process(makeJob({ orgId: "org-1" }));
 
-    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
-    const cancelCall = updateCalls.find((c) => c[0]?.data?.syncStage === "cancelled");
-    expect(cancelCall).toBeUndefined();
+    // Lifecycle was never touched (no syncJobId in payload).
+    expect(mockLifecycleAdvance).not.toHaveBeenCalled();
+    expect(mockLifecycleFinish).not.toHaveBeenCalled();
+    // Cancel signal was never consulted (gated out before the findUnique call).
+    expect(prisma.syncJob.findUnique).not.toHaveBeenCalled();
   });
 });

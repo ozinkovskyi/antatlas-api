@@ -32,11 +32,19 @@ vi.mock("@prisma/client", async (importOriginal) => {
     spec: { findUnique: vi.fn().mockResolvedValue(null) },
     // P2.9 — evergreen lookup. Tests that don't care default to false.
     docSource: { findUnique: vi.fn().mockResolvedValue({ evergreen: false }) },
-    // P1 cancel: compute polls findUnique to read syncCancelRequestedAt.
-    // Default to "no cancel" so legacy tests stay happy-path.
+    // ATL-058 — kept for orphan-test compatibility; the legacy column
+    // writes are gone, but a few tests assert "the connection was NOT
+    // touched". The production code path no longer calls these.
     confluenceConnection: {
       update: vi.fn().mockResolvedValue({}),
-      findUnique: vi.fn().mockResolvedValue({ syncCancelRequestedAt: null }),
+      findUnique: vi.fn().mockResolvedValue(null),
+    },
+    // ATL-058 — cancel signal now reads from SyncJob.cancelRequestedAt
+    // rather than ConfluenceConnection.syncCancelRequestedAt. Default to
+    // "no cancel" so legacy tests stay happy-path.
+    syncJob: {
+      findUnique: vi.fn().mockResolvedValue({ cancelRequestedAt: null }),
+      update: vi.fn().mockResolvedValue({}),
     },
     // P1.4a — event-driven freshness reads
     repoChangeEvent: { findMany: vi.fn().mockResolvedValue([]) },
@@ -87,6 +95,17 @@ vi.mock("../../queues.js", () => ({
 
 vi.mock("../../config.js", () => ({
   config: { REDIS_HOST: "localhost", REDIS_PORT: 6379 },
+}));
+
+// ATL-058 — mock the worker-side RefreshLifecycle singleton so unit tests
+// can assert advance/finish calls without setting up a real DB.
+const mockLifecycleAdvance = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+const mockLifecycleFinish = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+vi.mock("../../lib/refreshLifecycle.js", () => ({
+  refreshLifecycle: {
+    advance: mockLifecycleAdvance,
+    finish: mockLifecycleFinish,
+  },
 }));
 
 import { PrismaClient } from "@prisma/client";
@@ -800,12 +819,14 @@ describe("computeFreshness — spec drift (N2)", () => {
   });
 });
 
-// B5.1 — syncStage is part of the org-wide sync chain (ingest → link → compute).
-// A targeted compute (pageIds present, dispatched after a single match edit per
-// B4.5) is a side channel. It must not stamp the connection as "done" because
-// an in-flight org sync may still be running ingestion or linking, and a
-// premature "done" would visually close the sync in the dashboard.
-describe("B5.1 — targeted compute does not touch ConfluenceConnection.syncStage", () => {
+// ATL-058 migrated the B5.1 gate from ConfluenceConnection.syncStage
+// (about to be dropped) onto RefreshLifecycle (sync_jobs row).
+// Chain-membership is now determined by `parentSyncJobId` presence
+// in the payload. A side-channel compute (no parentSyncJobId — webhook,
+// mark-updated click, settings change) must not stamp the chain row
+// because an in-flight org sync may still be running ingestion or
+// linking, and a premature finish() would visually close the sync.
+describe("computeFreshness — chain-membership gate (ATL-058)", () => {
   let prisma: ReturnType<typeof makePrisma>;
 
   beforeEach(() => {
@@ -813,23 +834,18 @@ describe("B5.1 — targeted compute does not touch ConfluenceConnection.syncStag
     prisma = makePrisma();
   });
 
-  it("org-wide compute (no pageIds) writes syncStage='done'", async () => {
+  it("refresh-chain compute (parentSyncJobId present, no pageIds) calls finish(done) on the chain row", async () => {
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       makePage({ lastUpdatedAt: new Date("2024-06-01"), codeDate: new Date("2024-05-30") }),
     ]);
     setMatchStatus(prisma, "auto_linked");
 
-    await process(makeJob({ orgId: "org-1" }));
+    await process(makeJob({ orgId: "org-1", parentSyncJobId: "sj-1" }));
 
-    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { orgId: "org-1" },
-        data: expect.objectContaining({ syncStage: "done" }),
-      }),
-    );
+    expect(mockLifecycleFinish).toHaveBeenCalledWith("sj-1", "done");
   });
 
-  it("targeted compute (pageIds present) skips the syncStage write entirely", async () => {
+  it("side-channel compute (pageIds, no parentSyncJobId) does NOT call advance/finish", async () => {
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       makePage({ id: "page-7", lastUpdatedAt: new Date("2024-06-01"), codeDate: new Date("2024-05-30") }),
     ]);
@@ -837,10 +853,11 @@ describe("B5.1 — targeted compute does not touch ConfluenceConnection.syncStag
 
     await process(makeJob({ orgId: "org-1", pageIds: ["page-7"] }));
 
-    expect(prisma.confluenceConnection.update).not.toHaveBeenCalled();
+    expect(mockLifecycleAdvance).not.toHaveBeenCalled();
+    expect(mockLifecycleFinish).not.toHaveBeenCalled();
   });
 
-  it("targeted compute that throws still skips the syncStage write (error path mirrors success)", async () => {
+  it("side-channel compute that throws does NOT touch the lifecycle (error path mirrors success)", async () => {
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockRejectedValue(
       new Error("simulated DB failure"),
     );
@@ -849,109 +866,79 @@ describe("B5.1 — targeted compute does not touch ConfluenceConnection.syncStag
       "simulated DB failure",
     );
 
-    expect(prisma.confluenceConnection.update).not.toHaveBeenCalled();
+    expect(mockLifecycleAdvance).not.toHaveBeenCalled();
+    expect(mockLifecycleFinish).not.toHaveBeenCalled();
   });
 
-  it("org-wide compute that throws still records the error on syncStage", async () => {
+  it("refresh-chain compute that throws closes the chain row as failed via wrapWithLifecycle", async () => {
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockRejectedValue(
       new Error("simulated DB failure"),
     );
 
-    await expect(process(makeJob({ orgId: "org-1" }))).rejects.toThrow("simulated DB failure");
-
-    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({
-          syncStage: "done",
-          syncError: "simulated DB failure",
-        }),
-      }),
+    await expect(process(makeJob({ orgId: "org-1", parentSyncJobId: "sj-1" }))).rejects.toThrow(
+      "simulated DB failure",
     );
+
+    expect(mockLifecycleFinish).toHaveBeenCalledWith("sj-1", "failed", "simulated DB failure");
   });
 
-  // P1 incremental linking (2026-05-14): a targeted compute that comes
-  // from ingest carries `advanceSyncStage: true`. It IS the refresh
-  // chain's final stage and must finalize syncStage even though pageIds
-  // are filtered.
-  it("targeted compute WITH advanceSyncStage=true writes syncStage='done' (incremental refresh finalizes)", async () => {
+  // Targeted refresh-chain compute (P1 incremental linking,
+  // 2026-05-14): when ingest dispatched a targeted chain, parentSyncJobId
+  // is set AND pageIds is set. The compute IS the chain's final stage
+  // and must finish() even though pageIds are filtered.
+  it("targeted refresh-chain compute (pageIds + parentSyncJobId) calls finish(done) on the chain row", async () => {
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       makePage({ id: "page-7", lastUpdatedAt: new Date("2024-06-01"), codeDate: new Date("2024-05-30") }),
     ]);
     setMatchStatus(prisma, "auto_linked");
 
-    await process(makeJob({ orgId: "org-1", pageIds: ["page-7"], advanceSyncStage: true }));
+    await process(makeJob({ orgId: "org-1", pageIds: ["page-7"], parentSyncJobId: "sj-1" }));
 
-    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { orgId: "org-1" },
-        data: expect.objectContaining({ syncStage: "done" }),
-      }),
-    );
+    expect(mockLifecycleFinish).toHaveBeenCalledWith("sj-1", "done");
   });
 
-  it("targeted compute WITH advanceSyncStage=true that throws still surfaces error in syncStage", async () => {
+  it("targeted refresh-chain compute that throws closes the chain row as failed", async () => {
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockRejectedValue(
       new Error("simulated DB failure"),
     );
 
     await expect(
-      process(makeJob({ orgId: "org-1", pageIds: ["page-7"], advanceSyncStage: true })),
+      process(makeJob({ orgId: "org-1", pageIds: ["page-7"], parentSyncJobId: "sj-1" })),
     ).rejects.toThrow("simulated DB failure");
 
-    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({
-          syncStage: "done",
-          syncError: "simulated DB failure",
-        }),
-      }),
-    );
+    expect(mockLifecycleFinish).toHaveBeenCalledWith("sj-1", "failed", "simulated DB failure");
   });
 
-  // P1 cancel (2026-05-14): parallel to linkDocsToCode's cancel suite.
-  // Org-wide / advance-stage computes participate in cooperative
-  // cancellation. Side-channel computes (pageIds without
-  // advanceSyncStage) ignore syncCancelRequestedAt.
-  it("org-wide compute cancelled mid-flight: flips syncStage='cancelled' and skips processing", async () => {
-    // Use mockResolvedValueOnce — `clearAllMocks` resets call histories
-    // but NOT mock implementations. mockResolvedValue would leak the
-    // cancelled state into adjacent describe blocks.
-    (prisma.confluenceConnection.findUnique as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
-      syncCancelRequestedAt: new Date("2026-05-14T10:30:00Z"),
+  // Cancel signal now reads from SyncJob.cancelRequestedAt (was
+  // ConfluenceConnection.syncCancelRequestedAt). Refresh-chain computes
+  // participate; side-channel computes ignore the signal entirely.
+  it("refresh-chain compute cancelled mid-flight: finish(cancelled) and skips processing", async () => {
+    (prisma.syncJob.findUnique as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      cancelRequestedAt: new Date("2026-05-14T10:30:00Z"),
     });
 
-    await process(makeJob({ orgId: "org-1" }));
+    await process(makeJob({ orgId: "org-1", parentSyncJobId: "sj-1" }));
 
-    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({ syncStage: "cancelled" }),
-      }),
-    );
+    expect(mockLifecycleFinish).toHaveBeenCalledWith("sj-1", "cancelled");
     expect(prisma.confluencePage.findMany).not.toHaveBeenCalled();
   });
 
-  it("advanceSyncStage compute cancelled mid-flight: flips syncStage='cancelled' and skips processing", async () => {
-    (prisma.confluenceConnection.findUnique as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
-      syncCancelRequestedAt: new Date("2026-05-14T10:30:00Z"),
+  it("targeted refresh-chain compute cancelled mid-flight: finish(cancelled) and skips processing", async () => {
+    (prisma.syncJob.findUnique as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      cancelRequestedAt: new Date("2026-05-14T10:30:00Z"),
     });
 
-    await process(makeJob({ orgId: "org-1", pageIds: ["page-7"], advanceSyncStage: true }));
+    await process(makeJob({ orgId: "org-1", pageIds: ["page-7"], parentSyncJobId: "sj-1" }));
 
-    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({ syncStage: "cancelled" }),
-      }),
-    );
+    expect(mockLifecycleFinish).toHaveBeenCalledWith("sj-1", "cancelled");
     expect(prisma.confluencePage.findMany).not.toHaveBeenCalled();
   });
 
-  it("side-channel compute (pageIds, NO advanceSyncStage) IGNORES syncCancelRequestedAt", async () => {
-    // Critical: do NOT set findUnique.mockResolvedValueOnce here. The
-    // side-channel code path is gated out by `(!pageIds || advanceSyncStage)`
-    // BEFORE findUnique is called — a queued mockResolvedValueOnce would
-    // never be consumed and would leak into the next describe block.
-    // The "ignores cancel" invariant is observable through the side
-    // effects (no syncStage=cancelled write + processing did happen).
+  it("side-channel compute (no parentSyncJobId) IGNORES the cancel signal", async () => {
+    // The side-channel code path is gated out BEFORE syncJob.findUnique
+    // is called, so a queued mockResolvedValueOnce would never be
+    // consumed. The "ignores cancel" invariant is observable through
+    // the side effects (no finish() + processing did happen).
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       makePage({ id: "page-7", lastUpdatedAt: new Date("2024-06-01"), codeDate: new Date("2024-05-30") }),
     ]);
@@ -959,14 +946,11 @@ describe("B5.1 — targeted compute does not touch ConfluenceConnection.syncStag
 
     await process(makeJob({ orgId: "org-1", pageIds: ["page-7"] }));
 
-    // Did NOT write syncStage="cancelled".
-    const updateCalls = (prisma.confluenceConnection.update as ReturnType<typeof vi.fn>).mock.calls;
-    const cancelCall = updateCalls.find((c) => c[0]?.data?.syncStage === "cancelled");
-    expect(cancelCall).toBeUndefined();
+    expect(mockLifecycleFinish).not.toHaveBeenCalled();
     // Did process the page (side channel ran normally).
     expect(prisma.confluencePage.findMany).toHaveBeenCalled();
-    // Did NOT consult the cancel column (gated out before findUnique).
-    expect(prisma.confluenceConnection.findUnique).not.toHaveBeenCalled();
+    // Did NOT consult the cancel signal (gated out before findUnique).
+    expect(prisma.syncJob.findUnique).not.toHaveBeenCalled();
   });
 });
 

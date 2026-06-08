@@ -17,6 +17,8 @@ import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
 import { collectDeterministicSignals, collectSpecSignals, llmLinksToSignalsWithDrops, type LLMLink, type SignalForPersistence, type SpecForCollect } from "../matching/collectSignals.js";
 import { persistMatchDecision } from "../matching/persistMatchDecision.js";
 import { baseLogger, sharedLogger } from "../lib/logger.js";
+import { refreshLifecycle } from "../lib/refreshLifecycle.js";
+import { wrapWithLifecycle } from "../lib/wrapWithLifecycle.js";
 
 const LINK_CONCURRENCY = 3;
 
@@ -24,37 +26,31 @@ const prisma = new PrismaClient();
 const logger = baseLogger("linkDocsToCode");
 
 export async function process(job: Job<LinkDocsToCodePayload>) {
-  const logger = sharedLogger("linkDocsToCode", job);
-  // ATL-016 — validate payload shape at the consumer entry.
+  // ATL-058 — defensive safety net. If the handler throws AFTER the
+  // refresh chain claimed the sync_jobs row (parentSyncJobId in payload),
+  // wrapWithLifecycle catches the throw and calls finish(failed) so the
+  // UI doesn't see a row stuck at status='active' forever. Side-channel
+  // runs (no parentSyncJobId — webhook edit, single-doc relink) skip the
+  // bookkeeping entirely.
+  //
+  // ATL-016 — validate payload shape at the consumer entry. Done inside
+  // the wrapper so a ZodError thrown here is still bookkept on the chain
+  // row when applicable.
   LinkDocsToCodePayloadSchema.parse(job.data);
-  try {
-    return await runLink(job);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    // B5.4: mirror B5.1's gate from computeFreshness. The org-wide link is the
-    // middle stage of the sync chain (ingest → link → compute); a targeted
-    // link (pageIds present — a side channel like B4.5's edit-triggered
-    // recompute) must not stamp syncStage on the connection. Without this
-    // gate, a side-channel error would prematurely close out an in-flight
-    // org-wide sync from the dashboard's perspective.
-    // `advanceSyncStage` is true when an org-wide refresh uses an
-    // incremental pageIds filter (P1 incremental linking) — the chain is
-    // still a refresh, so a failure must surface in syncStage. Pre-P1
-    // semantics: `!pageIds` was the proxy for "org-wide refresh".
-    if (!job.data.pageIds || job.data.advanceSyncStage) {
-      await prisma.confluenceConnection.update({
-        where: { orgId: job.data.orgId },
-        data: { syncStage: "done", syncFinishedAt: new Date(), syncError: message },
-      }).catch(() => {});
-    }
-    throw err;
-  }
+  return await wrapWithLifecycle(job, () => runLink(job));
 }
 
 async function runLink(job: Job<LinkDocsToCodePayload>) {
   const logger = sharedLogger("linkDocsToCode", job);
-  const { orgId, pageIds, advanceSyncStage } = job.data;
-  logger.info({ orgId, targeted: !!pageIds, advanceSyncStage }, "Starting doc-code linking");
+  const { orgId, pageIds, parentSyncJobId } = job.data;
+  // ATL-058 — chain-membership marker. Pre-ATL-058 this was
+  // `!pageIds || advanceSyncStage` against `ConfluenceConnection.syncStage`;
+  // post-ATL-058 the canonical signal is `parentSyncJobId` presence,
+  // matching the wrapWithLifecycle contract. Side-channel relinks
+  // (webhook edit, single-doc force-relink script) omit the field and
+  // therefore skip every lifecycle write below.
+  const isRefreshChain = parentSyncJobId != null;
+  logger.info({ orgId, targeted: !!pageIds, isRefreshChain }, "Starting doc-code linking");
 
   const callLinkerClaude = makeRoleCaller("linker", {
     orgId,
@@ -62,27 +58,29 @@ async function runLink(job: Job<LinkDocsToCodePayload>) {
     jobId: job.id,
   });
 
-  // P1 cancel (2026-05-14): only org-wide / advance-stage chains
-  // participate in cooperative cancellation. Side-channel links (a
-  // webhook edit or single-doc relink) ignore syncCancelRequestedAt
-  // because they're not part of the refresh's user-visible chain.
-  // The check is fault-tolerant (see computeFreshness for rationale).
-  if (!pageIds || advanceSyncStage) {
-    let conn: { syncCancelRequestedAt: Date | null } | null = null;
+  // P1 cancel (2026-05-14): only refresh-chain runs participate in
+  // cooperative cancellation. Side-channel links (no parentSyncJobId)
+  // ignore the cancel signal because they're not part of the refresh's
+  // user-visible chain.
+  //
+  // ATL-058: read the cancel signal from SyncJob.cancelRequestedAt
+  // (RefreshLifecycle's owned row) rather than the soon-to-be-dropped
+  // ConfluenceConnection.syncCancelRequestedAt column. The check is
+  // fault-tolerant: a failing findUnique falls through to the normal
+  // compute path rather than throwing.
+  if (isRefreshChain && parentSyncJobId) {
+    let row: { cancelRequestedAt: Date | null } | null = null;
     try {
-      conn = await prisma.confluenceConnection.findUnique({
-        where: { orgId },
-        select: { syncCancelRequestedAt: true },
+      row = await prisma.syncJob.findUnique({
+        where: { id: parentSyncJobId },
+        select: { cancelRequestedAt: true },
       });
     } catch {
-      conn = null;
+      row = null;
     }
-    if (conn?.syncCancelRequestedAt != null) {
-      await prisma.confluenceConnection.update({
-        where: { orgId },
-        data: { syncStage: "cancelled", syncFinishedAt: new Date(), syncError: null },
-      }).catch(() => {});
-      logger.info({ orgId }, "linkDocsToCode cancelled by user — skipping link stage");
+    if (row?.cancelRequestedAt != null) {
+      await refreshLifecycle.finish(parentSyncJobId, "cancelled");
+      logger.info({ orgId, parentSyncJobId }, "linkDocsToCode cancelled by user — skipping link stage");
       return;
     }
   }
@@ -309,16 +307,14 @@ ${repoSummary.map((r) => `- ${r.name}: ${r.topLevelDirs.join(", ")}`).join("\n")
     await Promise.all(pages.slice(i, i + LINK_CONCURRENCY).map(processPage));
   }
 
-  // B5.4: only an org-wide link advances the sync chain. A targeted
-  // relink (pageIds present) is normally a side channel — flipping
-  // syncStage to "computing" would prematurely move an already-in-flight
-  // org sync forward.
-  //
-  // EXCEPTION (P1 incremental linking, 2026-05-14): when
-  // `advanceSyncStage` is true, the targeted relink IS the org-wide
-  // refresh's middle stage — ingest passed only the pages whose
-  // contentHash actually changed, but the chain must still advance.
-  if (!pageIds || advanceSyncStage) {
+  // ATL-058: only a refresh-chain run advances sync_jobs.stage. A
+  // side-channel relink (no parentSyncJobId — webhook edit, single-doc
+  // relink) is incremental and must not touch the refresh row at all.
+  // The orphan-DocCodeRef reaper below was historically gated on the
+  // same condition because flipping to syncStage="computing" was the
+  // observable side effect; we keep the gate so its 7-day window only
+  // sweeps during a refresh (not during high-frequency webhook traffic).
+  if (isRefreshChain && parentSyncJobId) {
     // B5.10: reap orphan DocCodeRef rows whose file vanished from the tree
     // (ingestRepos pruning nulls fileId via ON DELETE SET NULL). Only path-
     // shaped refs are affected — service_name/codeowners/llm_inferred refer
@@ -340,10 +336,7 @@ ${repoSummary.map((r) => `- ${r.name}: ${r.topLevelDirs.join(", ")}`).join("\n")
       logger.info({ orgId, orphanCount: reaped.count }, "Reaped stale orphan DocCodeRef rows");
     }
 
-    await prisma.confluenceConnection.update({
-      where: { orgId },
-      data: { syncStage: "computing" },
-    }).catch(() => {});
+    await refreshLifecycle.advance(parentSyncJobId, "computing");
   }
 
   const { Queue } = await import("bullmq");
@@ -353,12 +346,12 @@ ${repoSummary.map((r) => `- ${r.name}: ${r.topLevelDirs.join(", ")}`).join("\n")
   });
   // Forward pageIds so a side-channel link drives a side-channel compute and
   // both stay targeted end-to-end (otherwise computeFreshness would run org-
-  // wide and B5.1's gate would no longer apply, re-opening the same hole).
-  // Also forward advanceSyncStage so compute knows whether to finalize the
-  // refresh's syncStage on a targeted compute.
-  const computePayload: { orgId: string; pageIds?: string[]; advanceSyncStage?: boolean } = pageIds
-    ? { orgId, pageIds, ...(advanceSyncStage ? { advanceSyncStage: true } : {}) }
-    : { orgId };
+  // wide and the chain-membership gate would no longer apply).
+  // Forward parentSyncJobId so the downstream computeFreshness can finish()
+  // the chain via the same sync_jobs row.
+  const computePayload: { orgId: string; pageIds?: string[]; parentSyncJobId?: string } = pageIds
+    ? { orgId, pageIds, ...(parentSyncJobId ? { parentSyncJobId } : {}) }
+    : { orgId, ...(parentSyncJobId ? { parentSyncJobId } : {}) };
   await enqueue(freshnessQueue, JOBS.COMPUTE_FRESHNESS, computePayload, {
     parentJob: job as Job<{ parentRequestId?: string | null }>,
     opts: {

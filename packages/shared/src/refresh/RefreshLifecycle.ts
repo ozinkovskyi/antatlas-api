@@ -4,14 +4,13 @@
 // `prisma.confluenceConnection.update({data:{syncStage:...}})` writes
 // remain after the ATL-053 migration cascade completes.
 //
-// This file ships with no production callers (ATL-055); ATL-056 migrates
-// API routes; ATL-057 migrates workers; ATL-058 drops the redundant
-// ConfluenceConnection.sync* columns. Today's `runReaperLoop` watchdog
-// in `packages/shared/src/sync/reapStuckSyncs.ts` protects the migration
-// window — if a regression ships, zombies still auto-clear within ~6 min.
+// ATL-058 — `ConfluenceConnection.sync*` columns dropped in migration
+// 20260608170000. The Confluence-side reaper is gone; only
+// `reapStuckSyncJobs` (which operates on `sync_jobs.status='active'`)
+// remains as the real sweep. `reconcile()` below delegates to it.
 
 import type { Prisma, PrismaClient, SyncJob } from "@prisma/client";
-import { reapStuckSyncs, reapStuckSyncJobs } from "../sync/reapStuckSyncs.js";
+import { reapStuckSyncJobs } from "../sync/reapStuckSyncs.js";
 import {
   AlreadyRunningError,
   IllegalTransitionError,
@@ -340,14 +339,15 @@ export class RefreshLifecycle {
     });
   }
 
-  /** Periodic reaper integration. Delegates to the existing
-   *  reapStuckSyncs + reapStuckSyncJobs helpers — keeps today's
-   *  watchdog behavior unchanged while routing it through the aggregate
-   *  so ATL-058 can collapse the duplicate code paths. */
+  /** Periodic reaper integration. Sweeps `sync_jobs.status='active'`
+   *  rows whose worker died mid-flight. ATL-058 collapsed the Confluence-
+   *  side sweep here too (the `ConfluenceConnection.sync*` columns it
+   *  targeted were dropped), so the aggregate now owns the single
+   *  remaining sweep policy and the `runReaperLoop` watchdog routes
+   *  through this one entry point. */
   async reconcile(opts: ReconcileOptions = {}): Promise<{ reaped: number }> {
-    const cf = await reapStuckSyncs(this.deps.prisma, { stuckAfterMs: opts.stuckAfterMs });
     const sj = await reapStuckSyncJobs(this.deps.prisma, { stuckAfterMs: opts.stuckAfterMs });
-    return { reaped: cf.reaped + sj.reaped };
+    return { reaped: sj.reaped };
   }
 
   /** Read the canonical chain state for an org. Returns "idle" + null

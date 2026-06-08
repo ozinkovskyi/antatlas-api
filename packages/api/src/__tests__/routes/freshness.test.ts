@@ -931,7 +931,6 @@ describe("POST /api/v1/freshness/refresh", () => {
       syncJobId: "new-sync-job-id",
       stage: "ingesting",
     });
-    mockPrisma.confluenceConnection.update.mockResolvedValue({});
   });
 
   it("returns 400 when no Confluence connection is configured", async () => {
@@ -983,22 +982,18 @@ describe("POST /api/v1/freshness/refresh", () => {
     await app.close();
   });
 
-  // ATL-056 — transition contract: workers still read/write
-  // ConfluenceConnection.sync* columns until ATL-057. The route clears
-  // those fields on a fresh claim so a previous run's cancel/drop signal
-  // doesn't leak into this one. This assertion goes away in ATL-058.
-  it("clears worker-side ConfluenceConnection.sync* signal fields on claim", async () => {
+  // ATL-058 — RefreshLifecycle owns the canonical chain state on
+  // `sync_jobs`; the legacy "clear worker-side ConfluenceConnection.sync*
+  // signal fields" defensive update was deleted in this migration. No
+  // ConfluenceConnection.update fires from this route anymore; the
+  // assertion below pins that regression.
+  it("does NOT write to ConfluenceConnection on claim (RefreshLifecycle owns chain state)", async () => {
     mockPrisma.confluenceConnection.findUnique.mockResolvedValue({ id: "cc-1" });
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
     await app.inject({ method: "POST", url: "/api/v1/freshness/refresh" });
 
-    const call = mockPrisma.confluenceConnection.update.mock.calls[0]?.[0];
-    expect(call.data.syncCancelRequestedAt).toBeNull();
-    expect(call.data.syncPageTotal).toBeNull();
-    expect(call.data.syncPageProcessed).toBeNull();
-    expect(call.data.syncDroppedAt).toBeNull();
-    expect(call.data.syncDroppedReason).toBeNull();
+    expect(mockPrisma.confluenceConnection.update).not.toHaveBeenCalled();
     await app.close();
   });
 

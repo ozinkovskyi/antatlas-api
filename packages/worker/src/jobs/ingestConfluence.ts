@@ -17,6 +17,7 @@ import { withEphemeralFetch } from "../integrations/withEphemeralFetch.js";
 import { persistMatchDecision } from "../matching/persistMatchDecision.js";
 import { createHash } from "node:crypto";
 import { baseLogger, sharedLogger } from "../lib/logger.js";
+import { refreshLifecycle } from "../lib/refreshLifecycle.js";
 import { wrapWithLifecycle } from "../lib/wrapWithLifecycle.js";
 
 const prisma = new PrismaClient();
@@ -34,11 +35,13 @@ interface PageDigest {
   fingerprint: ReturnType<typeof extractStructuralFingerprint>;
 }
 
-// Sprint item 1 — structured warnings collected during a sync that completes.
-// Persisted in ConfluenceConnection.syncErrorSummary so the frontend toast can
-// say "Refresh completed with N warnings" instead of lying about success.
-// `kind` discriminates the failure surface so the UI can render different
-// messaging per category without parsing free-form strings.
+// Structured per-page warnings collected during a sync. Pre-ATL-058 these
+// persisted to ConfluenceConnection.syncErrorSummary so the frontend toast
+// could say "Refresh completed with N warnings". ATL-058 drops that column
+// (narrow-scope decision — the warnings UI degrades gracefully), but the
+// in-memory collection is still useful: it gives the logger a single shaped
+// summary at the end of the run, and earlier code paths that pushed entries
+// continue to compile unchanged.
 type PartialError =
   | { kind: "space_list_pages"; spaceKey: string; spaceId: string; message: string }
   | { kind: "page_content_fetch"; pageId: string; spaceKey: string; message: string };
@@ -56,101 +59,72 @@ async function processImpl(job: Job<IngestConfluencePayload>) {
   const logger = sharedLogger("ingestConfluence", job);
   // ATL-016 — validate payload shape at the consumer entry.
   IngestConfluencePayloadSchema.parse(job.data);
-  const { orgId } = job.data;
-  logger.info({ orgId }, "Starting Confluence ingestion");
+  const { orgId, syncJobId } = job.data;
+  logger.info({ orgId, syncJobId }, "Starting Confluence ingestion");
 
-  // Owned by `process` (not `runIngest`) so the catch-block can still
-  // persist whatever was collected before the throw — partial errors are
-  // strictly more useful when the run also failed at the top level.
+  // Owned by `processImpl` (not `runIngest`) so it survives across the
+  // try/catch boundary inside runIngest — earlier-collected warnings are
+  // still in scope for the end-of-run summary log even when a later phase
+  // throws. The persistence side-channel (syncErrorSummary) went away in
+  // ATL-058; we keep the in-memory list for logging only.
   const partialErrors: PartialError[] = [];
 
-  // Mark sync stage. Clear BOTH syncError and syncErrorSummary so a clean
-  // run never inherits warnings from the previous attempt.
-  await prisma.confluenceConnection.update({
-    where: { orgId },
-    data: {
-      syncStage: "ingesting",
-      syncStartedAt: new Date(),
-      syncFinishedAt: null,
-      syncError: null,
-      syncErrorSummary: Prisma.JsonNull,
-    },
-  });
-
-  try {
-    return await runIngest(job, partialErrors);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    // B5.5: if the connection row was deleted between dispatch and execution
-    // (rare but possible — user disconnects Confluence mid-sync), the update
-    // throws RecordNotFound and masks the original error from BullMQ's retry
-    // log. Mirror the guard already used in linkDocsToCode/computeFreshness
-    // so the original `err` is what surfaces.
-    await prisma.confluenceConnection.update({
-      where: { orgId },
-      data: {
-        syncStage: "done",
-        syncFinishedAt: new Date(),
-        syncError: message,
-        // Preserve any warnings collected before the throw — useful forensics
-        // alongside the top-level error.
-        syncErrorSummary: partialErrors.length
-          ? (partialErrors as unknown as Prisma.InputJsonValue)
-          : Prisma.JsonNull,
-      },
-    }).catch(() => {});
-    throw err;
+  // ATL-058 — enter `ingesting` on the RefreshLifecycle row. Side-channel
+  // runs (no syncJobId in payload) skip the bookkeeping; the row is owned
+  // by the API-side RefreshLifecycle.start() and is the only writer for
+  // refresh-chain state. Errors flow up to `wrapWithLifecycle`, which
+  // calls `refreshLifecycle.finish(syncJobId, "failed", message)` on
+  // any uncaught throw — no manual catch-block bookkeeping needed.
+  if (syncJobId) {
+    await refreshLifecycle.advance(syncJobId, "ingesting");
   }
+
+  return await runIngest(job, partialErrors);
 }
 
 async function runIngest(job: Job<IngestConfluencePayload>, partialErrors: PartialError[]) {
   const logger = sharedLogger("ingestConfluence", job);
-  const { orgId } = job.data;
+  const { orgId, syncJobId } = job.data;
+  const isRefreshChain = syncJobId != null;
   // P1 incremental linking (2026-05-14): collect the local DB ids of pages
   // whose `contentHash` changed during this ingest (or are brand new). The
   // downstream `LINK_DOCS_TO_CODE` job will be scoped to these pages only,
   // so a 1000-page org doesn't re-run deterministic + LLM linking for
   // every page on every refresh. An empty set short-circuits the chain
-  // to `syncStage="done"` without enqueueing link/compute at all.
+  // to `done` without enqueueing link/compute at all.
   const changedDbPageIds: string[] = [];
 
   // P1 progress + cancel (2026-05-14): cancellation is cooperative —
-  // we read `syncCancelRequestedAt` at chunk boundaries inside the
-  // ingest loop. The in-flight chunk completes (no half-state corrupt),
-  // then we bail BEFORE starting the next chunk. The /refresh claim
-  // resets syncCancelRequestedAt to NULL on every fresh run, so any
-  // non-null value here is an unambiguous "user clicked Cancel during
-  // this run" signal — no baseline timestamp comparison needed.
+  // we read the cancel signal at chunk boundaries inside the ingest
+  // loop. The in-flight chunk completes (no half-state corrupt), then
+  // we bail BEFORE starting the next chunk.
+  //
+  // ATL-058: read from `SyncJob.cancelRequestedAt` (RefreshLifecycle's
+  // owned row) rather than the dropped `ConfluenceConnection.syncCancelRequestedAt`
+  // column. Only refresh-chain runs (syncJobId in payload) consult the
+  // signal — side-channel ingests are not user-cancellable.
   async function isCancelRequested(): Promise<boolean> {
+    if (!isRefreshChain || !syncJobId) return false;
     // Fault-tolerant: a failing findUnique (typical in unit tests without
     // a fully-mocked prisma) is treated as "no cancel" so the chain
     // continues. In prod, a hard DB failure here would mean we miss a
     // cancel — acceptable trade-off versus aborting an in-flight ingest
-    // on a transient query error. try/catch (not .catch()) so a missing
-    // method on a partial mock is also swallowed.
+    // on a transient query error.
     try {
-      const row = await prisma.confluenceConnection.findUnique({
-        where: { orgId },
-        select: { syncCancelRequestedAt: true },
+      const row = await prisma.syncJob.findUnique({
+        where: { id: syncJobId },
+        select: { cancelRequestedAt: true },
       });
-      return row?.syncCancelRequestedAt != null;
+      return row?.cancelRequestedAt != null;
     } catch {
       return false;
     }
   }
   async function recordCancelled(): Promise<void> {
-    await prisma.confluenceConnection.update({
-      where: { orgId },
-      data: {
-        syncStage: "cancelled",
-        syncFinishedAt: new Date(),
-        syncError: null,
-        syncErrorSummary: partialErrors.length
-          ? (partialErrors as unknown as Prisma.InputJsonValue)
-          : Prisma.JsonNull,
-      },
-    });
-    logger.info({ orgId }, "Confluence ingestion cancelled by user");
+    if (isRefreshChain && syncJobId) {
+      await refreshLifecycle.finish(syncJobId, "cancelled");
+    }
+    logger.info({ orgId, partialErrorCount: partialErrors.length }, "Confluence ingestion cancelled by user");
   }
   const { token, cloudId, siteUrl } = await getValidToken(orgId);
   const spaces = await listSpaces(cloudId, token);
@@ -425,45 +399,44 @@ async function runIngest(job: Job<IngestConfluencePayload>, partialErrors: Parti
   // both no-op (the linker would skip all pages, the compute would
   // produce identical scores) — but the chain takes seconds + token
   // budget regardless. Going straight to "done" is correct AND cheap.
+  //
+  // ATL-058: `lastSyncedAt` stays on `ConfluenceConnection` (per-connection
+  // book-keeping for the dashboard's "last synced at" badge). The chain
+  // state migrates to `SyncJob`: refresh-chain runs call
+  // `refreshLifecycle.finish(syncJobId, "done")`; side-channel runs skip it.
   if (changedDbPageIds.length === 0) {
     await prisma.confluenceConnection.update({
       where: { orgId },
-      data: {
-        lastSyncedAt: new Date(),
-        syncStage: "done",
-        syncFinishedAt: new Date(),
-        syncError: null,
-        syncErrorSummary: partialErrors.length
-          ? (partialErrors as unknown as Prisma.InputJsonValue)
-          : Prisma.JsonNull,
-      },
+      data: { lastSyncedAt: new Date() },
     });
-    logger.info({ orgId }, "Confluence ingestion complete — no content changes, short-circuited to done");
+    if (isRefreshChain && syncJobId) {
+      await refreshLifecycle.finish(syncJobId, "done");
+    }
+    logger.info(
+      { orgId, partialErrorCount: partialErrors.length },
+      "Confluence ingestion complete — no content changes, short-circuited to done",
+    );
     return;
   }
 
+  // ATL-058: refresh-chain ingest now advances the lifecycle row to
+  // `linking`; side-channel ingests (no syncJobId) skip it.
   await prisma.confluenceConnection.update({
     where: { orgId },
-    data: {
-      lastSyncedAt: new Date(),
-      syncStage: "linking",
-      // Persist accumulated warnings. NULL clears any leftover summary from
-      // the previous run (covers the "fixed it on retry" case). The
-      // stage-transition `useEffect` on the frontend reads this on the
-      // ingesting→linking edge — earlier than waiting for `done`, so warnings
-      // surface as soon as we know about them.
-      syncErrorSummary: partialErrors.length
-        ? (partialErrors as unknown as Prisma.InputJsonValue)
-        : Prisma.JsonNull,
-    },
+    data: { lastSyncedAt: new Date() },
   });
+  if (isRefreshChain && syncJobId) {
+    await refreshLifecycle.advance(syncJobId, "linking");
+  }
 
   // Dispatch link-docs-to-code job scoped to the changed pages only.
-  // `advanceSyncStage: true` tells link + compute that this targeted
-  // chain IS the org-wide refresh's middle/final stages — they must
-  // still advance syncStage. Without that flag, the pre-2026-05-14
-  // semantic "pageIds present → side channel → don't touch syncStage"
-  // would leave the UI's refresh spinner stuck on "linking" forever.
+  // ATL-058: forward `parentSyncJobId` (this run's owned chain row) to
+  // downstream link + compute so they advance/finish the same sync_jobs
+  // row this ingest started on. Replaces the pre-ATL-058
+  // `advanceSyncStage: true` flag, which signalled the same intent
+  // through the about-to-be-dropped ConfluenceConnection.syncStage
+  // column. Side-channel ingests (no syncJobId in our payload) do not
+  // forward, so the downstream link runs as a side channel too.
   const { Queue } = await import("bullmq");
   const { config } = await import("../config.js");
   const llmQueue = new Queue("llm-analysis", {
@@ -475,7 +448,7 @@ async function runIngest(job: Job<IngestConfluencePayload>, partialErrors: Parti
     {
       orgId,
       pageIds: changedDbPageIds,
-      advanceSyncStage: true,
+      ...(job.data.syncJobId ? { parentSyncJobId: job.data.syncJobId } : {}),
     },
     {
       parentJob: job as Job<{ parentRequestId?: string | null }>,

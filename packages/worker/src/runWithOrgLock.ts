@@ -83,16 +83,21 @@ export const LOCK_BUSY_DELAY_MS = LOCK_BUSY_BASE_DELAY_MS;
 
 export interface RunWithOrgLockOptions {
   scope: string;
-  job: Job<{ orgId?: string; _lockBusyRetries?: number }>;
+  job: Job<{ orgId?: string; _lockBusyRetries?: number; syncJobId?: string; parentSyncJobId?: string }>;
   queueByName: Record<string, Queue>;
   // Called when the retry-busy budget is exhausted and the job is about
-  // to be silently dropped. The dispatcher uses this to write the drop
-  // reason into a user-visible state column (e.g.
-  // `ConfluenceConnection.syncDroppedAt`) so the UI doesn't lie about an
-  // "in-progress" refresh that has actually failed. Errors inside the
-  // callback are caught locally so a failing visibility write cannot
-  // escalate into a worker crash.
-  onDropped?: (reason: string) => Promise<void>;
+  // to be silently dropped. The dispatcher uses this to close the
+  // refresh chain's sync_jobs row via `refreshLifecycle.finish(...,
+  // "dropped", reason)` so the UI doesn't lie about an "in-progress"
+  // refresh that has actually failed.
+  //
+  // ATL-058: contract widened to pass `syncJobId` so the dispatcher can
+  // target the canonical row without a separate prisma lookup. Extracted
+  // from `job.data.syncJobId ?? job.data.parentSyncJobId` (same
+  // precedence as `wrapWithLifecycle`). Errors inside the callback are
+  // caught locally so a failing visibility write cannot escalate into a
+  // worker crash.
+  onDropped?: (reason: string, ctx: { syncJobId?: string }) => Promise<void>;
 }
 
 // Per-org single-flight: serialize the (ingest → link → compute → architecture → docgen) chain
@@ -121,8 +126,12 @@ export async function runWithOrgLock<T>(
       const reason = !queue
         ? `Queue not mapped for ${job.queueName}`
         : `Lock busy after ${retries} retries (scope=${scope})`;
+      // ATL-058: surface the chain row id to the callback. Matches the
+      // wrapWithLifecycle precedence: handler-owned `syncJobId` wins
+      // over forwarded `parentSyncJobId`.
+      const syncJobId = job.data?.syncJobId ?? job.data?.parentSyncJobId;
       try {
-        await options.onDropped(reason);
+        await options.onDropped(reason, { syncJobId });
       } catch (err) {
         logger.error(
           { err, orgId, scope, jobId: job.id },

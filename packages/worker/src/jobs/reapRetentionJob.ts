@@ -2,7 +2,6 @@ import type { Job } from "bullmq";
 import { PrismaClient } from "@prisma/client";
 import {
   reapRetention,
-  reapStuckSyncs,
   reapStuckSyncJobs,
 } from "@antatlas/shared";
 import { config } from "../config.js";
@@ -38,21 +37,26 @@ export async function processReapRetention(_job: Job): Promise<{
     // (settings PUTs, sync triggers, proposal lifecycle).
     orgAuditEvent: number;
   };
+  // ATL-058 — `stuckSyncsReaped` (Confluence-side count) is preserved in
+  // the return shape as a constant 0 so callers don't have to change
+  // their destructuring; the Confluence-side reaper itself was retired
+  // when the underlying `ConfluenceConnection.sync*` columns were
+  // dropped in migration 20260608170000.
   stuckSyncsReaped: number;
   stuckSyncJobsReaped: number;
 }> {
   const logger = sharedLogger("reapRetention", _job);
   // P3.B.4 — defense in depth: even if the worker hasn't restarted in 24h,
-  // the nightly retention sweep also runs the stuck-sync reapers. Boot-time
+  // the nightly retention sweep also runs the stuck-sync reaper. Boot-time
   // is the primary path; this is the fallback for long-running deploys.
-  let stuckSyncsReaped = 0;
+  // ATL-058 — only the SyncJob-side reap remains; the Confluence-side
+  // reap is gone (columns dropped).
   let stuckSyncJobsReaped = 0;
   try {
-    stuckSyncsReaped = (await reapStuckSyncs(prisma)).reaped;
     stuckSyncJobsReaped = (await reapStuckSyncJobs(prisma)).reaped;
-    if (stuckSyncsReaped + stuckSyncJobsReaped > 0) {
+    if (stuckSyncJobsReaped > 0) {
       logger.warn(
-        { stuckSyncsReaped, stuckSyncJobsReaped },
+        { stuckSyncJobsReaped },
         "Nightly stuck-sync sweep reaped abandoned rows",
       );
     }
@@ -192,13 +196,15 @@ export async function processReapRetention(_job: Job): Promise<{
   }
 
   logger.info(
-    { orgsSwept: orgs.length, totals, stuckSyncsReaped, stuckSyncJobsReaped, dryRun },
+    { orgsSwept: orgs.length, totals, stuckSyncJobsReaped, dryRun },
     dryRun ? "Retention dry-run complete" : "Retention sweep complete",
   );
   return {
     orgsSwept: orgs.length,
     totalDeleted: totals,
-    stuckSyncsReaped,
+    // ATL-058 — Confluence-side reaper retired; constant 0 preserves
+    // the return-shape contract for any in-flight callers/tests.
+    stuckSyncsReaped: 0,
     stuckSyncJobsReaped,
   };
 }

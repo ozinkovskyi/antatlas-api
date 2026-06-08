@@ -43,7 +43,9 @@ export async function seedOrgWithConfluence(
       refreshToken: "stub:stub:stub",
       tokenExpiresAt: new Date(Date.now() + 60 * 60 * 1000),
       scopes: ["read:confluence-content.all"],
-      syncStage: "idle",
+      // ATL-058 — syncStage and the rest of the chain-state columns
+      // were dropped from ConfluenceConnection; refresh-chain state
+      // now lives in `sync_jobs`.
     },
   });
   return { orgId: org.id, repoId: repo.id, connectionOrgId: org.id };

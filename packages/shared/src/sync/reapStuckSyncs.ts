@@ -1,43 +1,30 @@
 // Stuck-sync reapers — sweep zombie state when the worker chain dies
 // without writing terminal status.
 //
-// Background: "Is a refresh active?" has historically had four
-// disagreeing sources of truth — `SyncJob.status`, BullMQ queue state,
-// `ConfluenceConnection.syncStage`, and the runWithOrgLock advisory
-// lock. Every "Refresh hangs forever" incident was a divergence between
-// them. These reapers don't fix the architectural fragmentation (that's
-// the Tier-3 schema redesign in backlog/ATL-impact) — they bound the
-// blast radius so the UI auto-recovers within minutes instead of
-// requiring a manual worker restart.
+// ATL-058 collapse — the original Confluence-side reaper
+// (`reapStuckSyncs`) targeted `ConfluenceConnection.syncStage` /
+// `.syncStartedAt` / `.syncCancelRequestedAt`. Those 8 columns were
+// dropped in migration 20260608170000_drop_confluence_sync_state per
+// ADR-006; `sync_jobs` is now the canonical owner of refresh-chain
+// state. The Confluence-side reaper is therefore dead — kept as a
+// no-op export so in-flight callers (boot path in worker/index.ts,
+// nightly retention sweep in reapRetentionJob.ts) compile unchanged
+// during the transition; both call sites will be torn out in a
+// follow-up cleanup.
 //
-// Two zombies to clear:
-//
-//   1. ConfluenceConnection.syncStage in {ingesting, linking, computing}
-//      whose worker died without flipping to a terminal stage. Also
-//      clears `syncCancelRequestedAt` because a cancel signal on a dead
-//      chain is meaningless and pins the UI's "Cancelling…" state.
-//
-//   2. SyncJob.status='active' rows whose worker died after the API
-//      created the row but before any progress could be written.
-//
-// Both helpers are atomic via a single `updateMany` whose where-guard
-// ensures only stuck rows are touched — concurrent calls are safe.
-//
-// Threshold: 5 minutes. Pre-fix this was 30/60min, chosen to be safe
-// against legitimate long-running ingests. Reality check: incremental
-// chains complete in seconds; full org sync from scratch is < 2 min.
-// The 30min window meant a user clicking Refresh after a worker crash
-// saw a ghost spinner for half an hour before recovery. 5 min is loose
-// enough for the largest legitimate chain we ship today while keeping
-// stuck-state UX bounded. Combined with the 60s periodic sweep in
-// `runReaperLoop`, worst-case stuck-UI is ~6min.
+// What survives:
+//   - `reapStuckSyncJobs` — sweeps `sync_jobs.status='active'` rows
+//     whose worker died after the API created the row but before any
+//     progress could be written. This is the real reaper now.
+//   - `runReaperLoop` — periodic loop, now delegates to
+//     `RefreshLifecycle.reconcile()` so the aggregate owns the
+//     sweep policy.
 
 import type { Prisma, PrismaClient } from "@prisma/client";
+import type { RefreshLifecycle } from "../refresh/RefreshLifecycle.js";
 
 export const STUCK_SYNC_AFTER_MS = 5 * 60 * 1000;
 export const STUCK_SYNC_JOB_AFTER_MS = 5 * 60 * 1000;
-
-const IN_FLIGHT_STAGES = ["ingesting", "linking", "computing"] as const;
 
 export interface ReapStuckSyncsOptions {
   stuckAfterMs?: number;
@@ -48,41 +35,20 @@ export interface ReapStuckSyncsResult {
 }
 
 /**
- * Mark every ConfluenceConnection whose sync has been in-flight longer than
- * `stuckAfterMs` as `done` with an explanatory error.
- *
- * Intended call sites:
- *   - Worker process startup (recovery from SIGKILL between cycles).
- *   - A periodic cron, if/when one is added.
- *
- * NOT to be confused with the per-org atomic claim in /freshness/refresh —
- * that route flips a stuck row to "ingesting" because the user is starting a
- * NEW sync. This helper marks rows as terminated because no sync is running.
+ * @deprecated ATL-058 — the 8 `ConfluenceConnection.sync*` columns this
+ * function used to sweep were dropped in migration
+ * `20260608170000_drop_confluence_sync_state`. The function is preserved
+ * as a no-op so existing call sites (boot path in worker/index.ts and
+ * the nightly retention job) compile unchanged. Refresh-chain state now
+ * lives exclusively in `sync_jobs`; use `reapStuckSyncJobs` or
+ * `RefreshLifecycle.reconcile()` instead. Both call sites will be torn
+ * out in a follow-up cleanup.
  */
 export async function reapStuckSyncs(
-  prisma: PrismaClient | Prisma.TransactionClient,
-  options: ReapStuckSyncsOptions = {},
+  _prisma: PrismaClient | Prisma.TransactionClient,
+  _options: ReapStuckSyncsOptions = {},
 ): Promise<ReapStuckSyncsResult> {
-  const stuckAfterMs = options.stuckAfterMs ?? STUCK_SYNC_AFTER_MS;
-  const stuckBefore = new Date(Date.now() - stuckAfterMs);
-  const result = await prisma.confluenceConnection.updateMany({
-    where: {
-      syncStage: { in: [...IN_FLIGHT_STAGES] },
-      syncStartedAt: { lt: stuckBefore },
-    },
-    data: {
-      syncStage: "dropped",
-      syncFinishedAt: new Date(),
-      // Clear cancel signal too — a cancel set on a dead chain pins the
-      // UI in "Cancelling…" until the next user-initiated reset, since
-      // no worker will ever read the signal and clear it. Without this,
-      // resetting syncStage alone leaves `syncCancelRequestedAt != null`
-      // and the dashboard's `isCancelling` predicate stays true.
-      syncCancelRequestedAt: null,
-      syncError: "abandoned mid-flight — reaper swept zombie chain",
-    },
-  });
-  return { reaped: result.count };
+  return { reaped: 0 };
 }
 
 export interface ReapStuckSyncJobsOptions {
@@ -123,6 +89,12 @@ export async function reapStuckSyncJobs(
  * `intervalMs` so a zombie chain can never sit longer than
  * `stuckAfterMs + intervalMs` before the UI auto-clears.
  *
+ * ATL-058 collapse — the loop now delegates to
+ * `RefreshLifecycle.reconcile()` instead of calling the two reapers
+ * directly. The aggregate owns the sweep policy so callers can't drift
+ * out of sync with future changes (e.g. when a future revision adds a
+ * proposal-pipeline reconciler, the loop picks it up for free).
+ *
  * Why setInterval and not a BullMQ scheduler:
  *   - Reaper is a property of the worker process, not the work queue.
  *     If the worker is dead, you don't WANT a queued reaper running on
@@ -135,22 +107,21 @@ export async function reapStuckSyncJobs(
 export interface ReaperLoopOptions {
   intervalMs?: number;
   stuckAfterMs?: number;
-  onSweep?: (result: { confluenceReaped: number; syncJobReaped: number }) => void;
+  onSweep?: (result: { reaped: number }) => void;
   onError?: (err: unknown) => void;
 }
 
 export function runReaperLoop(
-  prisma: PrismaClient,
+  lifecycle: RefreshLifecycle,
   options: ReaperLoopOptions = {},
 ): () => void {
   const intervalMs = options.intervalMs ?? 60_000;
   const stuckAfterMs = options.stuckAfterMs;
   const handle = setInterval(async () => {
     try {
-      const cf = await reapStuckSyncs(prisma, { stuckAfterMs });
-      const sj = await reapStuckSyncJobs(prisma, { stuckAfterMs });
-      if (options.onSweep && (cf.reaped > 0 || sj.reaped > 0)) {
-        options.onSweep({ confluenceReaped: cf.reaped, syncJobReaped: sj.reaped });
+      const result = await lifecycle.reconcile({ stuckAfterMs });
+      if (options.onSweep && result.reaped > 0) {
+        options.onSweep(result);
       }
     } catch (err) {
       if (options.onError) options.onError(err);

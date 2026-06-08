@@ -38,7 +38,7 @@ function resolveRelativeImport(sourcePath: string, importPath: string): string {
 export async function processExtractDependencies(job: Job<ExtractDependenciesPayload>) {
   const logger = sharedLogger("extractDependencies", job);
   ExtractDependenciesPayloadSchema.parse(job.data); // ATL-016
-  const { orgId } = job.data;
+  const { orgId, parentSyncJobId } = job.data;
   logger.info({ orgId }, "Starting dependency extraction");
 
   const repos = await prisma.repository.findMany({
@@ -203,7 +203,13 @@ export async function processExtractDependencies(job: Job<ExtractDependenciesPay
   const archQueue = new Queue("architecture-build", {
     connection: { host: config.REDIS_HOST, port: config.REDIS_PORT },
   });
-  await enqueue(archQueue, JOBS.BUILD_ARCHITECTURE, { orgId }, {
+  // ATL-058: forward parentSyncJobId to keep chain lineage to the
+  // sync_jobs row this run is part of. Downstream buildArchitecture
+  // re-forwards to its linkDocsToCode enqueue.
+  await enqueue(archQueue, JOBS.BUILD_ARCHITECTURE, {
+    orgId,
+    ...(parentSyncJobId ? { parentSyncJobId } : {}),
+  }, {
     parentJob: job as Job<{ parentRequestId?: string | null }>,
     opts: {
       jobId: deriveJobId({

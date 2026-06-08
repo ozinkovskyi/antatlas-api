@@ -48,6 +48,34 @@ vi.mock("../../services/confluence.service.js", async (importOriginal) => {
   };
 });
 
+// ATL-058 — RefreshLifecycle singleton mocked so /status tests can shape
+// the projected chain state (stage/startedAt/finishedAt/error/cancelRequestedAt)
+// without wiring up the underlying `sync_jobs` reads.
+const mockRefreshLifecycle = vi.hoisted(() => ({
+  start: vi.fn(),
+  cancel: vi.fn(),
+  advance: vi.fn(),
+  finish: vi.fn(),
+  reconcile: vi.fn(),
+  getStatus: vi.fn(),
+}));
+vi.mock("../../lib/refreshLifecycle.js", () => ({
+  refreshLifecycle: mockRefreshLifecycle,
+}));
+
+// Default idle ChainStatus used by every /status test that doesn't
+// override. Mirrors `RefreshLifecycle.getStatus` when no `sync_jobs`
+// row exists for the org.
+const IDLE_CHAIN_STATUS = {
+  stage: "idle" as const,
+  progress: 0,
+  startedAt: null,
+  finishedAt: null,
+  cancelRequestedAt: null,
+  error: null,
+  syncJobId: null,
+};
+
 import { buildTestServer } from "../helpers/testServer.js";
 import { exchangeCodeForTokens, getCloudId } from "../../services/confluence.service.js";
 
@@ -109,7 +137,12 @@ describe("GET /api/v1/confluence/auth-url", () => {
 // ─── Status ──────────────────────────────────────────────────────────────────
 
 describe("GET /api/v1/confluence/status", () => {
-  beforeEach(() => { vi.clearAllMocks(); });
+  beforeEach(() => {
+    vi.clearAllMocks();
+    // ATL-058 — default: chain idle. Per-test overrides simulate
+    // in-flight / dropped / cancelling chains.
+    mockRefreshLifecycle.getStatus.mockResolvedValue(IDLE_CHAIN_STATUS);
+  });
 
   it("returns 401 without auth", async () => {
     const app = await buildTestServer({ getUserId: () => null });
@@ -157,17 +190,65 @@ describe("GET /api/v1/confluence/status", () => {
     await app.close();
   });
 
-  // P0 (2026-05-14): silent-drop visibility — when the worker writes
-  // syncDroppedAt + syncDroppedReason after exhausting lock-busy retries,
-  // the status endpoint must surface both so the frontend banner can render.
-  it("surfaces syncDroppedAt + syncDroppedReason when a refresh was dropped", async () => {
+  // ATL-058 — sync chain state now lives in `sync_jobs` and is projected
+  // via RefreshLifecycle.getStatus. The wire shape stays compatible for
+  // the frontend; three legacy fields (syncErrorSummary, syncDroppedAt,
+  // syncDroppedReason) are explicitly nulled because ChainStatus has no
+  // direct equivalent (a 'dropped' chain surfaces as
+  // stage='dropped' + finishedAt + error instead).
+  it("projects RefreshLifecycle.getStatus into the legacy sync* wire fields", async () => {
     setupOrg();
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue(MOCK_CONNECTION);
+    const startedAt = new Date("2026-05-14T10:00:00Z");
+    const finishedAt = new Date("2026-05-14T10:05:00Z");
+    mockRefreshLifecycle.getStatus.mockResolvedValue({
+      stage: "done",
+      progress: 100,
+      startedAt,
+      finishedAt,
+      cancelRequestedAt: null,
+      error: null,
+      syncJobId: "sj-1",
+    });
+
+    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
+    const res = await app.inject({ method: "GET", url: "/api/v1/confluence/status" });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.syncStage).toBe("done");
+    expect(body.syncStartedAt).toBe(startedAt.toISOString());
+    expect(body.syncFinishedAt).toBe(finishedAt.toISOString());
+    expect(body.syncError).toBeNull();
+    expect(body.syncCancelRequestedAt).toBeNull();
+    // Retired fields explicitly nulled — see route comment for rationale.
+    expect(body.syncErrorSummary).toBeNull();
+    expect(body.syncDroppedAt).toBeNull();
+    expect(body.syncDroppedReason).toBeNull();
+    expect(mockRefreshLifecycle.getStatus).toHaveBeenCalledWith("org-1");
+    await app.close();
+  });
+
+  // ATL-058 — silent-drop visibility (was P0 2026-05-14). The 'dropped'
+  // signal used to live on dedicated ConfluenceConnection columns
+  // (syncDroppedAt + syncDroppedReason); after ATL-058 it collapses into
+  // ChainStatus.stage === 'dropped' + finishedAt + error. The route
+  // still nulls syncDroppedAt / syncDroppedReason in the response — the
+  // frontend banner already keys on syncStage === 'dropped' (see
+  // antatlas-app/src/pages/FreshnessPage.tsx; a follow-up cleans the wire
+  // shape after the UI migrates off the legacy keys).
+  it("surfaces stage='dropped' + collapsed drop reason via syncError", async () => {
+    setupOrg();
+    mockPrisma.confluenceConnection.findUnique.mockResolvedValue(MOCK_CONNECTION);
     const droppedAt = new Date("2026-05-14T10:08:33.633Z");
-    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({
-      ...MOCK_CONNECTION,
-      syncStage: "dropped",
-      syncDroppedAt: droppedAt,
-      syncDroppedReason: "Lock busy after 13 retries (scope=doc-pipeline)",
+    mockRefreshLifecycle.getStatus.mockResolvedValue({
+      stage: "dropped",
+      progress: 0,
+      startedAt: new Date("2026-05-14T10:08:00Z"),
+      finishedAt: droppedAt,
+      cancelRequestedAt: null,
+      error: "Lock busy after 13 retries (scope=doc-pipeline)",
+      syncJobId: "sj-dropped",
     });
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
@@ -176,44 +257,36 @@ describe("GET /api/v1/confluence/status", () => {
     expect(res.statusCode).toBe(200);
     const body = JSON.parse(res.body);
     expect(body.syncStage).toBe("dropped");
-    expect(body.syncDroppedAt).toBe(droppedAt.toISOString());
-    expect(body.syncDroppedReason).toBe(
+    expect(body.syncFinishedAt).toBe(droppedAt.toISOString());
+    expect(body.syncError).toBe(
       "Lock busy after 13 retries (scope=doc-pipeline)",
     );
-    await app.close();
-  });
-
-  it("returns null syncDroppedAt + syncDroppedReason on a clean connection", async () => {
-    setupOrg();
-    mockPrisma.confluenceConnection.findUnique.mockResolvedValue({
-      ...MOCK_CONNECTION,
-      syncDroppedAt: null,
-      syncDroppedReason: null,
-    });
-
-    const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
-    const res = await app.inject({ method: "GET", url: "/api/v1/confluence/status" });
-
-    expect(res.statusCode).toBe(200);
-    const body = JSON.parse(res.body);
+    // Retired wire fields — graceful UI degradation (see route comment).
     expect(body.syncDroppedAt).toBeNull();
     expect(body.syncDroppedReason).toBeNull();
     await app.close();
   });
 
-  // P1 progress + cancel (2026-05-14): the status endpoint MUST surface
-  // these three columns or the UI stepper goes blank during refresh. The
-  // earlier "surfaces syncDroppedAt + syncDroppedReason" test pinned the
-  // drop pair; this is the parallel pin for the progress + cancel triple.
-  it("surfaces syncPageTotal + syncPageProcessed + syncCancelRequestedAt", async () => {
+  // ATL-058 — per-page progress (syncPageTotal/syncPageProcessed) survives
+  // on ConfluenceConnection. The cancel signal moved to sync_jobs and
+  // surfaces via syncCancelRequestedAt projected from
+  // ChainStatus.cancelRequestedAt.
+  it("surfaces syncPageTotal + syncPageProcessed from ConfluenceConnection and syncCancelRequestedAt from RefreshLifecycle", async () => {
     setupOrg();
     const cancelRequestedAt = new Date("2026-05-14T10:30:00Z");
     mockPrisma.confluenceConnection.findUnique.mockResolvedValue({
       ...MOCK_CONNECTION,
-      syncStage: "ingesting",
       syncPageTotal: 26,
       syncPageProcessed: 14,
-      syncCancelRequestedAt: cancelRequestedAt,
+    });
+    mockRefreshLifecycle.getStatus.mockResolvedValue({
+      stage: "ingesting",
+      progress: 14,
+      startedAt: new Date("2026-05-14T10:25:00Z"),
+      finishedAt: null,
+      cancelRequestedAt,
+      error: null,
+      syncJobId: "sj-cancelling",
     });
 
     const app = await buildTestServer({ getUserId: () => MOCK_USER_ID });
@@ -224,6 +297,7 @@ describe("GET /api/v1/confluence/status", () => {
     expect(body.syncPageTotal).toBe(26);
     expect(body.syncPageProcessed).toBe(14);
     expect(body.syncCancelRequestedAt).toBe(cancelRequestedAt.toISOString());
+    expect(body.syncStage).toBe("ingesting");
     await app.close();
   });
 

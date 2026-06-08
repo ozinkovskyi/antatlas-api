@@ -1,7 +1,8 @@
 import { Worker, type Job, type Queue } from "bullmq";
 import { PrismaClient } from "@prisma/client";
-import { JOBS, QUEUES, reapStuckSyncs, reapStuckSyncJobs, reapStuckProposals, runReaperLoop } from "@antatlas/shared";
+import { JOBS, QUEUES, reapStuckSyncJobs, reapStuckProposals, runReaperLoop } from "@antatlas/shared";
 import { baseLogger } from "./lib/logger.js";
+import { refreshLifecycle } from "./lib/refreshLifecycle.js";
 import {
   connection,
   confluenceQueue,
@@ -44,11 +45,6 @@ import { process as processDocGeneration } from "./jobs/generateDocs.js";
 
 const logger = baseLogger("worker");
 
-// Persistent worker-lifetime Prisma client. Used for the lock-drop
-// visibility callback below; startup reapers still construct their own
-// short-lived client because they disconnect after use.
-const prisma = new PrismaClient();
-
 // Lookup so re-enqueue can find the right Queue for the current job.
 const queueByName: Record<string, Queue> = {
   [QUEUES.GITHUB_INGESTION]: githubQueue,
@@ -59,37 +55,31 @@ const queueByName: Record<string, Queue> = {
   [QUEUES.DOC_GENERATION]: docGenerationQueue,
 };
 
-// Scopes that write through to the Confluence connection's sync state.
-// Only these scopes get the silent-drop visibility callback — others
-// (github-ingest, architecture, doc-generation) have no `confluence_connections`
-// row to update and will need their own visibility surfaces later.
-const CONFLUENCE_VISIBILITY_SCOPES = new Set<string>([
-  DOC_PIPELINE_SCOPE,
-  PROPOSAL_PIPELINE_SCOPE,
-]);
-
+// ATL-058 — silent-drop visibility is now scope-agnostic. The chain-row
+// ownership marker is `syncJobId/parentSyncJobId` in the payload (same
+// precedence as wrapWithLifecycle), not a hard-coded scope list. If the
+// payload carries a chain row id, the callback closes that row via
+// refreshLifecycle.finish(...,"dropped",reason); otherwise it's a no-op.
+// This subsumes the pre-ATL-058 `CONFLUENCE_VISIBILITY_SCOPES` allowlist
+// AND extends visibility to any future scope that participates in the
+// chain (github-ingest already passes syncJobId via ingestRepos).
 function runWithOrgLock<T>(
   scope: string,
-  job: Job<{ orgId?: string; _lockBusyRetries?: number }>,
+  job: Job<{ orgId?: string; _lockBusyRetries?: number; syncJobId?: string; parentSyncJobId?: string }>,
   handler: () => Promise<T>,
 ): Promise<T | undefined> {
-  const onDropped = CONFLUENCE_VISIBILITY_SCOPES.has(scope) && job.data?.orgId
-    ? async (reason: string) => {
-        // `updateMany` so a deleted-mid-flight connection no-ops instead
-        // of throwing P2025. The visibility write is best-effort — the
-        // outer try/catch in runWithOrgLock swallows any error.
-        await prisma.confluenceConnection.updateMany({
-          where: { orgId: job.data.orgId! },
-          data: {
-            syncStage: "dropped",
-            syncDroppedAt: new Date(),
-            syncDroppedReason: reason,
-            syncFinishedAt: new Date(),
-            syncError: null,
-          },
-        });
-      }
-    : undefined;
+  const onDropped = async (reason: string, ctx: { syncJobId?: string }) => {
+    if (!ctx.syncJobId) {
+      // Side-channel or non-chain run — nothing to close. Drop is
+      // already recorded in the runWithOrgLock structured log.
+      return;
+    }
+    // RefreshLifecycle.finish is idempotent: closing an already-terminal
+    // row is a no-op, so a racing terminal write from the handler
+    // (unlikely — the handler is about to be dropped) can't cause a
+    // duplicate write.
+    await refreshLifecycle.finish(ctx.syncJobId, "dropped", reason);
+  };
   return runWithOrgLockBase({ scope, job, queueByName, onDropped }, handler);
 }
 
@@ -101,19 +91,15 @@ function runWithOrgLock<T>(
 // `docs/backlog/dev-worker-singleton-guard.md` for the full story.
 await assertSoleWorker(singletonRedis, logger);
 
-// B5.9 / P3.B.4: reap any sync left in-flight by a previous worker that was
-// killed mid-job. Two reapers run here, in this order:
-//   - reapStuckSyncs:    ConfluenceConnection.syncStage (30-min threshold)
-//   - reapStuckSyncJobs: SyncJob.status='active'         (60-min threshold)
-// Failures must NOT prevent worker boot — log and proceed; the route-level
-// reapers still kick in eventually.
+// P3.B.4 / ATL-058: reap any sync left in-flight by a previous worker that was
+// killed mid-job. After ATL-058 only `reapStuckSyncJobs` runs (the Confluence-
+// side `ConfluenceConnection.sync*` columns the old `reapStuckSyncs` swept
+// were dropped in migration 20260608170000; refresh-chain state is canonical
+// in `sync_jobs`). Failures must NOT prevent worker boot — log and proceed;
+// the periodic reaper loop below still kicks in eventually.
 {
   const startupPrisma = new PrismaClient();
   try {
-    const cf = await reapStuckSyncs(startupPrisma);
-    if (cf.reaped > 0) {
-      logger.warn({ reaped: cf.reaped }, "Reaped stuck Confluence syncs at startup");
-    }
     const sj = await reapStuckSyncJobs(startupPrisma);
     if (sj.reaped > 0) {
       logger.warn({ reaped: sj.reaped }, "Reaped stuck SyncJob rows at startup");
@@ -136,9 +122,10 @@ await assertSoleWorker(singletonRedis, logger);
 // a zombie chain auto-clears within ~6 min instead of requiring a
 // worker restart. Survives via setInterval (process-scoped — no BullMQ
 // scheduler debris). The startup sweep above handles the boot-time
-// catch-up; this loop handles the steady state.
-const reaperPrisma = new PrismaClient();
-runReaperLoop(reaperPrisma, {
+// catch-up; this loop handles the steady state. ATL-058 routed the loop
+// through `RefreshLifecycle.reconcile()` so the aggregate owns the
+// sweep policy.
+runReaperLoop(refreshLifecycle, {
   onSweep: (r) => logger.warn(r, "Periodic reaper swept stuck state"),
   onError: (err) => logger.error({ err }, "Periodic reaper iteration failed"),
 });

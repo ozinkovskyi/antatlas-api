@@ -381,29 +381,42 @@ describe("RefreshLifecycle.getStatus()", () => {
 });
 
 describe("RefreshLifecycle.reconcile()", () => {
-  it("delegates to reapStuckSyncs + reapStuckSyncJobs and sums the counts", async () => {
+  // ATL-058 — the Confluence-side reaper became a no-op when the
+  // `ConfluenceConnection.sync*` columns were dropped, so reconcile()
+  // now only delegates to `reapStuckSyncJobs`.
+
+  it("delegates to reapStuckSyncJobs and returns its count", async () => {
     const f = makeFakePrisma();
-    f.confluenceUpdateMany.mockResolvedValue({ count: 2 });
     f.syncJobUpdateMany.mockResolvedValue({ count: 3 });
 
     const lifecycle = new RefreshLifecycle({ prisma: f.prisma });
     const result = await lifecycle.reconcile();
 
-    expect(result).toEqual({ reaped: 5 });
-    expect(f.confluenceUpdateMany).toHaveBeenCalledOnce();
+    expect(result).toEqual({ reaped: 3 });
     expect(f.syncJobUpdateMany).toHaveBeenCalledOnce();
+    // No Confluence-side sweep — the columns are gone.
+    expect(f.confluenceUpdateMany).not.toHaveBeenCalled();
+  });
+
+  it("returns reaped:0 when nothing is stuck", async () => {
+    const f = makeFakePrisma();
+    f.syncJobUpdateMany.mockResolvedValue({ count: 0 });
+
+    const lifecycle = new RefreshLifecycle({ prisma: f.prisma });
+    const result = await lifecycle.reconcile();
+
+    expect(result).toEqual({ reaped: 0 });
   });
 
   it("honors custom stuckAfterMs", async () => {
     const f = makeFakePrisma();
-    f.confluenceUpdateMany.mockResolvedValue({ count: 0 });
     f.syncJobUpdateMany.mockResolvedValue({ count: 0 });
 
     const lifecycle = new RefreshLifecycle({ prisma: f.prisma });
     await lifecycle.reconcile({ stuckAfterMs: 60_000 });
 
-    const cfCall = f.confluenceUpdateMany.mock.calls[0]?.[0];
-    const cutoff: Date = cfCall.where.syncStartedAt.lt;
+    const sjCall = f.syncJobUpdateMany.mock.calls[0]?.[0];
+    const cutoff: Date = sjCall.where.startedAt.lt;
     const elapsedMs = Date.now() - cutoff.getTime();
     expect(elapsedMs).toBeGreaterThanOrEqual(60_000 - 1000);
     expect(elapsedMs).toBeLessThanOrEqual(60_000 + 1000);

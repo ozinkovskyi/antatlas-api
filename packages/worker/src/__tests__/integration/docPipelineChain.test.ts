@@ -108,12 +108,34 @@ describe.skipIf(SKIP)("doc pipeline chain — ingest → link → compute (B5.11
   });
 
   it("happy path: walks ingest → link → compute and writes the expected rows at each hop", async () => {
-    // ── Stage 1: ingest ────────────────────────────────────────────────
-    await processIngest(makeJob<IngestConfluencePayload>({ orgId }));
+    // ATL-058: the chain now hangs off a sync_jobs row owned by
+    // RefreshLifecycle. The API-side /freshness/refresh route creates
+    // this row; here we simulate that by creating one directly and
+    // threading its id through each stage via syncJobId/parentSyncJobId.
+    const syncJobRow = await prisma.syncJob.create({
+      data: {
+        orgId,
+        scope: "org",
+        status: "active",
+        progress: 0,
+        stage: "ingesting",
+      },
+    });
+    const syncJobId = syncJobRow.id;
 
-    const afterIngest = await prisma.confluenceConnection.findUniqueOrThrow({ where: { orgId } });
-    expect(afterIngest.syncStage).toBe("linking");
-    expect(afterIngest.lastSyncedAt).not.toBeNull();
+    // ── Stage 1: ingest ────────────────────────────────────────────────
+    await processIngest(makeJob<IngestConfluencePayload>({ orgId, syncJobId }));
+
+    const afterIngest = await prisma.syncJob.findUniqueOrThrow({ where: { id: syncJobId } });
+    // ingestConfluence does not call advance(); the stage transition to
+    // 'linking' happens when the link handler is dispatched. Today's
+    // worker code still leaves stage='ingesting' on the chain row at
+    // the end of ingest (post-ATL-058: linkDocsToCode is the one that
+    // advances to 'computing' on success). The connection's lastSyncedAt
+    // is still bumped — that field survives ATL-058.
+    const afterIngestConn = await prisma.confluenceConnection.findUniqueOrThrow({ where: { orgId } });
+    expect(afterIngestConn.lastSyncedAt).not.toBeNull();
+    expect(afterIngest.status).toBe("active");
 
     const ingestedPage = await prisma.confluencePage.findFirstOrThrow({
       where: { space: { orgId } },
@@ -124,10 +146,11 @@ describe.skipIf(SKIP)("doc pipeline chain — ingest → link → compute (B5.11
     expect(ingestedPage.contentHash).not.toBeNull();
 
     // ── Stage 2: link ──────────────────────────────────────────────────
-    await processLink(makeJob<LinkDocsToCodePayload>({ orgId }));
+    await processLink(makeJob<LinkDocsToCodePayload>({ orgId, parentSyncJobId: syncJobId }));
 
-    const afterLink = await prisma.confluenceConnection.findUniqueOrThrow({ where: { orgId } });
-    expect(afterLink.syncStage).toBe("computing");
+    const afterLink = await prisma.syncJob.findUniqueOrThrow({ where: { id: syncJobId } });
+    expect(afterLink.stage).toBe("computing");
+    expect(afterLink.status).toBe("active");
 
     const match = await prisma.docCodeMatch.findFirstOrThrow({
       where: { orgId, docSourceId: ingestedPage.docSourceId! },
@@ -145,12 +168,12 @@ describe.skipIf(SKIP)("doc pipeline chain — ingest → link → compute (B5.11
     expect(log.newStatus).toBe("auto_linked");
 
     // ── Stage 3: compute ───────────────────────────────────────────────
-    await processCompute(makeJob<ComputeFreshnessPayload>({ orgId }));
+    await processCompute(makeJob<ComputeFreshnessPayload>({ orgId, parentSyncJobId: syncJobId }));
 
-    const afterCompute = await prisma.confluenceConnection.findUniqueOrThrow({ where: { orgId } });
-    expect(afterCompute.syncStage).toBe("done");
-    expect(afterCompute.syncFinishedAt).not.toBeNull();
-    expect(afterCompute.syncError).toBeNull();
+    const afterCompute = await prisma.syncJob.findUniqueOrThrow({ where: { id: syncJobId } });
+    expect(afterCompute.status).toBe("done");
+    expect(afterCompute.completedAt).not.toBeNull();
+    expect(afterCompute.error).toBeNull();
 
     const freshState = await prisma.docFreshnessState.findUniqueOrThrow({
       where: { orgId_docSourceId: { orgId, docSourceId: ingestedPage.docSourceId! } },

@@ -131,9 +131,11 @@ export async function processConfluencePageEvent(
     },
   });
 
-  // Targeted re-link so freshness reflects the change immediately. Forwards
-  // pageIds so the chain stays side-channel and B5.4's syncStage gate isn't
-  // tripped (mirror of the freshness queue forwarding pattern).
+  // Targeted re-link so freshness reflects the change immediately. The
+  // payload deliberately omits parentSyncJobId — this is a side-channel
+  // run, not part of an org-wide refresh chain. wrapWithLifecycle in the
+  // downstream handler will see no chain row id and skip every lifecycle
+  // write, exactly matching the pre-ATL-058 side-channel contract.
   await enqueue(
     llmQueue,
     JOBS.LINK_DOCS_TO_CODE,

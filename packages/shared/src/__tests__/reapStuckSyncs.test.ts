@@ -3,18 +3,10 @@ import {
   reapStuckSyncs,
   reapStuckSyncJobs,
   runReaperLoop,
-  STUCK_SYNC_AFTER_MS,
   STUCK_SYNC_JOB_AFTER_MS,
 } from "../sync/reapStuckSyncs.js";
 import type { PrismaClient } from "@prisma/client";
-
-function fakePrisma(updateManyResult: { count: number }) {
-  const updateMany = vi.fn().mockResolvedValue(updateManyResult);
-  const prisma = {
-    confluenceConnection: { updateMany },
-  } as unknown as PrismaClient;
-  return { prisma, updateMany };
-}
+import type { RefreshLifecycle } from "../refresh/RefreshLifecycle.js";
 
 function fakePrismaSyncJob(updateManyResult: { count: number }) {
   const updateMany = vi.fn().mockResolvedValue(updateManyResult);
@@ -24,59 +16,33 @@ function fakePrismaSyncJob(updateManyResult: { count: number }) {
   return { prisma, updateMany };
 }
 
-describe("reapStuckSyncs", () => {
-  beforeEach(() => {
-    vi.useRealTimers();
-  });
+describe("reapStuckSyncs (ATL-058 deprecated stub)", () => {
+  // The Confluence-side reaper became a no-op when the 8
+  // ConfluenceConnection.sync* columns were dropped in migration
+  // 20260608170000. Kept as an export for callers we haven't torn out
+  // yet; these tests pin the no-op contract so a regression that
+  // re-introduces a Prisma call surfaces immediately.
 
-  it("targets only in-flight rows older than the threshold", async () => {
-    const { prisma, updateMany } = fakePrisma({ count: 0 });
-    const now = Date.now();
-    await reapStuckSyncs(prisma);
-    const call = updateMany.mock.calls[0]![0];
-    expect(call.where.syncStage.in).toEqual(["ingesting", "linking", "computing"]);
-    const cutoff: Date = call.where.syncStartedAt.lt;
-    const elapsedMs = now - cutoff.getTime();
-    expect(elapsedMs).toBeGreaterThanOrEqual(STUCK_SYNC_AFTER_MS - 1000);
-    expect(elapsedMs).toBeLessThanOrEqual(STUCK_SYNC_AFTER_MS + 1000);
-  });
-
-  it("marks reaped rows as dropped, clears cancel signal, and stamps an explanatory error", async () => {
-    const { prisma, updateMany } = fakePrisma({ count: 3 });
-    await reapStuckSyncs(prisma);
-    const call = updateMany.mock.calls[0]![0];
-    expect(call.data.syncStage).toBe("dropped");
-    expect(call.data.syncError).toMatch(/abandoned/i);
-    expect(call.data.syncFinishedAt).toBeInstanceOf(Date);
-    // Critical: a zombie chain leaves syncCancelRequestedAt set after a
-    // user clicks Cancel — without this clear, the UI pins
-    // "Cancelling…" forever because the predicate is
-    // `syncStage in_flight && syncCancelRequestedAt != null`. Clearing
-    // both fields is what makes the reaper actually un-stick the UI.
-    expect(call.data.syncCancelRequestedAt).toBeNull();
-  });
-
-  it("returns the number of rows reaped from updateMany.count", async () => {
-    const { prisma } = fakePrisma({ count: 7 });
-    const result = await reapStuckSyncs(prisma);
-    expect(result).toEqual({ reaped: 7 });
-  });
-
-  it("returns reaped:0 when no rows are stuck", async () => {
-    const { prisma } = fakePrisma({ count: 0 });
+  it("returns reaped:0 without touching prisma", async () => {
+    const prismaCalls = vi.fn();
+    const prisma = new Proxy(
+      {},
+      {
+        get: () => {
+          prismaCalls();
+          return {};
+        },
+      },
+    ) as unknown as PrismaClient;
     const result = await reapStuckSyncs(prisma);
     expect(result).toEqual({ reaped: 0 });
+    expect(prismaCalls).not.toHaveBeenCalled();
   });
 
-  it("honours a custom stuckAfterMs override", async () => {
-    const { prisma, updateMany } = fakePrisma({ count: 0 });
-    const now = Date.now();
-    await reapStuckSyncs(prisma, { stuckAfterMs: 60_000 });
-    const call = updateMany.mock.calls[0]![0];
-    const cutoff: Date = call.where.syncStartedAt.lt;
-    const elapsedMs = now - cutoff.getTime();
-    expect(elapsedMs).toBeGreaterThanOrEqual(60_000 - 1000);
-    expect(elapsedMs).toBeLessThanOrEqual(60_000 + 1000);
+  it("ignores stuckAfterMs override (still no-op)", async () => {
+    const prisma = {} as unknown as PrismaClient;
+    const result = await reapStuckSyncs(prisma, { stuckAfterMs: 60_000 });
+    expect(result).toEqual({ reaped: 0 });
   });
 });
 
@@ -85,7 +51,7 @@ describe("reapStuckSyncJobs (P3.B.4)", () => {
     vi.useRealTimers();
   });
 
-  it("targets only status='active' rows older than the 60-min default threshold", async () => {
+  it("targets only status='active' rows older than the default threshold", async () => {
     const { prisma, updateMany } = fakePrismaSyncJob({ count: 0 });
     const now = Date.now();
     await reapStuckSyncJobs(prisma);
@@ -149,69 +115,68 @@ describe("runReaperLoop", () => {
     vi.useRealTimers();
   });
 
-  function combinedFakePrisma(cfCount: number, sjCount: number) {
-    const cfUpdate = vi.fn().mockResolvedValue({ count: cfCount });
-    const sjUpdate = vi.fn().mockResolvedValue({ count: sjCount });
-    const prisma = {
-      confluenceConnection: { updateMany: cfUpdate },
-      syncJob: { updateMany: sjUpdate },
-    } as unknown as PrismaClient;
-    return { prisma, cfUpdate, sjUpdate };
+  function fakeLifecycle(reaped: number): { lifecycle: RefreshLifecycle; reconcile: ReturnType<typeof vi.fn> } {
+    const reconcile = vi.fn().mockResolvedValue({ reaped });
+    const lifecycle = { reconcile } as unknown as RefreshLifecycle;
+    return { lifecycle, reconcile };
   }
 
-  it("calls both reapers on every tick", async () => {
-    const { prisma, cfUpdate, sjUpdate } = combinedFakePrisma(0, 0);
-    const stop = runReaperLoop(prisma, { intervalMs: 1000 });
+  it("calls lifecycle.reconcile() on every tick", async () => {
+    const { lifecycle, reconcile } = fakeLifecycle(0);
+    const stop = runReaperLoop(lifecycle, { intervalMs: 1000 });
     await vi.advanceTimersByTimeAsync(3500);
-    expect(cfUpdate).toHaveBeenCalledTimes(3);
-    expect(sjUpdate).toHaveBeenCalledTimes(3);
+    expect(reconcile).toHaveBeenCalledTimes(3);
     stop();
   });
 
   it("fires onSweep ONLY when at least one row was reaped", async () => {
-    const { prisma } = combinedFakePrisma(0, 0);
+    const { lifecycle } = fakeLifecycle(0);
     const onSweep = vi.fn();
-    const stop = runReaperLoop(prisma, { intervalMs: 1000, onSweep });
+    const stop = runReaperLoop(lifecycle, { intervalMs: 1000, onSweep });
     await vi.advanceTimersByTimeAsync(1500);
     expect(onSweep).not.toHaveBeenCalled();
     stop();
   });
 
-  it("fires onSweep when reaper finds zombies", async () => {
-    const { prisma } = combinedFakePrisma(2, 0);
+  it("fires onSweep when reconcile finds zombies", async () => {
+    const { lifecycle } = fakeLifecycle(2);
     const onSweep = vi.fn();
-    const stop = runReaperLoop(prisma, { intervalMs: 1000, onSweep });
+    const stop = runReaperLoop(lifecycle, { intervalMs: 1000, onSweep });
     await vi.advanceTimersByTimeAsync(1500);
-    expect(onSweep).toHaveBeenCalledWith({ confluenceReaped: 2, syncJobReaped: 0 });
+    expect(onSweep).toHaveBeenCalledWith({ reaped: 2 });
     stop();
   });
 
-  it("isolates errors per-tick so one DB failure doesn't kill the loop", async () => {
-    const cfUpdate = vi
+  it("forwards stuckAfterMs override to lifecycle.reconcile()", async () => {
+    const { lifecycle, reconcile } = fakeLifecycle(0);
+    const stop = runReaperLoop(lifecycle, { intervalMs: 1000, stuckAfterMs: 90_000 });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(reconcile).toHaveBeenCalledWith({ stuckAfterMs: 90_000 });
+    stop();
+  });
+
+  it("isolates errors per-tick so one reconcile failure doesn't kill the loop", async () => {
+    const reconcile = vi
       .fn()
       .mockRejectedValueOnce(new Error("transient pg error"))
-      .mockResolvedValue({ count: 0 });
-    const sjUpdate = vi.fn().mockResolvedValue({ count: 0 });
-    const prisma = {
-      confluenceConnection: { updateMany: cfUpdate },
-      syncJob: { updateMany: sjUpdate },
-    } as unknown as PrismaClient;
+      .mockResolvedValue({ reaped: 0 });
+    const lifecycle = { reconcile } as unknown as RefreshLifecycle;
     const onError = vi.fn();
-    const stop = runReaperLoop(prisma, { intervalMs: 1000, onError });
+    const stop = runReaperLoop(lifecycle, { intervalMs: 1000, onError });
     await vi.advanceTimersByTimeAsync(2500);
     expect(onError).toHaveBeenCalledTimes(1);
     // Subsequent tick still ran — loop did not die.
-    expect(cfUpdate).toHaveBeenCalledTimes(2);
+    expect(reconcile).toHaveBeenCalledTimes(2);
     stop();
   });
 
   it("stop() prevents further ticks", async () => {
-    const { prisma, cfUpdate } = combinedFakePrisma(0, 0);
-    const stop = runReaperLoop(prisma, { intervalMs: 1000 });
+    const { lifecycle, reconcile } = fakeLifecycle(0);
+    const stop = runReaperLoop(lifecycle, { intervalMs: 1000 });
     await vi.advanceTimersByTimeAsync(1500);
-    expect(cfUpdate).toHaveBeenCalledTimes(1);
+    expect(reconcile).toHaveBeenCalledTimes(1);
     stop();
     await vi.advanceTimersByTimeAsync(5000);
-    expect(cfUpdate).toHaveBeenCalledTimes(1);
+    expect(reconcile).toHaveBeenCalledTimes(1);
   });
 });

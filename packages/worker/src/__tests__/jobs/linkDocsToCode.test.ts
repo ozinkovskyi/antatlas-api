@@ -11,11 +11,20 @@ vi.mock("@prisma/client", () => {
     repository: { findMany: vi.fn() },
     spec: { findMany: vi.fn() },
     confluencePage: { findMany: vi.fn(), update: vi.fn().mockResolvedValue({}) },
-    // P1 cancel: link polls findUnique to read syncCancelRequestedAt.
-    // Default to "no cancel" so legacy tests stay happy-path.
+    // ATL-058 — kept for orphan-test compatibility; the legacy column
+    // writes are gone, but a few tests still assert "the connection was
+    // NOT touched" as a side-channel invariant. Updates are spies; the
+    // production code path no longer calls them.
     confluenceConnection: {
       update: vi.fn().mockResolvedValue({}),
-      findUnique: vi.fn().mockResolvedValue({ syncCancelRequestedAt: null }),
+      findUnique: vi.fn().mockResolvedValue(null),
+    },
+    // ATL-058 — cancel signal now reads from SyncJob.cancelRequestedAt
+    // rather than ConfluenceConnection.syncCancelRequestedAt. Default to
+    // "no cancel" so legacy tests stay happy-path.
+    syncJob: {
+      findUnique: vi.fn().mockResolvedValue({ cancelRequestedAt: null }),
+      update: vi.fn().mockResolvedValue({}),
     },
     organizationSettings: { findUnique: vi.fn().mockResolvedValue(null) },
     docCodeRef: txClient.docCodeRef,
@@ -26,6 +35,19 @@ vi.mock("@prisma/client", () => {
   };
   return { PrismaClient: vi.fn(() => mockPrisma) };
 });
+
+// ATL-058 — mock the worker-side RefreshLifecycle singleton so unit tests
+// can assert advance/finish calls without setting up a real DB. The
+// production helper wraps `prisma.syncJob.update` — these mocks intercept
+// at the public method boundary.
+const mockLifecycleAdvance = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+const mockLifecycleFinish = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+vi.mock("../../lib/refreshLifecycle.js", () => ({
+  refreshLifecycle: {
+    advance: mockLifecycleAdvance,
+    finish: mockLifecycleFinish,
+  },
+}));
 
 // v2 — linkDocsToCode now uses makeRoleCaller("linker", ...) which returns
 // a caller. The mock returns a shared spy so tests can assert "was the
@@ -601,13 +623,13 @@ describe("linkDocsToCode job — new pipeline (DocCodeMatch + MatchSignal + Matc
   });
 });
 
-describe("linkDocsToCode job — syncStage gate (B5.4)", () => {
-  // Mirror of B5.1's gate on computeFreshness. linkDocsToCode is the middle
-  // stage of the sync chain; a targeted relink (pageIds present) is a side
-  // channel and must not advance/close the connection's syncStage. Without
-  // these gates a future side-channel dispatch (e.g. mirror of B4.5's edit-
-  // triggered recompute) would prematurely flip syncStage="computing" or
-  // syncStage="done" mid-sync.
+describe("linkDocsToCode job — chain-membership gate (ATL-058)", () => {
+  // ATL-058 migrated B5.4's gate from ConfluenceConnection.syncStage
+  // (about to be dropped) onto RefreshLifecycle (sync_jobs row).
+  // Chain-membership is now determined by `parentSyncJobId` presence
+  // in the payload, matching the wrapWithLifecycle contract. Side-
+  // channel relinks (webhook edit, single-doc relink) omit the field
+  // and skip every lifecycle write.
   let prisma: ReturnType<typeof makePrisma>;
   let queueAdd: ReturnType<typeof vi.fn>;
 
@@ -636,38 +658,32 @@ describe("linkDocsToCode job — syncStage gate (B5.4)", () => {
     mockLinkerCaller.mockResolvedValue(JSON.stringify({ links: [] }));
   });
 
-  it("org-wide success advances syncStage='computing' and dispatches a non-targeted compute", async () => {
+  it("refresh-chain success (parentSyncJobId present) advances stage='computing' on the chain row and dispatches an org-wide compute that carries the same parentSyncJobId", async () => {
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       pageRow({ id: "page-1", title: "my-service", content: "x", docSourceId: "ds-1" }),
     ]);
 
-    await process(makeJob({ orgId: "org-1" }));
+    await process(makeJob({ orgId: "org-1", parentSyncJobId: "sj-1" }));
 
-    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { orgId: "org-1" },
-        data: { syncStage: "computing" },
-      }),
-    );
+    expect(mockLifecycleAdvance).toHaveBeenCalledWith("sj-1", "computing");
     expect(queueAdd).toHaveBeenCalledWith(
       "compute-freshness",
-      { orgId: "org-1", parentRequestId: null },
+      { orgId: "org-1", parentSyncJobId: "sj-1", parentRequestId: null },
       expect.objectContaining({ jobId: expect.stringContaining("computeFreshness_org-1_") }),
     );
   });
 
-  it("targeted success does NOT touch syncStage and forwards pageIds to compute", async () => {
+  it("side-channel success (no parentSyncJobId, pageIds present) does NOT call advance/finish and forwards pageIds to compute", async () => {
     // A side-channel link must keep the chain side-channel: the downstream
-    // computeFreshness needs the pageIds too, otherwise B5.1's gate (which
-    // checks pageIds presence) would treat the compute as org-wide and write
-    // syncStage="done" — defeating this gate.
+    // computeFreshness sees no parentSyncJobId and stays a side channel too.
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       pageRow({ id: "page-1", title: "my-service", content: "x", docSourceId: "ds-1" }),
     ]);
 
     await process(makeJob({ orgId: "org-1", pageIds: ["page-1"] }));
 
-    expect(prisma.confluenceConnection.update).not.toHaveBeenCalled();
+    expect(mockLifecycleAdvance).not.toHaveBeenCalled();
+    expect(mockLifecycleFinish).not.toHaveBeenCalled();
     expect(queueAdd).toHaveBeenCalledWith(
       "compute-freshness",
       { orgId: "org-1", pageIds: ["page-1"], parentRequestId: null },
@@ -675,138 +691,110 @@ describe("linkDocsToCode job — syncStage gate (B5.4)", () => {
     );
   });
 
-  it("org-wide error writes syncStage='done' with syncError and re-throws", async () => {
+  it("refresh-chain error (parentSyncJobId present) closes the chain row via wrapWithLifecycle and re-throws", async () => {
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("DB down"));
 
-    await expect(process(makeJob({ orgId: "org-1" }))).rejects.toThrow("DB down");
+    await expect(process(makeJob({ orgId: "org-1", parentSyncJobId: "sj-1" }))).rejects.toThrow("DB down");
 
-    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { orgId: "org-1" },
-        data: expect.objectContaining({ syncStage: "done", syncError: "DB down" }),
-      }),
-    );
+    // wrapWithLifecycle catches the throw and calls finish(failed) so the
+    // chain row doesn't get stuck at status='active'.
+    expect(mockLifecycleFinish).toHaveBeenCalledWith("sj-1", "failed", "DB down");
   });
 
-  it("targeted error does NOT touch syncStage but still re-throws", async () => {
+  it("side-channel error (no parentSyncJobId) does NOT touch the lifecycle but still re-throws", async () => {
     // A side-channel link failure must surface as a job failure (BullMQ retry
-    // semantics) without prematurely closing out the in-flight org sync.
+    // semantics) without prematurely closing out any chain row.
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("transient"));
 
     await expect(process(makeJob({ orgId: "org-1", pageIds: ["page-1"] }))).rejects.toThrow("transient");
 
-    expect(prisma.confluenceConnection.update).not.toHaveBeenCalled();
+    expect(mockLifecycleAdvance).not.toHaveBeenCalled();
+    expect(mockLifecycleFinish).not.toHaveBeenCalled();
   });
 
-  // P1 incremental linking (2026-05-14): when ingest dispatches a targeted
-  // link with `advanceSyncStage: true`, the targeted link IS the org-wide
-  // refresh's middle stage. It must (a) advance syncStage to "computing"
-  // and (b) forward the flag to compute so the chain finalizes.
-  it("targeted success WITH advanceSyncStage=true advances syncStage AND forwards the flag", async () => {
+  // Targeted refresh-chain link (P1 incremental linking, 2026-05-14):
+  // when ingest dispatches a targeted link as part of the org-wide
+  // refresh, parentSyncJobId is set AND pageIds is set. Both the
+  // advance + the downstream compute payload must carry parentSyncJobId.
+  it("targeted refresh-chain success (pageIds + parentSyncJobId) advances stage AND forwards parentSyncJobId to compute", async () => {
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       pageRow({ id: "page-1", title: "my-service", content: "x", docSourceId: "ds-1" }),
     ]);
 
-    await process(makeJob({ orgId: "org-1", pageIds: ["page-1"], advanceSyncStage: true }));
+    await process(makeJob({ orgId: "org-1", pageIds: ["page-1"], parentSyncJobId: "sj-1" }));
 
-    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { orgId: "org-1" },
-        data: { syncStage: "computing" },
-      }),
-    );
+    expect(mockLifecycleAdvance).toHaveBeenCalledWith("sj-1", "computing");
     expect(queueAdd).toHaveBeenCalledWith(
       "compute-freshness",
       {
         orgId: "org-1",
         pageIds: ["page-1"],
-        advanceSyncStage: true,
+        parentSyncJobId: "sj-1",
         parentRequestId: null,
       },
       expect.objectContaining({ jobId: expect.stringContaining("computeFreshness_org-1_") }),
     );
   });
 
-  it("targeted error WITH advanceSyncStage=true writes syncStage='done' (refresh failure surfaces in UI)", async () => {
+  it("targeted refresh-chain error (pageIds + parentSyncJobId) closes the chain row as failed", async () => {
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("DB blip"));
 
     await expect(
-      process(makeJob({ orgId: "org-1", pageIds: ["page-1"], advanceSyncStage: true })),
+      process(makeJob({ orgId: "org-1", pageIds: ["page-1"], parentSyncJobId: "sj-1" })),
     ).rejects.toThrow("DB blip");
 
-    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { orgId: "org-1" },
-        data: expect.objectContaining({ syncStage: "done", syncError: "DB blip" }),
-      }),
-    );
+    expect(mockLifecycleFinish).toHaveBeenCalledWith("sj-1", "failed", "DB blip");
   });
 
-  // P1 cancel (2026-05-14): when syncCancelRequestedAt is set on the
-  // connection AND this link is part of the refresh chain (no pageIds
-  // OR advanceSyncStage=true), the link bails BEFORE doing any work
-  // and flips syncStage="cancelled". Side-channel links (pageIds but
-  // NOT advanceSyncStage) IGNORE the cancel — they're not the user's
-  // visible refresh.
-  it("org-wide link cancelled mid-flight: flips syncStage='cancelled' and skips processing", async () => {
-    // mockResolvedValueOnce — clearAllMocks resets histories but NOT
-    // implementations, and a leaking cancel mock would poison adjacent
-    // describe blocks.
-    (prisma.confluenceConnection.findUnique as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
-      syncCancelRequestedAt: new Date("2026-05-14T10:30:00Z"),
+  // Cancel signal now reads from SyncJob.cancelRequestedAt (was
+  // ConfluenceConnection.syncCancelRequestedAt). Only refresh-chain
+  // runs (parentSyncJobId present) participate in cooperative cancel;
+  // side-channel links ignore the signal entirely.
+  it("refresh-chain link cancelled mid-flight: finish(cancelled) and skips processing", async () => {
+    (prisma.syncJob.findUnique as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      cancelRequestedAt: new Date("2026-05-14T10:30:00Z"),
     });
 
-    await process(makeJob({ orgId: "org-1" }));
+    await process(makeJob({ orgId: "org-1", parentSyncJobId: "sj-1" }));
 
-    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { orgId: "org-1" },
-        data: expect.objectContaining({ syncStage: "cancelled" }),
-      }),
-    );
+    expect(mockLifecycleFinish).toHaveBeenCalledWith("sj-1", "cancelled");
     // No page processing happened.
     expect(prisma.confluencePage.findMany).not.toHaveBeenCalled();
     // No downstream compute job enqueued.
     expect(queueAdd).not.toHaveBeenCalledWith("compute-freshness", expect.anything());
   });
 
-  it("advanceSyncStage link cancelled mid-flight: flips syncStage='cancelled' and skips processing", async () => {
-    (prisma.confluenceConnection.findUnique as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
-      syncCancelRequestedAt: new Date("2026-05-14T10:30:00Z"),
+  it("targeted refresh-chain link cancelled mid-flight: finish(cancelled) and skips processing", async () => {
+    (prisma.syncJob.findUnique as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      cancelRequestedAt: new Date("2026-05-14T10:30:00Z"),
     });
 
-    await process(makeJob({ orgId: "org-1", pageIds: ["page-1"], advanceSyncStage: true }));
+    await process(makeJob({ orgId: "org-1", pageIds: ["page-1"], parentSyncJobId: "sj-1" }));
 
-    expect(prisma.confluenceConnection.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({ syncStage: "cancelled" }),
-      }),
-    );
+    expect(mockLifecycleFinish).toHaveBeenCalledWith("sj-1", "cancelled");
     expect(prisma.confluencePage.findMany).not.toHaveBeenCalled();
   });
 
-  it("side-channel link (pageIds, NO advanceSyncStage) IGNORES syncCancelRequestedAt", async () => {
+  it("side-channel link (no parentSyncJobId) IGNORES the cancel signal", async () => {
     // A webhook page-edit relink is NOT user-cancellable from the
-    // refresh button. The side-channel code path is gated out by
-    // `(!pageIds || advanceSyncStage)` BEFORE findUnique is called, so
-    // a queued mockResolvedValueOnce would never be consumed and would
-    // leak into the next describe block.
+    // refresh button. The side-channel code path is gated out BEFORE
+    // findUnique is called, so the cancel mock would never be consumed.
     (prisma.confluencePage.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
       pageRow({ id: "page-1", title: "x", content: "x", docSourceId: "ds-1" }),
     ]);
 
     await process(makeJob({ orgId: "org-1", pageIds: ["page-1"] }));
 
-    // Did NOT write syncStage at all (side channel).
-    expect(prisma.confluenceConnection.update).not.toHaveBeenCalled();
-    // DID enqueue compute as a side channel (no advanceSyncStage).
+    expect(mockLifecycleAdvance).not.toHaveBeenCalled();
+    expect(mockLifecycleFinish).not.toHaveBeenCalled();
+    // DID enqueue compute as a side channel (no parentSyncJobId).
     expect(queueAdd).toHaveBeenCalledWith(
       "compute-freshness",
       { orgId: "org-1", pageIds: ["page-1"], parentRequestId: null },
       expect.objectContaining({ jobId: expect.stringContaining("computeFreshness_org-1_") }),
     );
-    // Did NOT consult the cancel column (gated out before findUnique).
-    expect(prisma.confluenceConnection.findUnique).not.toHaveBeenCalled();
+    // Did NOT consult the cancel signal (gated out before findUnique).
+    expect(prisma.syncJob.findUnique).not.toHaveBeenCalled();
   });
 });
 
@@ -844,9 +832,9 @@ describe("linkDocsToCode job — B5.10 orphan DocCodeRef reaping", () => {
     );
   });
 
-  it("org-wide run: deletes orphan refs older than 7 days, scoped to (org, fileId IS NULL, file_path|github_url)", async () => {
+  it("refresh-chain run (parentSyncJobId present): deletes orphan refs older than 7 days, scoped to (org, fileId IS NULL, file_path|github_url)", async () => {
     const now = Date.now();
-    await process(makeJob({ orgId: "org-1" }));
+    await process(makeJob({ orgId: "org-1", parentSyncJobId: "sj-1" }));
 
     const orphanCall = findOrphanReapCall(prisma);
     expect(orphanCall).toBeDefined();
@@ -861,14 +849,14 @@ describe("linkDocsToCode job — B5.10 orphan DocCodeRef reaping", () => {
     expect(elapsedMs).toBeLessThanOrEqual(SEVEN_DAYS_MS + 1000);
   });
 
-  it("targeted run (pageIds present) does NOT reap — side channel must not mutate global state", async () => {
+  it("targeted run (pageIds present, no parentSyncJobId) does NOT reap — side channel must not mutate global state", async () => {
     await process(makeJob({ orgId: "org-1", pageIds: ["page-x"] }));
 
     const orphanCall = findOrphanReapCall(prisma);
     expect(orphanCall).toBeUndefined();
   });
 
-  it("logger.info fires when orphans are reaped (count > 0)", async () => {
+  it("logger.info fires when orphans are reaped on refresh-chain run (count > 0)", async () => {
     // Confirms the count-based log gate. Mock returns count=4 only on the
     // orphan-reap call shape; per-page deletes still resolve count=0.
     (prisma.docCodeRef.deleteMany as ReturnType<typeof vi.fn>).mockImplementation(async (args: { where: { fileId?: unknown } }) => {
@@ -876,7 +864,7 @@ describe("linkDocsToCode job — B5.10 orphan DocCodeRef reaping", () => {
       return { count: 0 };
     });
 
-    await process(makeJob({ orgId: "org-1" }));
+    await process(makeJob({ orgId: "org-1", parentSyncJobId: "sj-1" }));
 
     const orphanCall = findOrphanReapCall(prisma);
     expect(orphanCall).toBeDefined();

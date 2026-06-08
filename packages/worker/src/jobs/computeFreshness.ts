@@ -32,6 +32,8 @@ import {
 } from "./freshnessSummary.js";
 import { llmQueue } from "../queues.js";
 import { baseLogger, sharedLogger } from "../lib/logger.js";
+import { refreshLifecycle } from "../lib/refreshLifecycle.js";
+import { wrapWithLifecycle } from "../lib/wrapWithLifecycle.js";
 
 const prisma = new PrismaClient();
 const logger = baseLogger("computeFreshness");
@@ -79,34 +81,29 @@ function worstScore(a: FreshnessScore, b: FreshnessScore): FreshnessScore {
 }
 
 export async function process(job: Job<ComputeFreshnessPayload>) {
-  const logger = sharedLogger("computeFreshness", job);
   // ATL-016 — validate payload shape at the consumer entry. ZodError
   // propagates to BullMQ's retry policy; structured log + DLQ on exhaustion.
   ComputeFreshnessPayloadSchema.parse(job.data);
-  try {
-    return await runCompute(job);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    // B5.1: mirror the success-path gate — a targeted compute (pageIds present)
-    // must not stamp syncStage on the connection, regardless of outcome.
-    //
-    // P1 incremental linking (2026-05-14): when `advanceSyncStage` is set,
-    // the targeted compute IS the refresh chain's final stage. A failure
-    // must still surface in syncStage so the UI clears the spinner.
-    if (!job.data.pageIds || job.data.advanceSyncStage) {
-      await prisma.confluenceConnection.update({
-        where: { orgId: job.data.orgId },
-        data: { syncStage: "done", syncFinishedAt: new Date(), syncError: message },
-      }).catch(() => {});
-    }
-    throw err;
-  }
+  // ATL-058 — defensive safety net. If the handler throws AFTER the
+  // refresh chain claimed the sync_jobs row (parentSyncJobId in payload),
+  // wrapWithLifecycle catches the throw and calls finish(failed) so the
+  // UI doesn't see a row stuck at status='active' forever. Side-channel
+  // runs (no parentSyncJobId — webhook, mark-updated, settings change)
+  // skip the bookkeeping entirely.
+  return await wrapWithLifecycle(job, () => runCompute(job));
 }
 
 async function runCompute(job: Job<ComputeFreshnessPayload>) {
   const logger = sharedLogger("computeFreshness", job);
-  const { orgId, pageIds, advanceSyncStage } = job.data;
-  logger.info({ orgId, targeted: !!pageIds, advanceSyncStage }, "Starting freshness computation");
+  const { orgId, pageIds, parentSyncJobId } = job.data;
+  // ATL-058 — chain-membership marker. Pre-ATL-058 this was
+  // `!pageIds || advanceSyncStage` against `ConfluenceConnection.syncStage`;
+  // post-ATL-058 the canonical signal is `parentSyncJobId` presence,
+  // matching the wrapWithLifecycle contract. Side-channel computes
+  // (webhook push event, mark-updated click, settings change) omit the
+  // field and therefore skip every lifecycle write below.
+  const isRefreshChain = parentSyncJobId != null;
+  logger.info({ orgId, targeted: !!pageIds, isRefreshChain }, "Starting freshness computation");
 
   const callSummarizerClaude = makeRoleCaller("summarizer", {
     orgId,
@@ -114,27 +111,30 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
     jobId: job.id,
   });
 
-  // P1 cancel (2026-05-14): mirror linkDocsToCode's gate. Only refresh-
-  // chain computes (no pageIds OR advanceSyncStage=true) participate in
-  // cooperative cancellation. The check is fault-tolerant: a failing
-  // findUnique (typical in unit tests without a fully-mocked prisma)
-  // falls through to the normal compute path rather than throwing.
-  if (!pageIds || advanceSyncStage) {
-    let conn: { syncCancelRequestedAt: Date | null } | null = null;
+  // P1 cancel (2026-05-14): only refresh-chain computes participate in
+  // cooperative cancellation. Side-channel computes (no parentSyncJobId)
+  // ignore the cancel signal because they're not part of the refresh's
+  // user-visible chain.
+  //
+  // ATL-058: read the cancel signal from SyncJob.cancelRequestedAt
+  // (RefreshLifecycle's owned row) rather than the soon-to-be-dropped
+  // ConfluenceConnection.syncCancelRequestedAt column. The check is
+  // fault-tolerant: a failing findUnique (typical in unit tests without
+  // a fully-mocked prisma) falls through to the normal compute path
+  // rather than throwing.
+  if (isRefreshChain && parentSyncJobId) {
+    let row: { cancelRequestedAt: Date | null } | null = null;
     try {
-      conn = await prisma.confluenceConnection.findUnique({
-        where: { orgId },
-        select: { syncCancelRequestedAt: true },
+      row = await prisma.syncJob.findUnique({
+        where: { id: parentSyncJobId },
+        select: { cancelRequestedAt: true },
       });
     } catch {
-      conn = null;
+      row = null;
     }
-    if (conn?.syncCancelRequestedAt != null) {
-      await prisma.confluenceConnection.update({
-        where: { orgId },
-        data: { syncStage: "cancelled", syncFinishedAt: new Date(), syncError: null },
-      }).catch(() => {});
-      logger.info({ orgId }, "computeFreshness cancelled by user — skipping compute stage");
+    if (row?.cancelRequestedAt != null) {
+      await refreshLifecycle.finish(parentSyncJobId, "cancelled");
+      logger.info({ orgId, parentSyncJobId }, "computeFreshness cancelled by user — skipping compute stage");
       return;
     }
   }
@@ -777,22 +777,13 @@ async function runCompute(job: Job<ComputeFreshnessPayload>) {
     await slackQueue.close();
   }
 
-  // B5.1: only the org-wide compute is the final stage of the sync chain
-  // (ingestConfluence → linkDocsToCode → computeFreshness). A targeted
-  // compute (pageIds provided — e.g. dispatched after a single match
-  // edit) is a side channel; if the org is mid-sync, writing
-  // syncStage="done" here would prematurely close out the in-flight
-  // ingestion/linking job from the dashboard's perspective.
-  //
-  // P1 incremental linking (2026-05-14): when `advanceSyncStage` is true,
-  // this targeted compute IS the chain's final stage — ingest dispatched
-  // the refresh with an incremental pageIds filter, and we still need to
-  // clear the spinner.
-  if (!pageIds || advanceSyncStage) {
-    await prisma.confluenceConnection.update({
-      where: { orgId },
-      data: { syncStage: "done", syncFinishedAt: new Date(), syncError: null },
-    }).catch(() => {});
+  // ATL-058: only a refresh-chain compute is the final stage of the
+  // sync chain (ingestConfluence → linkDocsToCode → computeFreshness).
+  // A side-channel compute (no parentSyncJobId — webhook, mark-updated,
+  // settings change) must not close out the refresh row; if the org is
+  // mid-sync, marking "done" here would prematurely flip the spinner.
+  if (isRefreshChain && parentSyncJobId) {
+    await refreshLifecycle.finish(parentSyncJobId, "done");
   }
 
   logger.info({ orgId, pageCount: pages.length, downgrades: downgrades.length, targeted: !!pageIds }, "Freshness computation complete");

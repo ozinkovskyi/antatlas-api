@@ -547,7 +547,15 @@ async function doIngestion(job: Job<IngestReposPayload>) {
     connection: { host: config.REDIS_HOST, port: config.REDIS_PORT },
     defaultJobOptions: { attempts: 3, backoff: { type: "exponential", delay: 30_000 } },
   });
-  await enqueue(depQueue, JOBS.EXTRACT_DEPENDENCIES, { orgId }, {
+  // ATL-058: forward parentSyncJobId so the downstream chain
+  // (extractDeps → buildArch → link → compute) keeps lineage to the
+  // sync_jobs row this ingest is part of. The API route's
+  // RefreshLifecycle.start() created the row before enqueueing this
+  // job; we pass it through unchanged.
+  await enqueue(depQueue, JOBS.EXTRACT_DEPENDENCIES, {
+    orgId,
+    ...(syncJobId ? { parentSyncJobId: syncJobId } : {}),
+  }, {
     parentJob: job as Job<{ parentRequestId?: string | null }>,
     opts: {
       jobId: deriveJobId({

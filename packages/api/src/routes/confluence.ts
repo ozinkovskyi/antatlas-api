@@ -24,6 +24,7 @@ import { confluenceQueue, webhookQueue } from "../services/queue.service.js";
 import { orgContext, resolveOrg } from "../middleware/orgContext.js";
 import { requireRole } from "../middleware/requireRole.js";
 import { recordAuditEvent } from "../lib/audit.js";
+import { refreshLifecycle } from "../lib/refreshLifecycle.js";
 
 // P2.2 — Atlassian REST-API webhook event names we react to. Anything else
 // is logged and dropped at the route boundary — keeping our trust surface
@@ -180,22 +181,28 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
       const org = await resolveOrg(request);
       if (!org) return reply.send({ connected: false });
 
+      // ATL-058 — chain state (stage/startedAt/finishedAt/error/cancelRequestedAt)
+      // is owned by `sync_jobs` and read via the RefreshLifecycle aggregate.
+      // The 8 ConfluenceConnection.sync* columns dropped in this migration;
+      // we still surface the wire shape the frontend keys on (syncStage,
+      // syncStartedAt, etc.) by projecting ChainStatus → the legacy names.
+      //
+      // Three fields have no direct ChainStatus equivalent and are explicitly
+      // nulled for graceful UI degradation:
+      //   - syncErrorSummary  (structured PartialError[] toast — retired)
+      //   - syncDroppedAt     (collapsed into stage='dropped' + finishedAt)
+      //   - syncDroppedReason (collapsed into stage='dropped' + error)
+      // The frontend banner that keyed on syncDroppedAt is preserved by the
+      // stage='dropped' branch in its own logic; a follow-up backlog item
+      // can clean the wire shape once the UI migrates off the legacy keys.
       const connection = await prisma.confluenceConnection.findUnique({
         where: { orgId: org.id },
         select: {
           id: true,
           siteUrl: true,
           lastSyncedAt: true,
-          syncStage: true,
-          syncStartedAt: true,
-          syncFinishedAt: true,
-          syncError: true,
-          syncErrorSummary: true,
-          syncDroppedAt: true,
-          syncDroppedReason: true,
           syncPageTotal: true,
           syncPageProcessed: true,
-          syncCancelRequestedAt: true,
           // A6 — connector attribution
           originallyConnectedByClerkUserId: true,
           lastRefreshedByClerkUserId: true,
@@ -203,28 +210,31 @@ export async function confluenceRoutes(fastify: FastifyInstance) {
         },
       });
 
+      if (!connection) return reply.send({ connected: false });
+
+      const chain = await refreshLifecycle.getStatus(org.id);
+
       return reply.send({
-        connected: !!connection,
-        ...(connection
-          ? {
-              siteUrl: connection.siteUrl,
-              lastSyncedAt: connection.lastSyncedAt,
-              syncStage: connection.syncStage,
-              syncStartedAt: connection.syncStartedAt,
-              syncFinishedAt: connection.syncFinishedAt,
-              syncError: connection.syncError,
-              syncErrorSummary: connection.syncErrorSummary,
-              syncDroppedAt: connection.syncDroppedAt,
-              syncDroppedReason: connection.syncDroppedReason,
-              syncPageTotal: connection.syncPageTotal,
-              syncPageProcessed: connection.syncPageProcessed,
-              syncCancelRequestedAt: connection.syncCancelRequestedAt,
-              // A6 — surface connector attribution for the Settings UI.
-              originallyConnectedByClerkUserId: connection.originallyConnectedByClerkUserId,
-              lastRefreshedByClerkUserId: connection.lastRefreshedByClerkUserId,
-              lastTokenRefreshAt: connection.lastTokenRefreshAt,
-            }
-          : {}),
+        connected: true,
+        siteUrl: connection.siteUrl,
+        lastSyncedAt: connection.lastSyncedAt,
+        // Chain state projected from sync_jobs via RefreshLifecycle.
+        syncStage: chain.stage,
+        syncStartedAt: chain.startedAt,
+        syncFinishedAt: chain.finishedAt,
+        syncError: chain.error,
+        syncCancelRequestedAt: chain.cancelRequestedAt,
+        // Nulled-out fields — see comment block above for rationale.
+        syncErrorSummary: null,
+        syncDroppedAt: null,
+        syncDroppedReason: null,
+        // Per-page progress survives on ConfluenceConnection — NOT in drop set.
+        syncPageTotal: connection.syncPageTotal,
+        syncPageProcessed: connection.syncPageProcessed,
+        // A6 — surface connector attribution for the Settings UI.
+        originallyConnectedByClerkUserId: connection.originallyConnectedByClerkUserId,
+        lastRefreshedByClerkUserId: connection.lastRefreshedByClerkUserId,
+        lastTokenRefreshAt: connection.lastTokenRefreshAt,
       });
     });
   });

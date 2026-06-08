@@ -485,34 +485,20 @@ model ConfluenceConnection {
   lastRefreshedByClerkUserId       String?
   lastTokenRefreshAt               DateTime?
   lastSyncedAt          DateTime?
-  syncStage             String    @default("idle")
-  syncStartedAt         DateTime?
-  syncFinishedAt        DateTime?
-  syncError             String?
-  // Structured warnings collected during an otherwise-successful sync (e.g.
-  // listPages threw for one space but the other N completed). NULL on clean
-  // runs. `syncError` keeps its role for full-failure messages — these two
-  // fields are orthogonal: a sync can succeed with warnings, or fail with
-  // both a top-level error and accumulated partial warnings.
-  syncErrorSummary      Json?
-  // Lock-busy drops are written here when runWithOrgLock exhausts retries
-  // and silently drops a Confluence-scope job. Without this, the UI keeps
-  // spinning "Refreshing…" until the 30-min stuck-sync reaper. The fields
-  // are cleared whenever a new refresh successfully advances to "done".
-  syncDroppedAt         DateTime?
-  syncDroppedReason     String?
+  // ATL-058 — the 8 sync_* state columns (syncStage / syncStartedAt /
+  // syncFinishedAt / syncError / syncErrorSummary / syncCancelRequestedAt /
+  // syncDroppedAt / syncDroppedReason) were dropped in migration
+  // 20260608170000. The `sync_jobs` row is now the canonical owner of
+  // refresh-chain state per ADR-006; read/write via RefreshLifecycle.
+  //
   // P1 progress (2026-05-14): per-stage counts let the UI show
   // "Ingesting 14/26 pages" instead of a binary spinner. Both null when
   // no refresh is in flight; both set during a refresh. They are NOT
   // reset on "done" — the last successful counts remain for reference
-  // until the next claim starts.
+  // until the next claim starts. RETAINED in ATL-058 because they are
+  // per-page progress, not chain state.
   syncPageTotal         Int?
   syncPageProcessed     Int?
-  // Cancellation primitive: the API endpoint sets this when the user
-  // clicks Cancel; job handlers check it at every chunk boundary and
-  // bail early. Once flipped, the chain writes syncStage="cancelled"
-  // on the way out. NULL when no cancel has been requested.
-  syncCancelRequestedAt DateTime?
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt
 

@@ -844,26 +844,15 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
         throw err;
       }
 
-      // Workers still read/write ConfluenceConnection.sync* columns during
-      // the ATL-053 transition (ATL-057 migrates them; ATL-058 drops the
-      // columns). Clear the worker-side signal fields here so a stale
-      // cancel/drop from a previous run doesn't leak into this one. This
-      // block goes away in ATL-058.
-      await prisma.confluenceConnection.update({
-        where: { orgId: request.org.id },
-        data: {
-          syncStage: "ingesting",
-          syncStartedAt: new Date(),
-          syncFinishedAt: null,
-          syncError: null,
-          syncDroppedAt: null,
-          syncDroppedReason: null,
-          syncCancelRequestedAt: null,
-          syncPageTotal: null,
-          syncPageProcessed: null,
-        },
-      });
-
+      // ATL-058 — the defensive worker-side clear block is gone.
+      // RefreshLifecycle owns the canonical chain state on `sync_jobs`,
+      // and `refreshLifecycle.start()` above already wrote an `idle →
+      // ingesting` row scoped to this org with a fresh startedAt. The
+      // worker reads that row exclusively; no ConfluenceConnection.sync*
+      // signal can leak from a prior run (the columns no longer exist).
+      // `syncPageTotal`/`syncPageProcessed` survive on ConfluenceConnection
+      // (per-page progress, not chain state); the worker overwrites them
+      // at the start of `ingestConfluence` so no reset is needed here.
       await enqueue(
         confluenceQueue,
         JOBS.INGEST_CONFLUENCE,
@@ -998,11 +987,12 @@ export async function freshnessRoutes(fastify: FastifyInstance) {
     );
 
     // POST /api/v1/freshness/refresh/cancel — cooperative cancellation.
-    // The worker reads syncCancelRequestedAt at safe boundaries (between
-    // chunks / between stages); when set, it flips syncStage="cancelled"
-    // and bails BEFORE starting the next chunk. In-flight Claude calls,
-    // Confluence fetches, and DB writes COMPLETE — there is no kill
-    // signal, just a request to stop after the current step.
+    // The worker reads SyncJob.cancelRequestedAt at safe boundaries (between
+    // chunks / between stages); when set, it calls
+    // `refreshLifecycle.finish(syncJobId, "cancelled")` and bails BEFORE
+    // starting the next chunk. In-flight Claude calls, Confluence fetches,
+    // and DB writes COMPLETE — there is no kill signal, just a request to
+    // stop after the current step.
     app.post("/api/v1/freshness/refresh/cancel", { preHandler: requireRole("Approver") }, async (request, reply) => {
       // ATL-056 — entire 65+ lines of defensive logic collapsed into a
       // single aggregate call. The 4 outcomes (cancel_requested,
